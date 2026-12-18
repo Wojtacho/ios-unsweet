@@ -1,0 +1,69 @@
+name: a510f-ksym
+
+# Name kernel PCs from an A510F CPU profile (A510F PROF "K 0x..." lines) with
+# the symbols of an a510f-xnu run's kernel, without downloading the 65 MB
+# kernel: the names are printed in this job's log.
+#   gh workflow run a510f-ksym.yml -f run_id=RUN -f addrs="0xfffffff0... 0x..."
+# A push of this file runs it with the defaults below.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: a510f-xnu run whose a510f-xnu-kernel artifact to read
+        required: true
+      addrs:
+        description: kernel addresses, space separated
+        required: true
+  push:
+    branches: [a510f]
+    paths:
+      - ".github/workflows/a510f-ksym.yml"
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RUN_ID: ${{ inputs.run_id || '44797565773' }}
+  ADDRS: ${{ inputs.addrs || '0xfffffff00743ec64 0xfffffff007b57c68 0xfffffff0074427d8 0xfffffff0074294c4 0xfffffff007a7d378 0xfffffff007436034 0xfffffff0074427c0 0xfffffff007a7d80c 0xfffffff00744ed48 0xfffffff0073ab4ac 0xfffffff00732c9d0 0xfffffff007a7c6f8 0xfffffff0074a3780 0xfffffff0072d2b90 0xfffffff007442800 0xfffffff007a80934 0xfffffff0074a3778 0xfffffff007b57ad8 0xfffffff007a77978 0xfffffff0074b4444 0xfffffff0074a32ac 0xfffffff0074b4b00 0xfffffff007441768 0xfffffff007442a94 0xfffffff0074cfe80 0xfffffff0074cfa34' }}
+
+jobs:
+  sym:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: a510f-xnu-kernel
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+          path: kernel
+
+      - name: Names
+        run: |
+          K=$(find kernel -type f -name 'kernel.*' | head -1)
+          echo "kernel: $K"
+          NM=$(command -v llvm-nm || ls /usr/lib/llvm-*/bin/llvm-nm | tail -1)
+          "$NM" -n --defined-only "$K" > syms.txt
+          wc -l syms.txt
+          python3 - <<'EOF'
+          import bisect, os
+          syms = []
+          for line in open('syms.txt'):
+              p = line.split()
+              if len(p) >= 3:
+                  try:
+                      syms.append((int(p[0], 16), p[2]))
+                  except ValueError:
+                      pass
+          syms.sort()
+          keys = [a for a, _ in syms]
+          for tok in os.environ['ADDRS'].split():
+              try:
+                  a = int(tok, 16)
+              except ValueError:
+                  continue
+              i = bisect.bisect_right(keys, a) - 1
+              name = '%s+0x%x' % (syms[i][1], a - syms[i][0]) if i >= 0 else '?'
+              print('KSYM %s %s' % (tok, name))
+          EOF
