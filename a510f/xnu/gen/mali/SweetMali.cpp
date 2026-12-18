@@ -1057,7 +1057,9 @@ public:
 	uint64_t            gpuVA, size;
 	uint64_t            vaSize;         /* VA reserved: size, plus an unmapped guard after ordinary bos */
 	bool                owned;          /* allocated by bo_new (counted in g_bo_bytes) */
-	bool init() APPLE_KEXT_OVERRIDE { md = NULL; userMap = NULL; surface = NULL; gpuVA = 0; size = 0; vaSize = 0; owned = false; return OSObject::init(); }
+	bool                exec;           /* asked for as executable (shader window) */
+	uint64_t            idleSeq;        /* round 108: known done GPU queue seq when freed from the pool */
+	bool init() APPLE_KEXT_OVERRIDE { md = NULL; userMap = NULL; surface = NULL; gpuVA = 0; size = 0; vaSize = 0; owned = false; exec = false; idleSeq = 0; return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 };
 
@@ -1067,7 +1069,9 @@ void
 SweetMaliBO::free()
 {
 	if (gpuVA != 0) {
-		mali_queue_idle();                      /* no queued job still reads it */
+		if (idleSeq == 0 || !mali_queue_wait(idleSeq, true)) {
+			mali_queue_idle();              /* no queued job still reads it */
+		}
 		IOLockLock(g_lock);
 		gpu_unmap(gpuVA, size);
 		va_free(gpuVA, vaSize ? vaSize : size);
@@ -1094,6 +1098,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache, 
 	}
 	bo->md = md;
 	md->retain();
+	bo->exec = exec;
 	bo->size = (size + 4095) & ~4095ull;
 	IOLockLock(g_lock);
 	uint64_t va = exec ? va_alloc_exec(bo->size) : 0;
@@ -1297,12 +1302,36 @@ static const uint32_t mali_param_reg[] = {
 	0x0c0, 0x0c4, 0x0c8, 0x0cc, 0x0d0, 0x0d4, 0x0d8, 0x0dc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x0f0, 0x0f4, 0x0f8, 0x0fc,
 };
 
+#define MALI_POOL_N      96
+#define MALI_POOL_BYTES  (32ull << 20)
+#define MALI_POOL_AGE_NS (2ull * NSEC_PER_SEC)
+static int g_pool_on = -1;
+static uint32_t g_pool_hit, g_pool_miss, g_imp_hit, g_imp_miss;
+
 class SweetMaliUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(SweetMaliUserClient);
 	task_t   fTask;
 	OSArray *fBOs;
 	IOReturn boReply(SweetMaliBO *bo, IOExternalMethodArguments *args);
 	IOReturn dispatchMethod(uint32_t selector, IOExternalMethodArguments *args);
+	/*
+	 * Round 108: freed bos are kept (GPU- and task-mapped) and handed out again.
+	 * BO_NEW took ~8 ms (wired allocation, zero, cache clean, two mappings) and
+	 * every BO_FREE waited for the whole GPU queue; ~1-1.5 s of backboardd's
+	 * time per 10 s of swiping (round 106). An entry is reused only once the
+	 * GPU queue has passed the seq it was freed at; owned bos of the same size
+	 * and exec kind for BO_NEW (not zeroed again: Mesa reuses its own cached bos
+	 * as they are), imports of the same IOSurface for IMPORT. Entries go after
+	 * 2 s, and owned ones over 32 MB, oldest first. sweetmali_pool=0 off.
+	 */
+	struct PoolEnt { SweetMaliBO *bo; uint64_t seq, at; };
+	PoolEnt  fPool[MALI_POOL_N];
+	uint32_t fPoolN;
+	uint64_t fPoolBytes;
+	IOLock  *fPoolLock;
+	void     poolPut(SweetMaliBO *bo);
+	SweetMaliBO *poolTake(uint64_t size, bool exec, SweetSurface *surface);
+	void     poolReap(SweetMaliBO **drop, uint32_t *ndrop, bool all);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -1321,7 +1350,101 @@ SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 ty
 	}
 	fTask = owningTask;
 	fBOs = OSArray::withCapacity(64);
-	return fBOs != NULL;
+	fPoolN = 0;
+	fPoolBytes = 0;
+	fPoolLock = IOLockAlloc();
+	if (g_pool_on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("sweetmali_pool", &v, sizeof(v));
+		g_pool_on = v;
+		IOLog("SWEET MALI: bo pool %s\n", v ? "on" : "off (sweetmali_pool=0)");
+	}
+	return fBOs != NULL && fPoolLock != NULL;
+}
+
+/* Pool lock held. Moves entries to drop[] (released by the caller, unlocked). */
+void
+SweetMaliUserClient::poolReap(SweetMaliBO **drop, uint32_t *ndrop, bool all)
+{
+	uint64_t now = mach_absolute_time();
+	uint32_t j = 0;
+	for (uint32_t i = 0; i < fPoolN; i++) {
+		PoolEnt e = fPool[i];
+		uint64_t age = 0;
+		absolutetime_to_nanoseconds(now - e.at, &age);
+		bool over = e.bo->owned && fPoolBytes > MALI_POOL_BYTES;
+		if (all || ((age > MALI_POOL_AGE_NS || over) && mali_queue_wait(e.seq, true))) {
+			if (e.bo->owned) {
+				fPoolBytes -= e.bo->size;
+			}
+			if (!all) {
+				e.bo->idleSeq = e.seq;          /* free() needs no queue drain */
+			}
+			drop[(*ndrop)++] = e.bo;
+		} else {
+			fPool[j++] = e;
+		}
+	}
+	fPoolN = j;
+}
+
+void
+SweetMaliUserClient::poolPut(SweetMaliBO *bo)
+{
+	SweetMaliBO *drop[MALI_POOL_N + 1];
+	uint32_t nd = 0;
+	IOLockLock(fPoolLock);
+	poolReap(drop, &nd, false);
+	if (fPoolN >= MALI_POOL_N) {
+		drop[nd++] = fPool[0].bo;               /* oldest; free() drains the queue if needed */
+		if (fPool[0].bo->owned) {
+			fPoolBytes -= fPool[0].bo->size;
+		}
+		memmove(&fPool[0], &fPool[1], (fPoolN - 1) * sizeof(fPool[0]));
+		fPoolN--;
+	}
+	fPool[fPoolN].bo = bo;
+	fPool[fPoolN].seq = mali_queue_last();
+	fPool[fPoolN].at = mach_absolute_time();
+	fPoolN++;
+	if (bo->owned) {
+		fPoolBytes += bo->size;
+	}
+	IOLockUnlock(fPoolLock);
+	for (uint32_t i = 0; i < nd; i++) {
+		drop[i]->release();
+	}
+}
+
+/* An idle pooled bo: owned of size/exec (surface NULL), or an import of surface. +1 or NULL. */
+SweetMaliBO *
+SweetMaliUserClient::poolTake(uint64_t size, bool exec, SweetSurface *surface)
+{
+	SweetMaliBO *drop[MALI_POOL_N + 1];
+	uint32_t nd = 0;
+	SweetMaliBO *got = NULL;
+	IOLockLock(fPoolLock);
+	for (uint32_t i = fPoolN; i-- > 0;) {           /* newest first */
+		SweetMaliBO *bo = fPool[i].bo;
+		bool match = surface != NULL ? (bo->surface == surface && !bo->owned) :
+		    (bo->owned && bo->size == size && bo->exec == exec);
+		if (match && mali_queue_wait(fPool[i].seq, true)) {
+			got = bo;
+			got->idleSeq = 0;
+			if (bo->owned) {
+				fPoolBytes -= bo->size;
+			}
+			memmove(&fPool[i], &fPool[i + 1], (fPoolN - i - 1) * sizeof(fPool[0]));
+			fPoolN--;
+			break;
+		}
+	}
+	poolReap(drop, &nd, false);
+	IOLockUnlock(fPoolLock);
+	for (uint32_t i = 0; i < nd; i++) {
+		drop[i]->release();
+	}
+	return got;
 }
 
 IOReturn
@@ -1329,6 +1452,16 @@ SweetMaliUserClient::clientClose(void)
 {
 	if (fBOs != NULL) {
 		fBOs->flushCollection();
+	}
+	if (fPoolLock != NULL) {
+		SweetMaliBO *drop[MALI_POOL_N + 1];
+		uint32_t nd = 0;
+		IOLockLock(fPoolLock);
+		poolReap(drop, &nd, true);
+		IOLockUnlock(fPoolLock);
+		for (uint32_t i = 0; i < nd; i++) {
+			drop[i]->release();
+		}
 	}
 	terminate();
 	return kIOReturnSuccess;
@@ -1338,6 +1471,10 @@ void
 SweetMaliUserClient::free(void)
 {
 	OSSafeReleaseNULL(fBOs);
+	if (fPoolLock != NULL) {
+		IOLockFree(fPoolLock);
+		fPoolLock = NULL;
+	}
 	IOUserClient::free();
 }
 
@@ -1421,7 +1558,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			g_call_abs[k] = 0;
 			g_call_max[k] = 0;
 		}
-		IOLog("%s\n", line);
+		IOLog("%s | pool new %u/%u import %u/%u\n", line, g_pool_hit, g_pool_hit + g_pool_miss, g_imp_hit, g_imp_hit + g_imp_miss);
+		g_pool_hit = g_pool_miss = g_imp_hit = g_imp_miss = 0;
 	}
 	return ret;
 }
@@ -1439,15 +1577,30 @@ SweetMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
 		if (nin < 2) {
 			return kIOReturnBadArgument;
 		}
+		if (g_pool_on > 0 && in[0] != 0 && in[0] <= (256ull << 20)) {
+			SweetMaliBO *bo = poolTake((in[0] + 16383) & ~16383ull, (in[1] & 1) == 0, NULL);
+			if (bo != NULL) {
+				g_pool_hit++;
+				return boReply(bo, args);
+			}
+			g_pool_miss++;
+		}
 		return boReply(bo_new(in[0], fTask, (in[1] & 1) == 0), args);      /* 1: PANFROST_BO_NOEXEC */
 	case 11: {                                      /* BO_FREE */
 		if (nin < 1 || in[0] == 0 || in[0] > fBOs->getCount()) {
 			return kIOReturnBadArgument;
 		}
+		SweetMaliBO *old = g_pool_on > 0 ? OSDynamicCast(SweetMaliBO, fBOs->getObject((unsigned)in[0] - 1)) : NULL;
+		if (old != NULL) {
+			old->retain();
+		}
 		/* a non-BO placeholder keeps the other handles stable; boReply reuses it */
 		OSNumber *empty = OSNumber::withNumber((unsigned long long)0, 32);
 		fBOs->replaceObject((unsigned)in[0] - 1, empty);
 		OSSafeReleaseNULL(empty);
+		if (old != NULL) {
+			poolPut(old);                   /* takes the reference */
+		}
 		return kIOReturnSuccess;
 	}
 	case 12: {                                      /* IMPORT IOSurface */
@@ -1458,6 +1611,15 @@ SweetMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
 		if (s == NULL || s->memory == NULL) {
 			OSSafeReleaseNULL(s);
 			return kIOReturnNotFound;
+		}
+		if (g_pool_on > 0) {
+			SweetMaliBO *pooled = poolTake(0, false, s);
+			if (pooled != NULL) {
+				g_imp_hit++;
+				s->release();           /* the pooled bo holds the surface */
+				return boReply(pooled, args);
+			}
+			g_imp_miss++;
 		}
 		SweetMaliBO *bo = bo_make(s->memory, s->memory->getLength(), fTask,
 		    (s->wrapped || s->display) ? kIOMapDefaultCache : kIOMapWriteCombineCache, false);
