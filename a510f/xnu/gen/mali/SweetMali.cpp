@@ -1302,6 +1302,7 @@ class SweetMaliUserClient : public IOUserClient {
 	task_t   fTask;
 	OSArray *fBOs;
 	IOReturn boReply(SweetMaliBO *bo, IOExternalMethodArguments *args);
+	IOReturn dispatchMethod(uint32_t selector, IOExternalMethodArguments *args);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -1370,9 +1371,63 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
 	return kIOReturnSuccess;
 }
 
+/*
+ * A510F (round 108): calls by selector, count and time, logged every 10 s
+ * ("SWEET MALI calls:") while the GPU is in use: which kernel calls a
+ * backboardd frame spends its time in. sweetmali_calls=0 off.
+ */
+#define MALI_NSEL 24
+static uint32_t g_call_n[MALI_NSEL];
+static uint64_t g_call_abs[MALI_NSEL], g_call_max[MALI_NSEL], g_call_logged_at;
+static int g_call_log = -1;
+
 IOReturn
 SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     IOExternalMethodDispatch *, OSObject *, void *)
+{
+	if (g_call_log < 0) {
+		int v = 1;
+		PE_parse_boot_argn("sweetmali_calls", &v, sizeof(v));
+		g_call_log = v;
+	}
+	if (!g_call_log) {
+		return dispatchMethod(selector, args);
+	}
+	uint64_t t0 = mach_absolute_time();
+	IOReturn ret = dispatchMethod(selector, args);
+	uint64_t t1 = mach_absolute_time(), dt = t1 - t0;
+	uint32_t i = selector < MALI_NSEL ? selector : 0;
+	OSIncrementAtomic((volatile SInt32 *)&g_call_n[i]);
+	OSAddAtomic64((SInt64)dt, (volatile SInt64 *)&g_call_abs[i]);
+	if (dt > g_call_max[i]) {
+		g_call_max[i] = dt;
+	}
+	uint64_t since = 0;
+	absolutetime_to_nanoseconds(t1 - g_call_logged_at, &since);
+	if (since >= 10ull * NSEC_PER_SEC) {
+		g_call_logged_at = t1;
+		char line[400];
+		int len = snprintf(line, sizeof(line), "SWEET MALI calls/10 s (sel n total-ms max-us):");
+		for (uint32_t k = 0; k < MALI_NSEL && len > 0 && len < (int)sizeof(line); k++) {
+			uint32_t n = g_call_n[k];
+			if (n == 0) {
+				continue;
+			}
+			uint64_t tot = 0, mx = 0;
+			absolutetime_to_nanoseconds(g_call_abs[k], &tot);
+			absolutetime_to_nanoseconds(g_call_max[k], &mx);
+			len += snprintf(line + len, sizeof(line) - len, " %u:%u %llu %llu", k, n, tot / 1000000, mx / 1000);
+			g_call_n[k] = 0;
+			g_call_abs[k] = 0;
+			g_call_max[k] = 0;
+		}
+		IOLog("%s\n", line);
+	}
+	return ret;
+}
+
+IOReturn
+SweetMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
 	if (!g_ready) {
 		return kIOReturnNotReady;

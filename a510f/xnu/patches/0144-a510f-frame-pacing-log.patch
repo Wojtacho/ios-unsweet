@@ -1,0 +1,67 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c4ea224..fd19760 100755
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -188,6 +188,17 @@ public:
+ 	bool                fHaveLast;
+ 	uint64_t            fTSwapWait;     /* swaps waiting for the previous present (async) */
+ 	uint64_t            fPresentsAt10s;
++	/*
++	 * A510F: frame pacing. Gaps between presents by length (<=17, <=34, <=50,
++	 * <=67, <=100, <=250 ms; longer ones are idle and not counted) and frames
++	 * in each of the last 10 seconds, logged with SWEET MEM as "SWEET FPS:".
++	 */
++	uint64_t            fLastPresentAt;
++	uint32_t            fGapHist[6];
++	uint64_t            fGapSumAbs;
++	uint32_t            fGapN;
++	uint32_t            fSecFrames[10];
++	uint64_t            fPresentsAtSec;
+ 	bool                fWakeSkip;      /* display just on: wait for a new frame */
+ 	uint64_t            fWakeAt, fWakeWait;
+ 	uint64_t            fHoldWait;      /* this hold: fWakeWait, or the boot hold */
+@@ -692,6 +703,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    (uint64_t)vm_page_free_count * page_size >> 20, (uint64_t)vm_page_wire_count * page_size >> 20,
+ 		    sn, sb >> 20, bn, bb >> 20, fb->fPresents - fb->fPresentsAt10s, sw / 1000000);
+ 		fb->fPresentsAt10s = fb->fPresents;
++		if (fb->fGapN >= 10) {
++			uint64_t avg = 0;
++			absolutetime_to_nanoseconds(fb->fGapSumAbs / fb->fGapN, &avg);
++			IOLog("SWEET FPS: frame gaps <=17 ms %u, <=34 %u, <=50 %u, <=67 %u, <=100 %u, <=250 %u, avg %llu ms | "
++			    "per second %u %u %u %u %u %u %u %u %u %u\n",
++			    fb->fGapHist[0], fb->fGapHist[1], fb->fGapHist[2], fb->fGapHist[3], fb->fGapHist[4],
++			    fb->fGapHist[5], avg / 1000000,
++			    fb->fSecFrames[0], fb->fSecFrames[1], fb->fSecFrames[2], fb->fSecFrames[3], fb->fSecFrames[4],
++			    fb->fSecFrames[5], fb->fSecFrames[6], fb->fSecFrames[7], fb->fSecFrames[8], fb->fSecFrames[9]);
++		}
++		bzero(fb->fGapHist, sizeof(fb->fGapHist));
++		fb->fGapSumAbs = 0;
++		fb->fGapN = 0;
++	}
++	if ((count % 60) == 0) {
++		fb->fSecFrames[(count / 60) % 10] = (uint32_t)(fb->fPresents - fb->fPresentsAtSec);
++		fb->fPresentsAtSec = fb->fPresents;
+ 	}
+ 	/*
+ 	 * A510F: the panel copy runs on its own workloop (presentFired). Run
+@@ -1177,6 +1205,20 @@ AppleCLCD::present(const uint8_t *rec, uint64_t seq)
+ 		flipTo(fShown ^ 1);
+ 	}
+ 	uint64_t dt = mach_absolute_time() - t0;
++	{
++		uint64_t now = t0 + dt, gap = 0;
++		if (fLastPresentAt != 0) {
++			absolutetime_to_nanoseconds(now - fLastPresentAt, &gap);
++			uint64_t ms = gap / 1000000;
++			int bin = ms <= 17 ? 0 : ms <= 34 ? 1 : ms <= 50 ? 2 : ms <= 67 ? 3 : ms <= 100 ? 4 : ms <= 250 ? 5 : -1;
++			if (bin >= 0) {
++				fGapHist[bin]++;
++				fGapSumAbs += now - fLastPresentAt;
++				fGapN++;
++			}
++		}
++		fLastPresentAt = now;
++	}
+ 	fPresents++;
+ 	fPresentAbs += dt;
+ 	if (dt > fPresentMaxAbs) {
