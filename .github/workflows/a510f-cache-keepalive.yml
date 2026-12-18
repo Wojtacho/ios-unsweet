@@ -1,0 +1,27 @@
+name: a510f-cache-keepalive
+
+# GitHub evicts caches not used for 7 days. After a pause the next a510f-xnu
+# build found no ccache and compiled all of xnu from scratch (2026-12-18).
+# This restores the newest kernel ccache every 3 days so it stays alive.
+# Same path as a510f-xnu.yml's cache step (the cache version hashes the path).
+
+on:
+  schedule:
+    - cron: "17 3 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  touch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/cache/restore@v4
+        id: cc
+        with:
+          path: ~/.ccache
+          key: a510f-ccache-keepalive-none
+          restore-keys: a510f-ccache-
+          enableCrossOsArchive: true
+      - run: |
+          echo "restored: ${{ steps.cc.outputs.cache-matched-key || 'nothing' }}"
+          du -sh ~/.ccache 2>/dev/null || true
