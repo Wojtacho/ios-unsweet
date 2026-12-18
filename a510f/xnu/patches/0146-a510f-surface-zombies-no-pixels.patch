@@ -1,0 +1,19 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 88b5630..54fe3b6 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1524,6 +1524,14 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 		 */
+ 		OSSafeReleaseNULL(ref->data);
+ 		sweet_surface_put(ref->surface);
++		/*
++		 * A510F (round 109): the zombie keeps only its state page mapping (the
++		 * map holds the state memory), not the surface: holding it kept every
++		 * released surface's pixels wired, up to 256 per process (392 MB of
++		 * surfaces without an id after Safari, round 108).
++		 */
++		ref->surface->release();
++		ref->surface = NULL;
+ 		ref->released = true;
+ 		ref->detached = false;
+ 		if (fZombies != NULL && fZombies->setObject(ref)) {
