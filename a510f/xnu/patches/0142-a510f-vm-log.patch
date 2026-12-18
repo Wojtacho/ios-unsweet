@@ -1,0 +1,132 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 4749d3e..4e9ed49 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -1309,6 +1309,110 @@ initialize_entitled_max_task_limit()
+ #endif /* CONFIG_JETSAM */
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * A510F: memory state every 10 s on the console ("A510F VM:" / "A510F TOP:"),
++ * to see where RAM goes (Safari, lag after leaving it): available pages
++ * against the jetsam thresholds, the compressor and swap, and the largest
++ * processes by footprint with their jetsam band. sweetvmlog=0 turns it off.
++ */
++extern uint32_t c_segment_count, c_swappedout_count, c_segment_pages_compressed;
++extern int64_t c_segment_compressed_bytes;
++extern int vm_num_swap_files;
++extern int vm_compressor_mode;
++extern uint64_t vm_swap_get_total_space(void);
++extern uint64_t vm_swap_get_free_space(void);
++
++#define A510F_TOPN 8
++static void
++a510f_vm_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	vm_statistics64_data_t prev;
++	bool have_prev = false;
++	bzero(&prev, sizeof(prev));
++	printf("A510F VM: log every 10 s, compressor mode %d\n", vm_compressor_mode);
++	for (;;) {
++		assert_wait_timeout((event_t)&a510f_vm_log_thread, THREAD_UNINT, 10, NSEC_PER_SEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		vm_statistics64_data_t vs;
++		mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++		bzero(&vs, sizeof(vs));
++		if (host_statistics64(host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &count) != KERN_SUCCESS) {
++			continue;
++		}
++#define A510F_MB(pages) ((uint64_t)(pages) * PAGE_SIZE_64 >> 20)
++#define A510F_D(field) (have_prev ? (uint64_t)(vs.field - prev.field) : 0ull)
++		printf("A510F VM: avail %llu MB (critical %llu, pressure %llu) free %llu active %llu inactive %llu "
++		    "spec %llu wired %llu purgeable %llu file %llu anon %llu | compressor %llu MB held in %llu MB, "
++		    "%u segs (%u swapped out) | swap %d files, %llu of %llu MB used | 10 s: compress %llu decompress %llu "
++		    "swapout %llu swapin %llu pageout %llu pagein %llu faults %llu\n",
++		    A510F_MB(memorystatus_available_pages), A510F_MB(memorystatus_available_pages_critical),
++		    A510F_MB(memorystatus_available_pages_pressure),
++		    A510F_MB(vs.free_count), A510F_MB(vs.active_count), A510F_MB(vs.inactive_count),
++		    A510F_MB(vs.speculative_count), A510F_MB(vs.wire_count), A510F_MB(vs.purgeable_count),
++		    A510F_MB(vs.external_page_count), A510F_MB(vs.internal_page_count),
++		    A510F_MB(c_segment_pages_compressed), (uint64_t)c_segment_compressed_bytes >> 20,
++		    c_segment_count, c_swappedout_count,
++		    vm_num_swap_files, (vm_swap_get_total_space() - vm_swap_get_free_space()) >> 20,
++		    vm_swap_get_total_space() >> 20,
++		    A510F_D(compressions), A510F_D(decompressions), A510F_D(swapouts), A510F_D(swapins),
++		    A510F_D(pageouts), A510F_D(pageins), A510F_D(faults));
++#undef A510F_D
++		prev = vs;
++		have_prev = true;
++
++		/* largest processes */
++		char name[A510F_TOPN][20];
++		uint64_t fp[A510F_TOPN];
++		int32_t band[A510F_TOPN];
++		pid_t pid[A510F_TOPN];
++		int n = 0, nproc = 0, nidle = 0;
++		uint64_t total = 0;
++		unsigned int b = 0;
++		proc_list_lock();
++		proc_t p = memorystatus_get_first_proc_locked(&b, TRUE);
++		while (p != NULL) {
++			task_t t = proc_task(p);
++			uint64_t bytes = t != NULL ? get_task_phys_footprint(t) : 0;
++			nproc++;
++			total += bytes;
++			if (p->p_memstat_effectivepriority == JETSAM_PRIORITY_IDLE) {
++				nidle++;
++			}
++			int at = n;
++			while (at > 0 && fp[at - 1] < bytes) {
++				at--;
++			}
++			if (at < A510F_TOPN) {
++				int last = n < A510F_TOPN ? n : A510F_TOPN - 1;
++				for (int j = last; j > at; j--) {
++					fp[j] = fp[j - 1];
++					band[j] = band[j - 1];
++					pid[j] = pid[j - 1];
++					memcpy(name[j], name[j - 1], sizeof(name[0]));
++				}
++				fp[at] = bytes;
++				band[at] = p->p_memstat_effectivepriority;
++				pid[at] = proc_getpid(p);
++				strlcpy(name[at], *p->p_name ? p->p_name : p->p_comm, sizeof(name[0]));
++				if (n < A510F_TOPN) {
++					n++;
++				}
++			}
++			p = memorystatus_get_next_proc_locked(&b, p, TRUE);
++		}
++		proc_list_unlock();
++		char line[512];
++		int len = snprintf(line, sizeof(line), "A510F TOP: %d procs (%d idle) %llu MB |", nproc, nidle, total >> 20);
++		for (int i = 0; i < n && len > 0 && len < (int)sizeof(line); i++) {
++			len += snprintf(line + len, sizeof(line) - len, " %s[%d] %llu b%d", name[i], pid[i], fp[i] >> 20, band[i]);
++		}
++		printf("%s\n", line);
++#undef A510F_MB
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ __private_extern__ void
+ memorystatus_init(void)
+ {
+@@ -1524,6 +1628,16 @@ memorystatus_init(void)
+ #if VM_PRESSURE_EVENTS
+ 	memorystatus_notify_init();
+ #endif /* VM_PRESSURE_EVENTS */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		int vmlog = 1;
++		thread_t vmlog_thread;
++		PE_parse_boot_argn("sweetvmlog", &vmlog, sizeof(vmlog));
++		if (vmlog && kernel_thread_start(a510f_vm_log_thread, NULL, &vmlog_thread) == KERN_SUCCESS) {
++			thread_deallocate(vmlog_thread);
++		}
++	}
++#endif
+ }
+ 
+ #if CONFIG_JETSAM

@@ -25,3 +25,4 @@
 - `0122-a510f-sweetmali-gpu-driver.patch` (SweetMali: Mali-T720 kernel driver after Linux panfrost: power/clock/reset, AS0 with on-demand Mali LPAE tables and lock+FLUSH_PT, wired or IOSurface-backed BOs mapped write-combined into the client, synchronous job submit on JS0 (fragment) / JS1 with fault recovery, panfrost GET_PARAM values; user client selectors 10-15; boot self-test job; `sweetmali=0` off)
 
 See a510f/NOTES.md for what each boot showed.
+- `0142-a510f-vm-log.patch` (memory state every 10 s: "A510F VM:" available pages against the jetsam critical/pressure thresholds, free/active/inactive/wired/purgeable/file/anon, compressor use, swap files and use, compressions/swap-ins/swap-outs/page-ins per 10 s; "A510F TOP:" process count and the 8 largest footprints with their jetsam band; `sweetvmlog=0` off)
