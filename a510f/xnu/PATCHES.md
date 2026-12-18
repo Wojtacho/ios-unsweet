@@ -26,3 +26,4 @@
 
 See a510f/NOTES.md for what each boot showed.
 - `0142-a510f-vm-log.patch` (memory state every 10 s: "A510F VM:" available pages against the jetsam critical/pressure thresholds, free/active/inactive/wired/purgeable/file/anon, compressor use, swap files and use, compressions/swap-ins/swap-outs/page-ins per 10 s; "A510F TOP:" process count and the 8 largest footprints with their jetsam band; `sweetvmlog=0` off)
+- `0143-a510f-no-swap.patch` (compressor in RAM only, VM_PAGER_COMPRESSOR_NO_SWAP as on iOS, instead of the macOS default that swaps to the eMMC; boot-arg `vm_compressor=4` restores swap)

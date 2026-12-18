@@ -1,0 +1,26 @@
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 7e6e028..e92df9c 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -160,7 +160,21 @@ int     vm_compressor_mode = VM_PAGER_NOT_CONFIGURED;
+ #endif /* CONFIG_FREEZE */
+ 
+ #else /* !XNU_TARGET_OS_OSX */
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>     /* A510F: ARM64_BOARD_CONFIG_SWEET */
++#endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * A510F: compress in RAM only, as iOS does. The macOS default swaps
++ * compressed memory to the eMMC (slow writes on this phone), and swap
++ * space lets the compressor grow instead of jetsam freeing idle apps:
++ * after Safari, SpringBoard would be paged back in from the eMMC.
++ * Boot-arg vm_compressor=4 restores swap.
++ */
++int             vm_compressor_mode = VM_PAGER_COMPRESSOR_NO_SWAP;
++#else
+ int             vm_compressor_mode = VM_PAGER_COMPRESSOR_WITH_SWAP;
++#endif
+ 
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
