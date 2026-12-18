@@ -86,7 +86,9 @@ jobs:
             install -m 755 $(find $T -type f -name ccache | head -1) $TB/ccache
           fi
           if [ ! -x $TB/bash ]; then
-            curl -fsSL -o $T/bash.tgz https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz
+            for m in https://ftpmirror.gnu.org https://mirrors.kernel.org/gnu https://ftp.gnu.org/gnu; do
+              curl -fsSL --retry 3 --connect-timeout 20 -o $T/bash.tgz $m/bash/bash-5.2.37.tar.gz && break
+            done
             tar -xzf $T/bash.tgz -C $T
             (cd $T/bash-5.2.37 && ./configure -q --prefix=$HOME/a510f-tools --without-bash-malloc >/dev/null && make -s -j"$(sysctl -n hw.ncpu)" >/dev/null && make -s install >/dev/null)
           fi
