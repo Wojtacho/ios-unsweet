@@ -26,3 +26,4 @@
 
 See a510f/NOTES.md for what each boot showed.
 - `0142-a510f-vm-log.patch` (memory state every 10 s: "A510F VM:" available pages against the jetsam critical/pressure thresholds, free/active/inactive/wired/purgeable/file/anon, compressor use, swap files and use, compressions/swap-ins/swap-outs/page-ins per 10 s; "A510F TOP:" process count and the 8 largest footprints with their jetsam band; `sweetvmlog=0` off)
+- `0144-a510f-frame-pacing-log.patch` (every 10 s with SWEET MEM: "SWEET FPS:" gaps between presents by length, <=17/34/50/67/100/250 ms (longer = idle, not counted), average gap, frames in each of the last 10 seconds)
