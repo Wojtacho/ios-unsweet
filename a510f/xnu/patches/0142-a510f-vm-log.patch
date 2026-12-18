@@ -14,7 +14,7 @@ index 4749d3e..4e9ed49 100644
 + * processes by footprint with their jetsam band. sweetvmlog=0 turns it off.
 + */
 +extern uint32_t c_segment_count, c_swappedout_count, c_segment_pages_compressed;
-+extern int64_t c_segment_compressed_bytes;
++extern int64_t c_segment_compressed_bytes;    /* total since boot, only grows */
 +extern int vm_num_swap_files;
 +extern int vm_compressor_mode;
 +extern uint64_t vm_swap_get_total_space(void);
@@ -48,7 +48,7 @@ index 4749d3e..4e9ed49 100644
 +		    A510F_MB(vs.free_count), A510F_MB(vs.active_count), A510F_MB(vs.inactive_count),
 +		    A510F_MB(vs.speculative_count), A510F_MB(vs.wire_count), A510F_MB(vs.purgeable_count),
 +		    A510F_MB(vs.external_page_count), A510F_MB(vs.internal_page_count),
-+		    A510F_MB(c_segment_pages_compressed), (uint64_t)c_segment_compressed_bytes >> 20,
++		    A510F_MB(c_segment_pages_compressed), A510F_MB(vs.compressor_page_count),
 +		    c_segment_count, c_swappedout_count,
 +		    vm_num_swap_files, (vm_swap_get_total_space() - vm_swap_get_free_space()) >> 20,
 +		    vm_swap_get_total_space() >> 20,
