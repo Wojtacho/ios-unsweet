@@ -57,19 +57,34 @@ jobs:
           bash a510f/xnu/patch-dxb-build.sh dxb
 
       - name: Deps
-        # brew hung here for 30+ min on 2026-12-18 (normally 22 s): no
-        # auto-update, only missing formulas, and fail fast instead of waiting
+        # Homebrew has no bottles for these Intel runners any more: gum/bash/
+        # ccache were built from source (go, rust, llvm...) and the step ran
+        # for hours (2026-12-18). Prebuilt gum and ccache, bash 5 from GNU source.
         timeout-minutes: 10
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-          HOMEBREW_NO_ANALYTICS: "1"
         run: |
-          need=""
-          for f in jq gum bash cmake ninja ccache; do brew list --formula "$f" >/dev/null 2>&1 || need="$need $f"; done
-          echo "brew: installing:${need:- nothing}"
-          [ -z "$need" ] || brew install $need
+          set -e
+          T=$(mktemp -d)
+          for f in jq cmake ninja; do command -v $f >/dev/null || brew install $f; done
+          if ! command -v gum >/dev/null; then
+            curl -fsSL -o $T/gum.tgz https://github.com/charmbracelet/gum/releases/download/v0.16.2/gum_0.16.2_Darwin_x86_64.tar.gz
+            tar -xzf $T/gum.tgz -C $T
+            sudo install -m 755 $(find $T -type f -name gum | head -1) /usr/local/bin/gum
+          fi
+          if ! command -v ccache >/dev/null; then
+            curl -fsSL -o $T/ccache.tgz https://github.com/ccache/ccache/releases/download/v4.11.3/ccache-4.11.3-darwin.tar.gz
+            tar -xzf $T/ccache.tgz -C $T
+            sudo install -m 755 $(find $T -type f -name ccache | head -1) /usr/local/bin/ccache
+          fi
+          if ! /usr/local/bin/bash -c '((BASH_VERSINFO[0] >= 5))' 2>/dev/null; then
+            curl -fsSL -o $T/bash.tgz https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz
+            tar -xzf $T/bash.tgz -C $T
+            (cd $T/bash-5.2.37 && ./configure -q --prefix=/usr/local --without-bash-malloc >/dev/null && make -s -j"$(sysctl -n hw.ncpu)" >/dev/null && sudo make -s install >/dev/null)
+          fi
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          for f in jq gum bash cmake ninja ccache; do echo "$f: $(command -v $f)"; done
+          /usr/local/bin/bash --version | head -1; gum --version; ccache --version | head -1
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
