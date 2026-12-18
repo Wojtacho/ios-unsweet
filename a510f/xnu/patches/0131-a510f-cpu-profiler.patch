@@ -2,7 +2,7 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/a510f_prof.c
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,502 @@
 +/*
 + * A510F: sampling CPU profiler (autopilot "prof SECONDS", round 46).
 + *
@@ -21,6 +21,7 @@ new file mode 100644
 +#include <kern/locks.h>
 +#include <kern/misc_protos.h>
 +#include <kern/clock.h>
++#include <mach/mach_time.h>
 +#include <arm/cpu_data_internal.h>
 +#include <arm/cpu_internal.h>
 +#include <arm64/proc_reg.h>
@@ -420,10 +421,21 @@ new file mode 100644
 +	(void)wr;
 +	static task_t done[64];
 +	int ndone = 0;
++	/*
++	 * Round 109: only 20 s after a process is first seen. Throttled from the
++	 * start, the widget/poster extensions missed their check-in deadline and
++	 * were killed and relaunched over and over (CalendarWidgetExtension:
++	 * ~12% of all CPU re-encoding its timeline, rounds 106-108).
++	 */
++	static task_t seen_t[64];
++	static uint64_t seen_at[64];
++	int nseen = 0;
 +	for (;;) {
 +		task_t t;
 +		task_t todo[16];
 +		int ntodo = 0;
++		uint64_t now = mach_absolute_time(), wait_abs = 0;
++		nanoseconds_to_absolutetime(20ull * NSEC_PER_SEC, &wait_abs);
 +		lck_mtx_lock(&tasks_threads_lock);
 +		queue_iterate(&tasks, t, task_t, tasks) {
 +			void *bp = get_bsdtask_info(t);
@@ -438,6 +450,22 @@ new file mode 100644
 +			bool seen = false;
 +			for (int i = 0; i < ndone; i++) {
 +				seen |= done[i] == t;
++			}
++			if (want && !seen) {
++				int k = 0;
++				while (k < nseen && seen_t[k] != t) {
++					k++;
++				}
++				if (k == nseen) {
++					if (nseen == 64) {
++						nseen = 0;      /* pointers only: start over */
++						k = 0;
++					}
++					seen_t[k] = t;
++					seen_at[k] = now;
++					nseen++;
++				}
++				want = now - seen_at[k] >= wait_abs;
 +			}
 +			if (want && !seen) {
 +				task_reference(t);
