@@ -1303,8 +1303,8 @@ static const uint32_t mali_param_reg[] = {
 };
 
 #define MALI_POOL_N      96
-#define MALI_POOL_BYTES  (64ull << 20)
-#define MALI_POOL_AGE_NS (10ull * NSEC_PER_SEC)
+#define MALI_POOL_BYTES  (32ull << 20)
+#define MALI_POOL_AGE_NS (2ull * NSEC_PER_SEC)
 static int g_pool_on = -1;
 static uint32_t g_pool_hit, g_pool_miss, g_imp_hit, g_imp_miss;
 
@@ -1424,26 +1424,11 @@ SweetMaliUserClient::poolTake(uint64_t size, bool exec, SweetSurface *surface)
 	uint32_t nd = 0;
 	SweetMaliBO *got = NULL;
 	IOLockLock(fPoolLock);
-	/*
-	 * Round 110: any idle owned bo from size to 2 x size, the smallest (as
-	 * Mesa's own bo cache): exact sizes matched 2-26 of 60-120 BO_NEWs.
-	 */
-	int best = -1;
 	for (uint32_t i = fPoolN; i-- > 0;) {           /* newest first */
 		SweetMaliBO *bo = fPool[i].bo;
 		bool match = surface != NULL ? (bo->surface == surface && !bo->owned) :
-		    (bo->owned && bo->size >= size && bo->size <= 2 * size && bo->exec == exec);
-		if (match && (best < 0 || bo->size < fPool[best].bo->size) && mali_queue_wait(fPool[i].seq, true)) {
-			best = (int)i;
-			if (surface != NULL || bo->size == size) {
-				break;
-			}
-		}
-	}
-	if (best >= 0) {
-		uint32_t i = (uint32_t)best;
-		SweetMaliBO *bo = fPool[i].bo;
-		{
+		    (bo->owned && bo->size == size && bo->exec == exec);
+		if (match && mali_queue_wait(fPool[i].seq, true)) {
 			got = bo;
 			got->idleSeq = 0;
 			if (bo->owned) {
@@ -1451,6 +1436,7 @@ SweetMaliUserClient::poolTake(uint64_t size, bool exec, SweetSurface *surface)
 			}
 			memmove(&fPool[i], &fPool[i + 1], (fPoolN - i - 1) * sizeof(fPool[0]));
 			fPoolN--;
+			break;
 		}
 	}
 	poolReap(drop, &nd, false);
