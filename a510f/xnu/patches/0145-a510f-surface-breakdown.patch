@@ -1,0 +1,103 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 5f487cd..88b5630 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -130,6 +130,78 @@ sweet_surface_stats(uint64_t *bytes, uint32_t *count)
+ }
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++/*
++ * A510F: one line about where surface memory is, for the VM log (0142,
++ * "A510F SURF:"): surfaces with an id by creating process (largest 6),
++ * how many are volatile (IOSurfaceSetPurgeable 1: the owner says the
++ * contents may be thrown away) or empty (2), and how much buffer memory
++ * lives in surfaces that no longer have an id (held by the kernel or a
++ * GPU mapping only).
++ */
++extern "C" int sweet_surface_breakdown(char *buf, int len);
++extern "C" int
++sweet_surface_breakdown(char *buf, int len)
++{
++	struct { char name[16]; uint64_t bytes; uint32_t n; } who[24];
++	uint32_t nwho = 0, nvol = 0, nempty = 0, ntab = 0;
++	uint64_t vol = 0, empty = 0, tab = 0;
++	if (sweet_surface_lock == NULL) {
++		return 0;
++	}
++	IOLockLock(sweet_surface_lock);
++	for (uint32_t id = 1; id < SWEET_SURFACE_MAX_ID; id++) {
++		SweetSurface *s = sweet_surface_table[id];
++		if (s == NULL || OSDynamicCast(IOBufferMemoryDescriptor, s->memory) == NULL) {
++			continue;
++		}
++		uint64_t b = s->allocSize;
++		ntab++;
++		tab += b;
++		if (s->purgeable == 1) {
++			nvol++;
++			vol += b;
++		} else if (s->purgeable == 2) {
++			nempty++;
++			empty += b;
++		}
++		uint32_t k = 0;
++		while (k < nwho && strncmp(who[k].name, s->creator, sizeof(who[k].name)) != 0) {
++			k++;
++		}
++		if (k == nwho) {
++			if (nwho == 24) {
++				k = 23;         /* "other" bucket */
++				strlcpy(who[k].name, "other", sizeof(who[k].name));
++			} else {
++				nwho++;
++				strlcpy(who[k].name, s->creator[0] ? s->creator : "?", sizeof(who[k].name));
++				who[k].bytes = 0;
++				who[k].n = 0;
++			}
++		}
++		who[k].bytes += b;
++		who[k].n++;
++	}
++	IOLockUnlock(sweet_surface_lock);
++	int o = snprintf(buf, len, "%u with id = %llu MB (volatile %u = %llu MB, empty %u = %llu MB), no id %llu MB |",
++	    ntab, tab >> 20, nvol, vol >> 20, nempty, empty >> 20,
++	    sweet_surface_wired > tab ? (sweet_surface_wired - tab) >> 20 : 0);
++	for (int shown = 0; shown < 6 && o > 0 && o < len; shown++) {
++		int best = -1;
++		for (uint32_t k = 0; k < nwho; k++) {
++			if (who[k].n != 0 && (best < 0 || who[k].bytes > who[best].bytes)) {
++				best = (int)k;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		o += snprintf(buf + o, len - o, " %s %u = %llu MB", who[best].name, who[best].n, who[best].bytes >> 20);
++		who[best].n = 0;
++	}
++	return o;
++}
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+@@ -858,6 +930,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	}
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
++	strlcpy(s->creator, name, sizeof(s->creator));
+ 	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64 ||
+ 	    sweet_surface_new_kind(name, s->pixelFormat, s->bytesPerElement)) {
+ 		sweet_surface_creates_logged++;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 48f7520..64d3b03 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -53,6 +53,7 @@ public:
+ 	bool                      display;
+ 	volatile uint32_t         gpuImported;  /* SweetMali IMPORT made a GPU mapping of it (round 60) */
+ 	volatile uint32_t         nativeFit;    /* drawn at panel size in its top-left (round 64) */
++	char                      creator[16];  /* A510F: process that created it (memory breakdown) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; display = false; gpuImported = 0; nativeFit = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;

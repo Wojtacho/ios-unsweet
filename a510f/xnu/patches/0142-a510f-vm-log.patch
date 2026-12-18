@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 4749d3e..4e9ed49 100644
+index 4749d3e..76bfc9b 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -1309,6 +1309,110 @@ initialize_entitled_max_task_limit()
+@@ -1309,6 +1309,113 @@ initialize_entitled_max_task_limit()
  #endif /* CONFIG_JETSAM */
  
  
@@ -14,11 +14,11 @@ index 4749d3e..4e9ed49 100644
 + * processes by footprint with their jetsam band. sweetvmlog=0 turns it off.
 + */
 +extern uint32_t c_segment_count, c_swappedout_count, c_segment_pages_compressed;
-+extern int64_t c_segment_compressed_bytes;    /* total since boot, only grows */
 +extern int vm_num_swap_files;
 +extern int vm_compressor_mode;
 +extern uint64_t vm_swap_get_total_space(void);
 +extern uint64_t vm_swap_get_free_space(void);
++extern int sweet_surface_breakdown(char *buf, int len);     /* SweetSurface.cpp (0145) */
 +
 +#define A510F_TOPN 8
 +static void
@@ -105,6 +105,9 @@ index 4749d3e..4e9ed49 100644
 +			len += snprintf(line + len, sizeof(line) - len, " %s[%d] %llu b%d", name[i], pid[i], fp[i] >> 20, band[i]);
 +		}
 +		printf("%s\n", line);
++		if (sweet_surface_breakdown(line, sizeof(line)) > 0) {
++			printf("A510F SURF: %s\n", line);
++		}
 +#undef A510F_MB
 +	}
 +}
@@ -113,7 +116,7 @@ index 4749d3e..4e9ed49 100644
  __private_extern__ void
  memorystatus_init(void)
  {
-@@ -1524,6 +1628,16 @@ memorystatus_init(void)
+@@ -1524,6 +1631,16 @@ memorystatus_init(void)
  #if VM_PRESSURE_EVENTS
  	memorystatus_notify_init();
  #endif /* VM_PRESSURE_EVENTS */
