@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -0,0 +1,2461 @@
+@@ -0,0 +1,2810 @@
 +/*
 + * SweetMali: kernel driver for the A510F's Mali-T720 MP2 (Exynos 7580),
 + * shaped after Linux panfrost (drivers/gpu/drm/panfrost) so that Mesa's
@@ -32,6 +32,15 @@ index 0000000..1111111
 + *   17 SUBMIT_ASYNC in [jc, requirements]  out [sequence number]  (job queue)
 + *   18 WAIT_SEQ   in [seq, block]  out [done]
 + *   15 GET_PARAM  in [panfrost DRM_PANFROST_PARAM_*]  out [value]
++ *
++ * Round 116, fast paths (IOConnectTrapN: no Mach message, ~5 us instead of
++ * ~50 us on these cores; sweetgl made ~75 SweetMali calls per frame):
++ *   trap 0 SUBMIT_ASYNC (jc, requirements, user u64[2] <- [seq, failed jobs])
++ *   trap 1 WAIT_SEQ     (seq, block) -> kIOReturnSuccess when done, else kIOReturnTimeout
++ *   trap 2 BO_FREE      (handle)
++ *   trap 3 HELLO        () -> kIOReturnSuccess
++ * and clientMemoryForType 0: one read-only page (MaliShared) with the queue's
++ * done / submitted sequence numbers, so "is job N done?" needs no kernel call.
 + */
 +#include <pexpert/arm64/board_config.h>
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
@@ -144,6 +153,51 @@ index 0000000..1111111
 +static uint32_t g_slow_n, g_slow_seen;
 +static IOSimpleLock *g_slow_lock;
 +void sweetmali_frame_mark(uint64_t gap_abs);     /* called by SweetFramebuffer present (0144) */
++/*
++ * Round 116: the G3D clock changes while running, for clock A/B tests in one
++ * boot. The autopilot's "g3d MHZ" (sweet_mmc.c, 0110) writes
++ * a510f_g3d_req = (count << 16) | MHz; the queue worker applies it before its
++ * next job (GPU idle, g_lock held): 400 = the aclk_g3d_400 bus clock (PLL
++ * parked), 534 / 668 = the G3D PLL, at the 1.1 V the touch thread set for the
++ * boot clock. Never faster than the boot clock (a510f_g3d_mhz). Every "g3d"
++ * line, even with the current clock, ends a measurement phase: one
++ * "SWEET MALI phase" line with frames, frame gaps and GPU time by job kind.
++ */
++extern "C" volatile uint32_t a510f_g3d_req;     /* sweet_mmc.c (0110) */
++static uint32_t g_mhz_now = 400, g_mhz_want, g_req_seen;
++static struct {
++	uint64_t t0;                    /* mach time the phase began */
++	uint32_t frames, fast;          /* presents 1..250 ms apart; of them <= 34 ms */
++	uint64_t gap_us;
++	uint32_t fj, vj, failed;        /* fragment / vertex+tiler jobs, failed jobs */
++	uint64_t f_us, v_us;
++	uint32_t sf, sv;                /* the same on 1080x1920 (the screen) */
++	uint64_t sf_us, sv_us;
++	uint32_t n;                     /* phase number */
++} g_ph;
++/*
++ * Round 116: where the memory of a failing job came from. Every bo handed out
++ * by BO_NEW / IMPORT is noted (GPU VA, size, how: fresh, spare, pool, pool
++ * one size step up, import) in a ring; a failed job's log names the origin
++ * of the bo holding its framebuffer descriptor and of its polygon list.
++ */
++#define BON_N 512
++enum { BON_FRESH, BON_SPARE, BON_POOL, BON_POOL_UP, BON_IMPORT, BON_IMPORT_POOL };
++static const char *const bon_name[] = { "fresh", "spare", "pool", "pool step up", "import", "import pool" };
++static struct { uint64_t va, size, at; uint32_t how; } g_bon[BON_N];
++static volatile SInt32 g_bon_next;
++/*
++ * Round 116: one page shared read-only with every client (clientMemoryForType
++ * 0): the job queue's sequence numbers. sweetgl reads done >= seq itself
++ * instead of asking with WAIT_SEQ (2900-4500 calls per 10 s while swiping).
++ */
++struct MaliShared {
++	uint32_t magic, version;
++	volatile uint64_t done, submitted, failed;
++};
++#define MALI_SHARED_MAGIC       0x4d515753u     /* "SWQM" */
++static IOBufferMemoryDescriptor *g_shared_md;
++static MaliShared *g_shared;
 +static uint64_t *g_l0;
 +static uint64_t g_l0_pa;
 +static SInt64 g_bo_bytes;
@@ -498,13 +552,46 @@ index 0000000..1111111
 + * read it back (a510f_g3d_vsel, a510f_touch.c), and only between jobs.
 + * Lock held, GPU idle.
 + */
++static void phase_end(uint32_t next_mhz);
++
++/* Round 116: back to the 400 MHz bus clock (the PLL stays locked, unused). */
++static void
++gpu_park(void)
++{
++	wr(g_g3d, 0x208, rd(g_g3d, 0x208) | 1u);                /* mout_g3d = aclk_g3d_400 */
++	bool parked = poll(g_g3d, 0x408, 0x7, 0x2, 10);
++	if (parked) {
++		g_pll_on = false;
++		g_mhz_now = 400;
++	}
++	IOLog("SWEET MALI: G3D clock 400 MHz (bus clock): mux stat 0x%x -> %s\n", rd(g_g3d, 0x408),
++	    parked ? "on" : "FAILED, stays on the PLL");
++}
++
 +static void
 +gpu_pll(void)
 +{
-+	if (g_pll_on || g_pll_failed || a510f_g3d_vsel == 0) {
++	uint32_t req = a510f_g3d_req;
++	if (req != g_req_seen) {
++		/* round 116: autopilot "g3d MHZ": end the phase, then the new clock */
++		g_req_seen = req;
++		uint32_t want = req & 0xffff;
++		want = want <= 400 ? 400 : want <= 534 ? 534 : 668;
++		if (want > a510f_g3d_mhz) {
++			want = a510f_g3d_mhz > 400 ? a510f_g3d_mhz : 400;
++		}
++		phase_end(want);
++		g_mhz_want = want;
++	}
++	uint32_t mhz = g_mhz_want ? g_mhz_want : a510f_g3d_mhz;
++	if (g_pll_failed || a510f_g3d_vsel == 0 || mhz == g_mhz_now) {
 +		return;
 +	}
-+	uint32_t mhz = a510f_g3d_mhz, m;
++	if (mhz <= 400) {
++		gpu_park();
++		return;
++	}
++	uint32_t m;
 +	switch (mhz) {
 +	case 800: m = 400; break;
 +	case 734: m = 367; break;
@@ -537,6 +624,7 @@ index 0000000..1111111
 +	}
 +	g_pll_on = muxed;
 +	g_pll_failed = !muxed;
++	g_mhz_now = muxed ? mhz : 400;
 +	IOLog("SWEET MALI: G3D clock %u MHz: pll 0x%08x -> 0x%08x (parked %d locked %d), mux stat 0x%x, div 0x%x, buck4 0x%x -> %s\n",
 +	    mhz, before, rd(g_g3d, 0x100), parked, locked, rd(g_g3d, 0x408), rd(g_g3d, 0x600), a510f_g3d_vsel,
 +	    muxed ? "on" : "FAILED, staying at 400");
@@ -707,6 +795,95 @@ index 0000000..1111111
 +		}
 +	}
 +}
++
++/* Round 116: the noted bo a GPU VA lies in (newest note first). */
++static bool
++bon_find(uint64_t va, uint32_t *how, uint64_t *age_ms, uint64_t *base, uint64_t *size)
++{
++	uint32_t next = (uint32_t)g_bon_next;
++	uint64_t now = mach_absolute_time();
++	for (uint32_t k = 1; k <= BON_N; k++) {
++		uint32_t i = (next - k) % BON_N;
++		if (g_bon[i].size != 0 && va >= g_bon[i].va && va < g_bon[i].va + g_bon[i].size) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(now - g_bon[i].at, &ns);
++			*how = g_bon[i].how;
++			*age_ms = ns / 1000000;
++			*base = g_bon[i].va;
++			*size = g_bon[i].size;
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++bon_describe(uint64_t va, char *out, size_t len)
++{
++	uint32_t how = 0;
++	uint64_t age = 0, base = 0, size = 0;
++	if (va == 0) {
++		strlcpy(out, "-", len);
++	} else if (!bon_find(va, &how, &age, &base, &size)) {
++		strlcpy(out, "no noted bo", len);
++	} else {
++		snprintf(out, len, "bo 0x%llx+%lluK (%s, handed out %llu ms before)", base, size >> 10,
++		    how < sizeof(bon_name) / sizeof(bon_name[0]) ? bon_name[how] : "?", age);
++	}
++}
++
++/*
++ * Round 116: a failed job's framebuffer descriptor and polygon list, and the
++ * bos they live in. The failing tiler jobs (DATA_INVALID at the FBD, the
++ * 1056x1068 variable-blur target) grew from 82 (r114) to 460 (r115) when the
++ * bo pool began to hand out bos one size step up: is reused memory behind it?
++ */
++static void
++mali_fail_origin(uint64_t jc, uint64_t head)
++{
++	static uint32_t told;
++	if (told >= 40) {
++		return;
++	}
++	told++;
++	uint64_t fbd = jc & ~0xffffull;                 /* Mesa's pool bo of the batch: the FBD first */
++	uint32_t h[8];
++	uint64_t fp = 0;
++	if (head != 0 && mali_peek(head, h)) {
++		fp = ((uint64_t)h[3] << 32) | h[2];     /* job header fault pointer */
++	}
++	uint32_t t[16];
++	bool tok = mali_peek(fbd + 0xc0, t) && mali_peek(fbd + 0xe0, t + 8);
++	uint64_t list = tok ? (((uint64_t)t[3] << 32) | t[2]) : 0;
++	char da[100], dl[100], df[100];
++	bon_describe(fbd, da, sizeof(da));
++	bon_describe(list, dl, sizeof(dl));
++	bon_describe(fp, df, sizeof(df));
++	IOLog("SWEET MALI: failed job jc 0x%llx: FBD in %s | polygon list 0x%llx size 0x%x mask 0x%x in %s | heap 0x%x%08x..0x%x%08x | fault pointer 0x%llx in %s\n",
++	    jc, da, list, tok ? t[0] : 0, tok ? (t[1] & 0xffff) : 0, dl, tok ? t[7] : 0, tok ? t[6] : 0,
++	    tok ? t[9] : 0, tok ? t[8] : 0, fp, df);
++}
++
++/* Round 116: the measurement phase that ends now ("g3d" autopilot line), then a new one. */
++static void
++phase_end(uint32_t next_mhz)
++{
++	uint64_t now = mach_absolute_time(), ns = 0;
++	if (g_ph.t0 != 0) {
++		absolutetime_to_nanoseconds(now - g_ph.t0, &ns);
++		IOLog("SWEET MALI phase %u: G3D %u MHz, %llu ms: %u frames, avg gap %llu ms, %u <= 34 ms | GPU fragment %u jobs %llu ms, "
++		    "vertex/tiler %u jobs %llu ms, failed %u | 1080x1920 fragment %u x %llu us, vertex/tiler %u x %llu us\n",
++		    g_ph.n, g_mhz_now, ns / 1000000, g_ph.frames, g_ph.frames ? g_ph.gap_us / 1000 / g_ph.frames : 0, g_ph.fast,
++		    g_ph.fj, g_ph.f_us / 1000, g_ph.vj, g_ph.v_us / 1000, g_ph.failed,
++		    g_ph.sf, g_ph.sf ? g_ph.sf_us / g_ph.sf : 0, g_ph.sv, g_ph.sv ? g_ph.sv_us / g_ph.sv : 0);
++	}
++	uint32_t n = g_ph.n + 1;
++	bzero(&g_ph, sizeof(g_ph));
++	g_ph.n = n;
++	g_ph.t0 = now;
++	IOLog("SWEET MALI phase %u begins: G3D %u MHz\n", n, next_mhz);
++}
++
 +static uint64_t g_q_submitted, g_q_done;        /* sequence numbers; g_qlock */
 +static bool g_q_on;
 +static uint64_t g_q_t0, g_q_busy_us, g_q_max_us, g_q_wait_us;
@@ -755,6 +932,10 @@ index 0000000..1111111
 +		g_fr[FR_GPU] += us;
 +		g_fr[FR_QWAIT] += age_ns / 1000;
 +		g_fr_jobs++;
++		if (r != kIOReturnSuccess) {
++			g_ph.failed++;
++			mali_fail_origin(jc, g_fault_head);
++		}
 +		/*
 +		 * DATA_INVALID (0x58) on a queued job whose descriptors did not change
 +		 * since submit (round 22 fingerprints): transient GPU state, not bad
@@ -874,7 +1055,11 @@ index 0000000..1111111
 +		 * the 8 targets that took the most GPU time are logged.
 +		 */
 +		{
-+			static struct { uint32_t key, n, frag; uint64_t us; } tgt[24];
++			/*
++			 * Round 116: fragment and vertex/tiler time apart ("f jobs/ms v
++			 * jobs/ms"), and the phase totals (autopilot "g3d").
++			 */
++			static struct { uint32_t key, n, frag; uint64_t us, fus; } tgt[24];
 +			static uint64_t tgt_t0;
 +			uint32_t w8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 +			uint32_t key = mali_peek((jc & ~0xffffull) + 32, w8) ? w8[3] : 0;
@@ -893,6 +1078,19 @@ index 0000000..1111111
 +				tgt[slot].n++;
 +				tgt[slot].frag += req & 1;
 +				tgt[slot].us += us;
++				tgt[slot].fus += (req & 1) ? us : 0;
++			}
++			bool screen = key == ((1919u << 16) | 1079u);
++			if (req & 1) {
++				g_ph.fj++;
++				g_ph.f_us += us;
++				g_ph.sf += screen;
++				g_ph.sf_us += screen ? us : 0;
++			} else {
++				g_ph.vj++;
++				g_ph.v_us += us;
++				g_ph.sv += screen;
++				g_ph.sv_us += screen ? us : 0;
 +			}
 +			uint64_t tnow = mach_absolute_time(), tns = 0;
 +			if (tgt_t0 == 0) {
@@ -913,19 +1111,24 @@ index 0000000..1111111
 +						break;
 +					}
 +					char one[64];
-+					snprintf(one, sizeof(one), " %ux%u: %u jobs (%u frag) %llu ms;",
-+					    (tgt[best].key & 0xffff) + 1, (tgt[best].key >> 16) + 1, tgt[best].n, tgt[best].frag,
-+					    tgt[best].us / 1000);
++					snprintf(one, sizeof(one), " %ux%u f %u/%llu v %u/%llu;",
++					    (tgt[best].key & 0xffff) + 1, (tgt[best].key >> 16) + 1, tgt[best].frag,
++					    tgt[best].fus / 1000, tgt[best].n - tgt[best].frag, (tgt[best].us - tgt[best].fus) / 1000);
 +					strlcat(line, one, sizeof(line));
 +					tgt[best].n = 0;
 +				}
-+				IOLog("SWEET MALI: GPU time by target (10 s):%s\n", line);
++				IOLog("SWEET MALI: GPU time by target (10 s, fragment jobs/ms, vertex+tiler jobs/ms):%s\n", line);
 +				bzero(tgt, sizeof(tgt));
 +				tgt_t0 = 0;
 +			}
 +		}
 +		IOLockLock(g_qlock);
 +		g_q_done = seq;
++		if (g_shared != NULL) {
++			g_shared->failed = g_q_failed_total + (r != kIOReturnSuccess);
++			__asm__ volatile ("dmb ish" : : : "memory");    /* the job's results before its seq */
++			g_shared->done = seq;
++		}
 +		IOLockWakeup(g_qlock, &g_q_done, false);
 +		IOLockWakeup(g_qlock, &g_q_submitted, false);   /* a submitter waiting for room */
 +		uint64_t now = mach_absolute_time(), ns = 0;
@@ -968,6 +1171,9 @@ index 0000000..1111111
 +		IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
 +	}
 +	uint64_t seq = ++g_q_submitted;
++	if (g_shared != NULL) {
++		g_shared->submitted = seq;
++	}
 +	g_q[seq % MALI_QLEN].jc = jc;
 +	g_q[seq % MALI_QLEN].req = req;
 +	g_q[seq % MALI_QLEN].t = mach_absolute_time();
@@ -1093,8 +1299,9 @@ index 0000000..1111111
 +	uint64_t            vaSize;         /* VA reserved: size, plus an unmapped guard after ordinary bos */
 +	bool                owned;          /* allocated by bo_new (counted in g_bo_bytes) */
 +	bool                exec;           /* asked for as executable (shader window) */
++	bool                spare;          /* round 116: bo_new took a pre-zeroed spare */
 +	uint64_t            idleSeq;        /* round 108: known done GPU queue seq when freed from the pool */
-+	bool init() APPLE_KEXT_OVERRIDE { md = NULL; userMap = NULL; surface = NULL; gpuVA = 0; size = 0; vaSize = 0; owned = false; exec = false; idleSeq = 0; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { md = NULL; userMap = NULL; surface = NULL; gpuVA = 0; size = 0; vaSize = 0; owned = false; exec = false; spare = false; idleSeq = 0; return OSObject::init(); }
 +	void free() APPLE_KEXT_OVERRIDE;
 +};
 +
@@ -1134,6 +1341,11 @@ index 0000000..1111111
 +	g_fr_jobs = g_fr_newn = 0;
 +	uint64_t gap = 0;
 +	absolutetime_to_nanoseconds(gap_abs, &gap);
++	if (gap > 0 && gap <= 250ull * 1000000) {      /* round 116: the phase's frames (as SWEET FPS counts them) */
++		g_ph.frames++;
++		g_ph.gap_us += gap / 1000;
++		g_ph.fast += gap <= 34ull * 1000000;
++	}
 +	if (gap < 60ull * 1000000 || gap > 250ull * 1000000 || g_slow_lock == NULL) {
 +		return;                                 /* fast, or idle (not a frame of an animation) */
 +	}
@@ -1387,7 +1599,11 @@ index 0000000..1111111
 +static void
 +spare_start(void)
 +{
-+	int v = 1, d = 1, c = 1;
++	/*
++	 * Round 116: size steps off unless sweetmali_class=1. With them (r115)
++	 * failed GPU jobs went 82 -> 460 per round with no speed gain.
++	 */
++	int v = 1, d = 1, c = 0;
 +	PE_parse_boot_argn("sweetmali_spare", &v, sizeof(v));
 +	PE_parse_boot_argn("sweetmali_defer", &d, sizeof(d));
 +	PE_parse_boot_argn("sweetmali_class", &c, sizeof(c));
@@ -1479,6 +1695,7 @@ index 0000000..1111111
 +	size = (size + 16383) & ~16383ull;
 +	uint64_t t0 = mach_absolute_time();
 +	IOBufferMemoryDescriptor *md = task != NULL ? spare_take(size) : NULL;
++	bool from_spare = md != NULL;
 +	if (md != NULL) {
 +		g_bn.spare_hit++;
 +	} else {
@@ -1503,6 +1720,7 @@ index 0000000..1111111
 +	md->release();
 +	if (bo != NULL) {
 +		bo->owned = true;
++		bo->spare = from_spare;
 +		OSAddAtomic64((SInt64)bo->size, &g_bo_bytes);
 +		OSIncrementAtomic(&g_bo_count);
 +	}
@@ -1661,7 +1879,7 @@ index 0000000..1111111
 +	OSDeclareDefaultStructors(SweetMaliUserClient);
 +	task_t   fTask;
 +	OSArray *fBOs;
-+	IOReturn boReply(SweetMaliBO *bo, IOExternalMethodArguments *args);
++	IOReturn boReply(SweetMaliBO *bo, IOExternalMethodArguments *args, uint32_t how);
 +	IOReturn dispatchMethod(uint32_t selector, IOExternalMethodArguments *args);
 +	/*
 +	 * Round 108: freed bos are kept (GPU- and task-mapped) and handed out again.
@@ -1687,6 +1905,12 @@ index 0000000..1111111
 +	void free(void) APPLE_KEXT_OVERRIDE;
 +	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 +	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn trapSubmit(void *jc, void *req, void *out, void *, void *, void *);
++	IOReturn trapWait(void *seq, void *block, void *, void *, void *, void *);
++	IOReturn trapFree(void *handle, void *, void *, void *, void *, void *);
++	IOReturn trapHello(void *, void *, void *, void *, void *, void *);
 +};
 +
 +OSDefineMetaClassAndStructors(SweetMaliUserClient, IOUserClient);
@@ -1869,10 +2093,19 @@ index 0000000..1111111
 +}
 +
 +IOReturn
-+SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
++SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args, uint32_t how)
 +{
 +	if (bo == NULL) {
 +		return kIOReturnNoMemory;
++	}
++	{
++		/* round 116: note where the bo came from (failed jobs name it) */
++		uint32_t i = (uint32_t)OSIncrementAtomic(&g_bon_next) % BON_N;
++		g_bon[i].size = 0;
++		g_bon[i].va = bo->gpuVA;
++		g_bon[i].at = mach_absolute_time();
++		g_bon[i].how = how == BON_FRESH && bo->spare ? BON_SPARE : how;
++		g_bon[i].size = bo->size;
 +	}
 +	/* handle = slot + 1; reuse freed slots (OSArray holds the BO) */
 +	unsigned slot = fBOs->getCount();
@@ -1908,25 +2141,18 @@ index 0000000..1111111
 +static uint64_t g_call_abs[MALI_NSEL], g_call_max[MALI_NSEL], g_call_logged_at;
 +static int g_call_log = -1;
 +
-+IOReturn
-+SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-+    IOExternalMethodDispatch *, OSObject *, void *)
++/*
++ * Round 116: one kernel call (selector, or trap n as 20 + n) of t0..t1 counted;
++ * every 10 s the calls line and the BO / pool / slow frame lines.
++ */
++static void
++call_account(uint32_t selector, uint64_t t0, uint64_t t1)
 +{
-+	if (g_call_log < 0) {
-+		int v = 1;
-+		PE_parse_boot_argn("sweetmali_calls", &v, sizeof(v));
-+		g_call_log = v;
-+	}
-+	if (!g_call_log) {
-+		return dispatchMethod(selector, args);
-+	}
-+	uint64_t t0 = mach_absolute_time();
-+	IOReturn ret = dispatchMethod(selector, args);
-+	uint64_t t1 = mach_absolute_time(), dt = t1 - t0;
++	uint64_t dt = t1 - t0;
 +	uint32_t i = selector < MALI_NSEL ? selector : 0;
 +	{
-+		int b = selector == 10 ? FR_NEW : selector == 11 ? FR_FREE : selector == 12 ? FR_IMP :
-+		    (selector == 13 || selector == 17) ? FR_SUB : selector == 18 ? FR_WAIT : FR_OTHER;
++		int b = (selector == 10) ? FR_NEW : (selector == 11 || selector == 22) ? FR_FREE : selector == 12 ? FR_IMP :
++		    (selector == 13 || selector == 17 || selector == 20) ? FR_SUB : (selector == 18 || selector == 21) ? FR_WAIT : FR_OTHER;
 +		g_fr[b] += dt;
 +	}
 +	OSIncrementAtomic((volatile SInt32 *)&g_call_n[i]);
@@ -2030,7 +2256,119 @@ index 0000000..1111111
 +			}
 +		}
 +	}
++}
++
++static bool
++call_log_on(void)
++{
++	if (g_call_log < 0) {
++		int v = 1;
++		PE_parse_boot_argn("sweetmali_calls", &v, sizeof(v));
++		g_call_log = v;
++	}
++	return g_call_log != 0;
++}
++
++IOReturn
++SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *, OSObject *, void *)
++{
++	if (!call_log_on()) {
++		return dispatchMethod(selector, args);
++	}
++	uint64_t t0 = mach_absolute_time();
++	IOReturn ret = dispatchMethod(selector, args);
++	call_account(selector, t0, mach_absolute_time());
 +	return ret;
++}
++
++/*
++ * Round 116: IOConnectTrapN entry points (no Mach message: the trap finds the
++ * user client by its port name and calls straight in). Same work as
++ * selectors 17, 18 and 11.
++ */
++static IOExternalTrap sweet_mali_traps[] = {
++	{ NULL, (IOTrap) & SweetMaliUserClient::trapSubmit },
++	{ NULL, (IOTrap) & SweetMaliUserClient::trapWait },
++	{ NULL, (IOTrap) & SweetMaliUserClient::trapFree },
++	{ NULL, (IOTrap) & SweetMaliUserClient::trapHello },
++};
++
++IOExternalTrap *
++SweetMaliUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++{
++	if (index >= sizeof(sweet_mali_traps) / sizeof(sweet_mali_traps[0]) || !g_ready) {
++		return NULL;
++	}
++	*targetP = this;
++	return &sweet_mali_traps[index];
++}
++
++/* trap 0: (jc, requirements, user u64[2] <- [seq, failed jobs so far]) */
++IOReturn
++SweetMaliUserClient::trapSubmit(void *jc, void *req, void *out, void *, void *, void *)
++{
++	uint64_t t0 = mach_absolute_time();
++	__asm__ volatile ("dsb sy" : : : "memory");     /* as sel 17: drain this CPU's write-combined writes */
++	uint64_t seq = mali_queue_submit((uint64_t)jc, (uint32_t)(uintptr_t)req);
++	if (seq == 0) {
++		return kIOReturnUnsupported;
++	}
++	uint64_t o[2] = { seq, g_q_failed_total };
++	IOReturn ret = copyout(o, (user_addr_t)(uintptr_t)out, sizeof(o)) == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
++	if (call_log_on()) {
++		call_account(20, t0, mach_absolute_time());
++	}
++	return ret;
++}
++
++/* trap 1: (seq, block) -> success when that job is done */
++IOReturn
++SweetMaliUserClient::trapWait(void *seq, void *block, void *, void *, void *, void *)
++{
++	uint64_t t0 = mach_absolute_time();
++	bool done = mali_queue_wait((uint64_t)seq, block == NULL);
++	if (call_log_on()) {
++		call_account(21, t0, mach_absolute_time());
++	}
++	return done ? kIOReturnSuccess : kIOReturnTimeout;
++}
++
++/* trap 2: (handle) */
++IOReturn
++SweetMaliUserClient::trapFree(void *handle, void *, void *, void *, void *, void *)
++{
++	uint64_t t0 = mach_absolute_time();
++	uint64_t in[1] = { (uint64_t)handle };
++	IOExternalMethodArguments a;
++	bzero(&a, sizeof(a));
++	a.scalarInput = in;
++	a.scalarInputCount = 1;
++	IOReturn ret = dispatchMethod(11, &a);
++	if (call_log_on()) {
++		call_account(22, t0, mach_absolute_time());
++	}
++	return ret;
++}
++
++/* trap 3: () -> success: this kernel has the traps and the shared page */
++IOReturn
++SweetMaliUserClient::trapHello(void *, void *, void *, void *, void *, void *)
++{
++	return g_shared != NULL ? kIOReturnSuccess : kIOReturnUnsupported;
++}
++
++/* type 0: the read-only MaliShared page (job queue sequence numbers) */
++IOReturn
++SweetMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (type != 0 || g_shared_md == NULL) {
++		return kIOReturnBadArgument;
++	}
++	g_shared_md->retain();
++	*memory = g_shared_md;
++	*options = kIOMapReadOnly;
++	return kIOReturnSuccess;
 +}
 +
 +IOReturn
@@ -2054,14 +2392,15 @@ index 0000000..1111111
 +			uint64_t sz = exec ? (in[0] + 16383) & ~16383ull : bo_class(in[0]);
 +			g_fr_newn++;
 +			if (g_pool_on > 0) {
++				uint32_t up0 = g_pool_up;
 +				SweetMaliBO *bo = poolTake(sz, exec, NULL);
 +				if (bo != NULL) {
 +					g_pool_hit++;
-+					return boReply(bo, args);
++					return boReply(bo, args, g_pool_up != up0 ? BON_POOL_UP : BON_POOL);
 +				}
 +				g_pool_miss++;
 +			}
-+			return boReply(bo_new(sz, fTask, exec), args);
++			return boReply(bo_new(sz, fTask, exec), args, BON_FRESH);
 +		}
 +	case 11: {                                      /* BO_FREE */
 +		if (nin < 1 || in[0] == 0 || in[0] > fBOs->getCount()) {
@@ -2094,7 +2433,7 @@ index 0000000..1111111
 +			if (pooled != NULL) {
 +				g_imp_hit++;
 +				s->release();           /* the pooled bo holds the surface */
-+				return boReply(pooled, args);
++				return boReply(pooled, args, BON_IMPORT_POOL);
 +			}
 +			g_imp_miss++;
 +		}
@@ -2106,7 +2445,7 @@ index 0000000..1111111
 +		} else {
 +			s->release();
 +		}
-+		return boReply(bo, args);
++		return boReply(bo, args, BON_IMPORT);
 +	}
 +	case 19: {                                      /* SURF_NATIVE (round 64) */
 +		/*
@@ -2291,6 +2630,16 @@ index 0000000..1111111
 +		IOLog("SWEET MALI: init failed, no GPU service\n");
 +		return;
 +	}
++	/* round 116: the page sweetgl reads the queue's progress from (clientMemoryForType 0) */
++	g_shared_md = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, 16384, 16384);
++	if (g_shared_md != NULL) {
++		MaliShared *sh = (MaliShared *)g_shared_md->getBytesNoCopy();
++		bzero(sh, 16384);
++		sh->magic = MALI_SHARED_MAGIC;
++		sh->version = 1;
++		g_shared = sh;
++	}
++	IOLog("SWEET MALI: traps + shared queue page %s\n", g_shared != NULL ? "on" : "FAILED (selectors only)");
 +	g_ready = true;
 +	mali_selftest();
 +	mali_draw_test();

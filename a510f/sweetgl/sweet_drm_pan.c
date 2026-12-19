@@ -53,6 +53,24 @@
 #define SEL_SUBMIT_ASYNC 17
 #define SEL_WAIT_SEQ    18
 #define SEL_SURF_NATIVE 19      /* round 64: draw a display surface at 1080x1920 */
+/*
+ * Round 116: IOConnectTrap fast paths (no Mach message; ~75 SweetMali calls
+ * per frame cost backboardd ~7 ms of a ~80 ms home-swipe frame, round 115)
+ * and the kernel's read-only job queue page: "is job N done?" is a load.
+ * Older kernels: trap 3 fails, the selectors stay. SWEETGL_TRAPS=0: off.
+ */
+#define TRAP_SUBMIT     0       /* (jc, requirements, u64 out[2]) */
+#define TRAP_WAIT       1       /* (seq, block) */
+#define TRAP_FREE       2       /* (handle) */
+#define TRAP_HELLO      3
+#define QPAGE_MAGIC     0x4d515753u
+
+struct qpage {
+	uint32_t magic, version;
+	volatile uint64_t done, submitted, failed;
+};
+static const struct qpage *qpage;
+static int traps;
 
 struct sbo {
 	uint64_t gpu, map, size;
@@ -225,6 +243,23 @@ connect_dev(void)
 	}
 	dev_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
 	sweet_drm_log("sweetgl: SweetMali open, GPU product 0x%llx", (unsigned long long)out);
+	const char *e = getenv("SWEETGL_TRAPS");
+	if (e != NULL && e[0] == '0') {
+		sweet_drm_log("sweetgl: kernel traps off (SWEETGL_TRAPS=0)");
+		return;
+	}
+	if (IOConnectTrap0(conn, TRAP_HELLO) != KERN_SUCCESS) {
+		sweet_drm_log("sweetgl: no kernel traps (older kernel): selectors");
+		return;
+	}
+	mach_vm_address_t a = 0;
+	mach_vm_size_t sz = 0;
+	kern_return_t mk = IOConnectMapMemory64(conn, 0, mach_task_self(), &a, &sz, kIOMapAnywhere | kIOMapReadOnly);
+	if (mk == KERN_SUCCESS && sz >= sizeof(struct qpage) && ((const struct qpage *)(uintptr_t)a)->magic == QPAGE_MAGIC) {
+		qpage = (const struct qpage *)(uintptr_t)a;
+	}
+	traps = 1;
+	sweet_drm_log("sweetgl: kernel traps on, queue page %s (0x%x)", qpage != NULL ? "mapped" : "NOT mapped", mk);
 }
 
 int
@@ -307,6 +342,18 @@ seq_done(uint64_t seq, int block)
 	if (seq == 0 || async != 1) {
 		return 1;
 	}
+	if (qpage != NULL) {
+		if (qpage->done >= seq) {
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			return 1;
+		}
+		if (!block) {
+			return 0;
+		}
+	}
+	if (traps) {
+		return IOConnectTrap2(conn, TRAP_WAIT, (uintptr_t)seq, block ? 1u : 0u) == KERN_SUCCESS;
+	}
 	uint64_t in[2] = {seq, block ? 1u : 0u}, out = 0;
 	uint32_t n = 1;
 	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_WAIT_SEQ, in, 2, &out, &n);
@@ -354,7 +401,11 @@ close_bo(uint32_t handle)
 	int err = -EINVAL;
 	if (b != NULL) {
 		uint64_t in = handle;
-		IOConnectCallScalarMethod(conn, SEL_BO_FREE, &in, 1, NULL, NULL);
+		if (traps) {
+			IOConnectTrap1(conn, TRAP_FREE, (uintptr_t)handle);
+		} else {
+			IOConnectCallScalarMethod(conn, SEL_BO_FREE, &in, 1, NULL, NULL);
+		}
 		memset(b, 0, sizeof(*b));
 		err = 0;
 	}
@@ -390,7 +441,9 @@ submit_async(struct drm_panfrost_submit *s)
 	uint64_t in[2] = {s->jc, s->requirements}, out[2] = {0, 0};
 	uint32_t n = 2;
 	uint64_t c0 = now_ns();
-	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, 2, out, &n);
+	kern_return_t kr = traps ?
+	    IOConnectTrap3(conn, TRAP_SUBMIT, (uintptr_t)s->jc, (uintptr_t)s->requirements, (uintptr_t)out) :
+	    IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, 2, out, &n);
 	uint64_t seq = out[0];
 	uint64_t c1 = now_ns();
 	pthread_mutex_lock(&lock);

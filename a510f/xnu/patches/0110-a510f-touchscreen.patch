@@ -2087,7 +2087,7 @@ index 6f8dba3..6228adb 100644
  	if (error) {
  		return error;
  	}
-@@ -986,9 +1337,988 @@ sweet_mmc_init(void)
+@@ -986,9 +1337,993 @@ sweet_mmc_init(void)
  	printf("SWEET MMC: \"%s\": first LBA %llu, %llu MiB, %s\n",
  	    sm.name, sm.first_lba, sm.nsect * MMC_SECTOR >> 20,
  	    sm.writable ? "read-write" : "read-only");
@@ -2816,6 +2816,7 @@ index 6f8dba3..6228adb 100644
 +	auto_recovery();
 +}
 +
++volatile uint32_t a510f_g3d_req;        /* round 116: "g3d MHZ" -> (count << 16) | MHz, read by SweetMali.cpp (0122) */
 +static void
 +auto_run_line(const char *p)
 +{
@@ -2919,6 +2920,10 @@ index 6f8dba3..6228adb 100644
 +		} else {
 +			printf("SWEET AUTO: prof SECONDS\n");
 +		}
++	} else if (auto_word(&p, "g3d") && auto_int(&p, &a)) {
++		/* round 116: GPU clock (400, 534, 668 MHz) from the next GPU job; SweetMali logs the phase that ended */
++		static uint32_t g3d_n;
++		a510f_g3d_req = (++g3d_n << 16) | ((uint32_t)MAX(a, 0) & 0xffff);
 +	} else if (auto_word(&p, "log")) {
 +		printf("SWEET AUTO: note: %s\n", auto_skip(p));
 +	} else if (auto_word(&p, "recovery")) {
