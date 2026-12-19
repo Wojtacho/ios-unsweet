@@ -1950,3 +1950,111 @@ Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
   because MIF limits. Next: per-job GPU time by job type and target size,
   try G3D 400/533 MHz, look at MIF carefully (a CMU_MIF read once locked
   the bus, NOTES line ~1278).
+
+## 2026-12-19: 30 fps analysis (home-screen swipe) and round 116
+
+Goal: 30 fps (33.3 ms a frame) while swiping the home screen, keeping the
+original look (blurs, transparency, native 1080x1920).
+
+### The hardware, as it matters here
+
+- Exynos 7580: 8x Cortex-A53 (in-order, dual-issue, small L2 per cluster
+  of 4). Fine for parallel work, slow for one long serial thread: backboardd's
+  render thread (CoreAnimation + Mesa + kernel calls) is the CPU critical path.
+- Mali-T720 MP2 (Midgard, GPU_ID 0x0720): 2 shader cores, 1 tiler, ~1 pixel
+  and ~1 bilinear texel per core per clock: ~1.34 Gpix/s at 668 MHz. One
+  full 1080x1920 layer is 2.07 Mpx, so at most ~21 full-screen layer draws
+  fit in 33 ms even with perfect efficiency. No AFBC, single-target FBD
+  (SFBD), no hierarchical tiling. Job slots: JS0 fragment, JS1 vertex/tiler.
+- G3D clock: PLL 534/668/734/800 MHz (BUCK4 1.1 V for >534) or the
+  aclk_g3d_400 bus clock. DRAM (LPDDR3) is behind the MIF clock, which this
+  port leaves where S-Boot set it; the other A510F port saw G3D 400 beat 668
+  because of it (memory-starved), but our own November test had 400 ~40%
+  slower (compute-bound then). MIF registers are dangerous (one CMU_MIF read
+  locked the bus; a direct MIF write broke the PMIC I2C on the other port).
+- Display: S6E3FA3 in MIPI command mode; DECON scans a physically contiguous
+  buffer (ADD0 0x40800000, back buffer 0x41000000), the kernel triggers each
+  vsync (60 Hz, ~500 MB/s of DRAM reads even when nothing changes).
+
+### The frame pipeline
+
+CA (backboardd) -> Mesa st/panfrost in sweetgl.dylib -> sweet_drm_pan.c
+(DRM emulation over IOKit) -> SweetMali job queue (one worker, jobs strictly
+one after another: VT(A), F(A), VT(B), F(B)...) -> present thread copies the
+finished display surface into the DECON back buffer (avg 16 ms, pipelined:
+swap N+1 waits for present N) -> flip.
+
+### Measured budget (round 115, home swipes)
+
+- Real swipe rate: 11-14 frames per second (~80 ms a frame). The round's
+  18.8 fps average includes short idle frames.
+- GPU: ~38 ms a frame on average, 65-91 ms on slow frames (25-33 jobs).
+  1080x1920 screen: 1.86 passes a frame, ~13.3 ms per pass (VT+F);
+  1194x1164 + 1056x1068 variable-blur chain ~6 ms; tiny Nx1 targets
+  (backdrop statistics) 8-16 ms per 10 s window each. GPU busy 58-67%.
+- backboardd CPU: ~42-55 ms a frame (user 400-460 ms + sys ~225 ms per s),
+  ~100 draws a frame, ~75 SweetMali calls a frame (WAIT_SEQ 2900-4500 /
+  10 s, SUBMIT_ASYNC 1700-2900). 32% of its samples in the kernel;
+  _IOConnectCallScalarMethod 17% (~7 ms a frame), of which the SweetMali work
+  itself is ~3 ms: ~4 ms a frame is Mach message overhead.
+- swaps waited for the previous present 1.0-1.4 s per 10 s while swiping
+  (~7 ms a frame).
+- Failed GPU jobs (DATA_INVALID on the 1056x1068 tiler job, then its
+  fragment job): 460 in r115 (82 in r114); each costs a hard stop, 1 ms
+  sleep and a GPU reset, and a wrong blur that frame.
+- Background: WeatherWidget, trustd, CalendarWidgetExtension, CacheDelete,
+  mobileassetd take more CPU than backboardd during the first minutes;
+  they also share the DRAM bandwidth.
+
+So BOTH sides are ~2x too slow: GPU ~38 ms and CPU ~50 ms for a 33 ms
+frame, and they only partly overlap.
+
+### Levers, ranked (estimate a frame)
+
+CPU (backboardd):
+1. Kernel call overhead: IOConnectTrap + shared queue page (round 116):
+   ~4-5 ms.
+2. Present copy: let DECON scan CA's two display surfaces directly (flip,
+   no 8 MB copy): ~7 ms of swap wait, 16 ms of present CPU and ~17 MB of
+   DRAM traffic a frame. Needs contiguous memory for the display surfaces
+   (carveout size?) or the DECON SYSMMU; DECON's line offset handles the
+   1242-pixel surface stride. Research first.
+3. Mesa CPU: glthread (Mesa work on a second core; the sailfish frontend
+   stubs set_background_context, eagl.c entry points would need
+   _mesa_glthread_finish) or trimming state validation: 10-20 ms.
+4. Background daemons settle after a few minutes; measure late phases.
+
+GPU:
+1. Find what limits it: G3D 668/534/400 A/B in one boot (round 116). If
+   time scales with the clock -> compute-bound (fewer/cheaper passes,
+   overlap); if not -> DRAM-bound (cut bandwidth: present copy, DECON idle
+   scanout, MIF later and carefully).
+2. VT/F overlap: run VT(B) on JS1 while F(A) runs on JS0. Needs a tiler
+   heap per batch in Mesa (the shared 32 MB heap is why it is serial now).
+   Gain = the smaller of VT and F per pair; round 116 splits them.
+3. Fix the failed jobs (round 116 logs the bo origin of FBD / polygon
+   list / fault pointer; size steps and step-up pool hits are off again).
+4. Fewer full-screen passes (1.86 a frame: backdrop reads force the
+   ping-pong) and cheaper tiny statistics targets.
+5. DECON trigger only on new frames: saves idle scanout bandwidth.
+
+Honest expectation: 30 fps steady at native 1080x1920 with every blur is at
+the edge of what this GPU does; it needs 1-3 on the CPU side and 1-3 on
+the GPU side together. Each round measures before the next change.
+
+### Round 116 (commit 23e0964; sweetgl run 50490856278, kernel run 50490856374)
+
+- SweetMali: traps 0-3 (SUBMIT_ASYNC, WAIT_SEQ, BO_FREE, HELLO), counted as
+  "sel" 20-23 in the calls line; queue page (done/submitted/failed seq)
+  mapped read-only into each client; size steps + step-up hits off
+  (`sweetmali_class=1` on); "GPU time by target" as "WxH f jobs/ms v
+  jobs/ms"; "failed job ... FBD in bo ... (fresh/spare/pool/pool step
+  up/import, handed out N ms before)"; runtime G3D clock from the autopilot's
+  `g3d MHZ` with one "SWEET MALI phase N" line each (frames, avg gap,
+  <= 34 ms, GPU fragment / vertex+tiler totals, failed, 1080x1920 job
+  averages).
+- sweetgl: traps + queue page when trap 3 answers; selectors otherwise;
+  SWEETGL_TRAPS=0 off. Log line "sweetgl: kernel traps on, queue page
+  mapped".
+- Script twrp-write/scripts/round116.txt: round 115's steps, then after the
+  switcher a clock block: 4 phases of 8 home swipes at 668, 534, 400, 668.
