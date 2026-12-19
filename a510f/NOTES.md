@@ -2320,3 +2320,18 @@ the GPU side together. Each round measures before the next change.
   compiled fragment shader's Midgard stats (instructions, bundles, work
   registers, threads, spills, fbread/discard/early-z/blend shader), and
   each program's fragment source is logged once ("FSRC").
+
+### HANDOFF (2026-12-19, session ended mid-round 125)
+
+- Round 125 (commit 1881005, sweetgl run 50521488020) was running on the
+  phone via `glround.sh 50521488020 125`; results in
+  twrp-write/out/r125/log.txt (rerun the same command if missing).
+- Next: join "DRAWPROF s#i" (now with "| fs inst bund reg thr spill
+  fbread blendsh") with "DRAWGPU s#i"; read "FSRC <prog>" sources; pick
+  the fix. Leading candidate: Midgard framebuffer-fetch shaders (dock,
+  labels): midgard_compile.c emits TARGET_TILEBUF_WAIT alone in block 0
+  before the whole body; move it to just before the first load_output
+  (wait branch ends the block, schedule_barrier, then ld_tilebuffer), and
+  sink load_output / hoist independent texture fetches above it. Others:
+  pass splits (~5 ms each), no CRC on imported screen surfaces, 4
+  redundant opaque full-screen fills per frame (~2 ms).
