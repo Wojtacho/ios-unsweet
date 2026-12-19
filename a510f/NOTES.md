@@ -1871,3 +1871,23 @@ Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
   preload". SWEETGL_NOPRELOAD=0: off. Kernel = a510f-ios-boot-r113.tar.
   Next candidate: the 1194x1164 ping-pong (a copy-on-write rename of the
   texture the screen batch still reads would avoid those flushes).
+- Round 113 RESULT (out/r113):
+  - RTC (0147) works: I2C reads OK, valid fields, but the chip holds
+    2015-01-02 08:30:36 UTC (Samsung's reset date 2015-01-01 + ~32 h). It
+    lost its time at some point; build floor kept. Next: a time source
+    (kernel NTP over Wi-Fi: a510f_wifi.c already does DNS over a kernel UDP
+    socket), then WRITE the RTC (SEC..YEAR, UPDATE WUDR = bit 1 on S2MPU03)
+    so later boots without Wi-Fi have the time. iOS's timed did not set the
+    clock (status bar 10:01 Cupertino in both rounds = build floor).
+  - No-preload: 914 of 5133 screen passes skipped it; GPU per screen
+    fragment job 7.6 ms (r112 7.3), swipe frame gaps avg 65-77 ms (r112
+    70-73): NO measurable gain. Screenshots: home/folders identical (<0.1%);
+    Safari differs by page state (region banner), switcher background is
+    the blurred home screen (r112: black) - not a regression. Kept on.
+  - backboardd (r112 profile + SweetMali calls): BO_NEW (sel 10) costs
+    0.4-1.5 s per 10 s while swiping, single calls up to 107 ms (bzero +
+    dc_civac of the whole bo while backboardd waits; most are fresh, not
+    pool hits). Kernel PCs: ml_set_interrupts_enabled (interrupts-off
+    stretches), bzero, memcmp_zero, bo_new, FlushPoC, bo_make, gpu_unmap.
+    Round 114: pre-zeroed bo pool filled by a background thread + per-call
+    time split, to take allocation off backboardd's frame path.
