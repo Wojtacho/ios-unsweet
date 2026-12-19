@@ -8,27 +8,30 @@ It is a fork of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet
 
 > Experimental, not a usable phone OS. Many things are missing or stubbed, and Apple's security model is mostly switched off. The iOS root replaces Android: it is written over the `SYSTEM`..`USERDATA` partitions, so **Android and its data are erased**.
 
-## Status (2026-11-17)
+## Status (2026-12-19)
 
-- Boots with a **boot screen** (Apple logo and progress bar, no kernel text) to the lock screen in about 1 minute 20 seconds.
-- Lock screen, home screen, Control Center, notification center, Settings, widgets, wallpapers, app switcher and 28 stock apps.
-- **The GPU draws iOS.** CoreAnimation renders through Mesa's panfrost driver (`sweetgl.dylib`) on the Mali-T720, with blurs, transparency and vibrancy as on an iPhone. Home-screen swipes run at about **12 frames per second**; the panel is updated up to 60 times a second.
-- All **8 CPU cores** run iOS.
-- Touchscreen, power / volume / Home buttons, real battery percentage and charging state.
+- Boots with a **boot screen** (iOS's own Apple logo and a progress bar, no kernel text) to the lock screen. Boot got 30 seconds shorter in November, once the kernel stopped waiting for a real-time clock it does not have.
+- Lock screen, home screen, Control Center, notification center, Settings, widgets, wallpapers, app switcher and the stock apps.
+- **Wi-Fi works.** The kernel drives the BCM43454 chip, joins a WPA2 network and hands `en0` to iOS, and iOS's own configd takes it from there (DHCP, routes, DNS). **Safari loads real web pages** over HTTPS.
+- **The GPU draws iOS.** CoreAnimation renders through Mesa's panfrost driver (`sweetgl.dylib`) on the Mali-T720, with blurs, transparency and vibrancy as on an iPhone. The screen itself is drawn at the panel's native 1080×1920. Home-screen swipes run at about **11–15 frames per second**; the goal now is a steady 30.
+- All **8 CPU cores** run iOS, at 1.4 GHz.
+- Touchscreen, power / volume / Home buttons, vibration on Home presses, real battery percentage and charging state.
 
 ## What works
 
 | Area | State |
 | --- | --- |
 | Boot | Samsung S-Boot (stock, OEM unlocked) → our 64-bit shim in the `BOOT` partition → XNU. Quiet boot screen drawn by the kernel (`sweetboot=1`); the text console only appears when something fails. TWRP stays in `RECOVERY` for logs and root writes |
-| CPU | All 8 Cortex-A53 cores via PSCI at 1.2 GHz. 4 KB hardware pages under XNU's 16 KB VM pages, GIC-400 (GICv2) interrupts, timers |
-| Memory | 1.7 GB of the 2 GB (`0x44000000`–`0xaec00000`), memory compressor, jetsam limits tuned for 2 GB |
-| Storage | Own DW-MMC eMMC driver with 64-bit IDMAC DMA (~63 MB/s); the iOS root is a journaled HFS+ volume over `SYSTEM`..`USERDATA` (14.4 GiB), read/write |
+| CPU | All 8 Cortex-A53 cores via PSCI at 1.4 GHz. 4 KB hardware pages under XNU's 16 KB VM pages, GIC-400 (GICv2) interrupts, timers |
+| Memory | 1.7 GB of the 2 GB (`0x44000000`–`0xaec00000`), memory compressor, jetsam limits tuned for 2 GB. Freed IOSurfaces that iOS keeps around give their pixel memory back |
+| Storage | Own DW-MMC eMMC driver with 64-bit IDMAC DMA (~63 MB/s); the iOS root is a journaled HFS+ volume over `SYSTEM`..`USERDATA` (14.4 GiB), read/write. Each boot clears the temporary files that crashing extensions leave behind (they once filled the disk) |
 | iOS userland | Real iPhone 8 Plus 16.7.16 root filesystem, cryptexes and shared cache. The A11 userland runs on ARMv8.0 Cortex-A53 cores |
-| Display | Kernel IOSurface + IOMobileFramebuffer services; iOS sees an iPhone 8 Plus panel (1242×2208). Each frame is scaled to the 1080×1920 S6E3FA3 AMOLED on 4 CPUs into a double buffer and shown through DECON in MIPI command mode (the kernel triggers DECON every vsync) |
+| Display | Kernel IOSurface + IOMobileFramebuffer services; iOS sees an iPhone 8 Plus panel (1242×2208) and keeps its layout. sweetgl draws the screen at the 1080×1920 of the S6E3FA3 AMOLED, which the kernel shows 1:1. Anything else still drawn at 1242×2208 is scaled on 4 CPUs. Frames go into a double buffer and out through DECON in MIPI command mode (the kernel triggers DECON every vsync) |
 | GPU | Mali-T720 MP2 (Midgard) at 668 MHz: kernel driver `SweetMali` (power, clocks, page tables, an asynchronous job queue, buffer objects, IOSurface import). Mesa panfrost GLES for iOS (`sweetgl.dylib`) is loaded into backboardd and drives CoreAnimation's OpenGL ES renderer |
 | Touch | Touchscreen over I²C, HID digitizer events, mapped 1:1 onto the scaled picture |
 | Buttons | Power, volume up/down, Home as HID keys |
+| Vibration | The ERM motor (S2MPU03 LDO34) buzzes on every Home press. iOS's own haptics do not reach it: an iPhone 8 Plus expects a Taptic Engine |
+| Wi-Fi | BCM43454 over SDIO (DW-MMC 1, 25 MHz) with an in-kernel driver: firmware download, scan, WPA2 join through the firmware's supplicant, and an `en0` interface. Stand-ins for IOEthernetInterface and IONetworkStack let configd adopt it. Firmware and network settings are written to the phone from TWRP, never to git |
 | Battery | SM5705 fuel gauge: percentage, voltage, current, temperature; charging inferred from the current |
 | Device identity | iPhone 8 Plus (iPhone10,2), Home-button UI |
 | Activation | mobileactivationd's own "Hactivation" path, chosen through device-tree security status. No Apple servers involved |
@@ -36,12 +39,12 @@ It is a fork of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet
 
 ## What does not work (yet)
 
-- **No Wi-Fi, Bluetooth, cellular, audio, camera, sensors, GPS or Touch ID.** Wi-Fi (for the web browser) is the next big project.
-- **Speed:** about 12 fps when swiping. The GPU has to draw the iPhone's 1242×2208 picture several times a frame, and memory bandwidth is the limit.
-- **Folders and app switcher:** the frosted square behind folder icons and the open folder's panel are missing, the app switcher's background is black, and cards of apps not opened since boot are blank (no JPEG codec for snapshots).
+- **No Bluetooth, cellular, audio, camera, sensors, GPS, Touch ID or SD card** (the SD slot is probed, but nothing reads a card yet). Wi-Fi is slow (about 230 KB/s at best).
+- **Speed:** about 11–15 fps when swiping. Two things limit it. The GPU draws the screen in about 4 separate passes per frame, and each pass reloads and saves the whole screen. backboardd also spends about 60 ms of CPU per frame. Tests in December showed that the CPU scaling step is not what holds it back.
+- **Folders and app switcher:** the frosted square behind folder icons is missing, and the open folder's panel only shows sometimes. Cards of apps not opened since boot are blank (no JPEG codec for snapshots).
 - **No Metal**: anything that needs Metal (the 3D Earth wallpaper, some effects) does not work.
 - A few GPU jobs per second still fail (Mali `DATA_INVALID`); the frame is redrawn, but it costs time.
-- Some crash-looping daemons are not started (`sweetnoexec`: bluetoothd, fairplayd, speech synthesizers, vmd); widget and poster extensions run at background priority.
+- Some crash-looping daemons are not started (`sweetnoexec`: bluetoothd, fairplayd, nanotimekitcompaniond, speech synthesizers, vmd), and neither are ReportCrash or the Spotlight indexing extensions. Widget and poster extensions run at background priority from 20 seconds after boot.
 - **Security is off:** permissive code signing (AMFI) and sandbox policies, a stub AppleKeyStore, no data protection. Do not put anything personal on it.
 
 Planned work is listed in [`ideas.md`](ideas.md); the engineering log is [`a510f/NOTES.md`](a510f/NOTES.md).
@@ -69,6 +72,7 @@ Everything builds on GitHub Actions. Pushes to `a510f` start the matching workfl
 | `a510f-repack` | Boot image only, reusing the newest kernel (boot-args, device tree, shim): a few minutes | `a510f/boot-args.txt`, `a510f/shim/`, `a510f/tools/mkadt_a510f.py` |
 | `a510f-iosroot` | The iOS root image from the iPhone 8 Plus IPSW | `tools/mkiosroot.sh`, `a510f/tools/a510f-root-tweaks.py`, `a510f/apps.txt` |
 | `a510f-sweetgl` | `sweetgl.dylib`: Mesa panfrost GLES for iOS (macOS runner, about an hour) | `a510f/sweetgl/` |
+| `a510f-ksym` | Names the kernel addresses in a CPU profile without downloading the kernel | a profile's addresses |
 
 The kernel and sweetgl builds run on GitHub's Intel macOS runners, which are sometimes unavailable: a job that waits 15 minutes without a runner is cancelled and has to be re-run.
 
@@ -80,8 +84,8 @@ The iOS root cannot go through Odin (S-Boot refuses non-Samsung images for `SYST
 
 | Path | What |
 | --- | --- |
-| `a510f/xnu/patches/` | A510F kernel patches (on top of `xnu/patches/`): eMMC, GICv2, 4 KB pages, SMP, touch, battery, framebuffer (fit, double buffer, boot screen), IOSurface, scaler, the Mali GPU driver (`0122`), `sweetenv`, jetsam, CPU profiler |
-| `a510f/xnu/gen/` | Generators for the larger patches (`gen.sh`: SweetSurface and framebuffer; `mali_patch.py`: SweetMali) |
+| `a510f/xnu/patches/` | A510F kernel patches (on top of `xnu/patches/`): eMMC, GICv2, 4 KB pages, SMP, touch, battery, framebuffer (fit, double buffer, boot screen), IOSurface, scaler, the Mali GPU driver (`0122`), `sweetenv`, jetsam, CPU profiler, Wi-Fi (`0135`), memory and frame-timing logs |
+| `a510f/xnu/gen/` | Generators for the larger patches (`gen.sh`: SweetSurface and framebuffer; `mali_patch.py`: SweetMali; `wifi/mk0135.py`: Wi-Fi and vibration) |
 | `a510f/shim/` | The 64-bit boot shim |
 | `a510f/tools/` | ADT builder, root tweaks, kernel log reader (`mmclog_pull.py`), HFS+ and dyld cache helpers |
 | `a510f/sweetgl/` | GPU user space: panfrost DRM over SweetMali, Mesa fix-ups, adapter for sailfish's EAGL shim, build script |

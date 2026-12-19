@@ -41,11 +41,13 @@ sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/standalone/update/ramdisk/arm64SU
 The library is not a file of its own. It is padded to 64 MiB and written from
 TWRP over the data blocks of `arm64SURamDisk.dmg`, a large file of the iOS root
 that this port never uses, so a new build needs no root rewrite (write, then
-read back and compare the SHA-256). dyld stops backboardd if an inserted
+read back and compare the SHA-256). The last MiB of that region holds the
+Wi-Fi firmware and NVRAM, and writing sweetgl keeps it. dyld stops backboardd if an inserted
 library is missing or broken: keep the old one until the new one is written.
 
 Environment switches (through `sweetenv`, comma-separated, no commas inside a
 value): `SWEETGL_FINISH=0` ends a frame with glFlush instead of glFinish,
-`SWEETGL_AUTOSCISSOR=0` turns off the per-draw scissor, `SWEETGL_TRACE=N`
+`SWEETGL_AUTOSCISSOR=0` turns off the per-draw scissor, `SWEETGL_NATIVE=0`
+(or the boot-arg `sweetfb_native=0`) draws the screen at 1242x2208 again, `SWEETGL_TRACE=N`
 traces draws from N seconds after start, `SGLP=XxYxWxH` logs the draws over
 one screen rectangle (1242x2208 pixels, top-left origin).
