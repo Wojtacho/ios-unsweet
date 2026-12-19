@@ -168,6 +168,13 @@ static struct {
 	uint32_t sf, sv;                /* the same on 1080x1920 (the screen) */
 	uint64_t sf_us, sv_us;
 	uint32_t n;                     /* phase number */
+	/*
+	 * Round 121: swipe frames only: presents with >= 10 GPU jobs since the
+	 * last one, 1..120 ms after it (the ~10 Hz 4-job frames between swipes
+	 * made the plain average meaningless). Gap bins <=17, 34, 50, 67, 100, 120.
+	 */
+	uint32_t big, big_bin[6];
+	uint64_t big_us;
 } g_ph;
 /*
  * Round 116: where the memory of a failing job came from. Every bo handed out
@@ -926,6 +933,10 @@ phase_end(uint32_t next_mhz)
 		    g_ph.n, g_mhz_now, ns / 1000000, g_ph.frames, g_ph.frames ? g_ph.gap_us / 1000 / g_ph.frames : 0, g_ph.fast,
 		    g_ph.fj, g_ph.f_us / 1000, g_ph.vj, g_ph.v_us / 1000, g_ph.failed,
 		    g_ph.sf, g_ph.sf ? g_ph.sf_us / g_ph.sf : 0, g_ph.sv, g_ph.sv ? g_ph.sv_us / g_ph.sv : 0);
+		uint64_t fps10 = g_ph.big_us ? (uint64_t)g_ph.big * 10000000ull / g_ph.big_us : 0;
+		IOLog("SWEET MALI phase %u swipe frames: %u, %llu.%llu fps (avg gap %llu ms) | gaps <=17 ms %u, <=34 %u, <=50 %u, <=67 %u, <=100 %u, <=120 %u\n",
+		    g_ph.n, g_ph.big, fps10 / 10, fps10 % 10, g_ph.big ? g_ph.big_us / 1000 / g_ph.big : 0,
+		    g_ph.big_bin[0], g_ph.big_bin[1], g_ph.big_bin[2], g_ph.big_bin[3], g_ph.big_bin[4], g_ph.big_bin[5]);
 	}
 	uint32_t n = g_ph.n + 1;
 	bzero(&g_ph, sizeof(g_ph));
@@ -1404,6 +1415,12 @@ sweetmali_frame_mark(uint64_t gap_abs)
 		g_ph.frames++;
 		g_ph.gap_us += gap / 1000;
 		g_ph.fast += gap <= 34ull * 1000000;
+	}
+	if (gap > 0 && gap <= 120ull * 1000000 && jobs >= 10) {
+		uint64_t ms = gap / 1000000;
+		g_ph.big++;
+		g_ph.big_us += gap / 1000;
+		g_ph.big_bin[ms <= 17 ? 0 : ms <= 34 ? 1 : ms <= 50 ? 2 : ms <= 67 ? 3 : ms <= 100 ? 4 : 5]++;
 	}
 	if (gap < 60ull * 1000000 || gap > 250ull * 1000000 || g_slow_lock == NULL) {
 		return;                                 /* fast, or idle (not a frame of an animation) */

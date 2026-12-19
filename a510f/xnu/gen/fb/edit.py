@@ -1417,9 +1417,11 @@ rep("""		OSSafeReleaseNULL(rmap);
 	if (fFlip && fDraw != fBufVA[fShown]) {
 		flipTo(fShown ^ 1);
 	}""")
-rep("""	uint64_t            fTSwapWait;     /* swaps waiting for the previous present (async) */""",
-    """	uint64_t            fTSwapWait;     /* swaps waiting for the previous present (async) */
-	bool                fQueued;        /* round 120: a swapped frame waits behind the running present */""")
+# round 121: fQueued beside fPresentBusy (after fTSwapWait it broke 0144's context: CI skipped 0144)
+rep("""	bool                fPresentBusy;
+	static void presentFired(""", """	bool                fPresentBusy;
+	bool                fQueued;        /* round 120: a swapped frame waits behind the running present */
+	static void presentFired(""")
 rep("""static uint32_t             sweet_fb_async = 1;""", """static uint32_t             sweet_fb_async = 1;
 
 /*

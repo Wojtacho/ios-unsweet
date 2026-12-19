@@ -74,7 +74,7 @@ new file mode 100644
 +} prof_names[PROF_NAMES];
 +static uint32_t prof_ticks, prof_bbd, prof_lost;
 +/* round 46: every process: key = name index << 56 | kernel << 55 | pc & 2^47-1 */
-+#define PROF2_SLOTS     32768
++#define PROF2_SLOTS     131072  /* round 121: 32768 lost ~100k samples a profile */
 +static struct prof_slot prof_tab2[PROF2_SLOTS];
 +static volatile int prof_on;
 +static int prof_seconds;
@@ -310,9 +310,9 @@ new file mode 100644
 +		done_n[bi] = 1;
 +		static uint8_t used2[PROF2_SLOTS];
 +		bzero(used2, sizeof(used2));
-+		for (int q = 0; q < 38; q++) {
++		for (int q = 0, bb = strcmp(prof_names[bi].name, "backboardd") == 0; q < (bb ? 110 : 38); q++) {
 +			int best = -1;
-+			uint64_t want_caller = q < 14 ? 0 : (1ull << 54);
++			uint64_t want_caller = q < (bb ? 40 : 14) ? 0 : (1ull << 54);
 +			for (int i = 0; i < PROF2_SLOTS; i++) {
 +				if (!used2[i] && prof_tab2[i].key != 0 && (int)(prof_tab2[i].key >> 56) == bi &&
 +				    (prof_tab2[i].key & (1ull << 54)) == want_caller &&

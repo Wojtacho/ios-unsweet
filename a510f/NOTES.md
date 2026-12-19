@@ -2201,3 +2201,28 @@ the GPU side together. Each round measures before the next change.
   swapped before it was queued, whose GPU jobs come earlier in order.
 - sweetgl: imported IOSurfaces of 1080x1920x4 bytes and up remember their
   id; fragment submits name them.
+
+### Round 120 RESULT (sweetgl run 50508713692, xnu run 50508713664)
+
+- 0144 (frame pacing log) was SKIPPED by CI: the new fQueued member sat in
+  its context (after fTSwapWait). No SWEET FPS lines, no phase frame
+  counts, no slow-frame log. Everything else ran: 0 failed jobs, shots fine
+  (no mixed frames seen), display guard 0-14 waits / 0-101 ms per 2 s, no
+  timeouts. SWEET MEM: up to 188 frames/10 s (r119: 181), swaps still
+  waited 1.2-2.0 s per 10 s while swiping (both frames in flight).
+- GPU is the busy side while swiping: SWEET MALI queue windows show GPU
+  busy 1.6-1.9 s per 2 s (80-95%) in r119 AND r120. The phase averages
+  (~50%) include the pauses. In r119, many "slow frames" are ~100 ms
+  frames with 4 GPU jobs and 0 ms GPU (a ~10 Hz animation between swipes),
+  which pulled the phase "avg gap" to ~50 ms; SWEET FPS per second
+  reached 20-25 in swipe seconds.
+
+### Round 121 (kernel only; sweetgl stays r120)
+
+- fQueued moved beside fPresentBusy; 0144 checked to apply on the
+  generated 0125 (git apply --check).
+- Phase report: "swipe frames" = presents with >= 10 GPU jobs since the
+  last, 1-120 ms apart: count, fps, gap bins.
+- 0131 profiler: 131072-slot table (r119 lost ~100k samples), 40 PCs and
+  70 caller frames for backboardd; the profile now runs in a 3rd 668 MHz
+  swipe phase (round121.txt), not 2 min after boot.
