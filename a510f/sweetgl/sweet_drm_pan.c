@@ -42,6 +42,7 @@
 #include "xf86drm.h"
 #include "drm-uapi/panfrost_drm.h"
 #include "sweet_drm.h"
+#include "sweet_pass.h"
 
 #define SEL_BO_NEW      10
 #define SEL_BO_FREE     11
@@ -94,6 +95,7 @@ static uint64_t win_t0, win_job_us, win_call_ns, win_max_us;
 static uint32_t win_n, win_frag;
 static uint32_t win_bo_new, win_bo_close, win_imports;  /* round 50: kernel buffer churn */
 uint32_t sweet_drm_win_fbfetch, sweet_drm_win_draws;    /* round 52: eagl.c counts */
+struct sweet_pass_stats sweet_pass_stats;               /* round 112: Mesa pan_job.c fills it */
 static struct rusage win_ru;
 
 static uint64_t
@@ -142,6 +144,23 @@ win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 	    (unsigned long long)(win_max_us / 1000), (unsigned long long)(win_call_ns / 1000000u),
 	    (unsigned long long)(usr / 1000), (unsigned long long)(sys / 1000), win_bo_new, win_bo_close, win_imports,
 	    sweet_drm_win_draws, sweet_drm_win_fbfetch);
+	/* round 112: render passes on big targets by the reason they ended */
+	if (sweet_pass_stats.n != 0) {
+		sweet_drm_log("sweetgl: PASS %u passes on big targets (%u not listed); per reason: target n preload clear full avg-extent%% draws",
+		    sweet_pass_stats.n, sweet_pass_stats.dropped);
+		for (int i = 0; i < SWEET_PASS_ROWS; i++) {
+			const struct sweet_pass_row *r = &sweet_pass_stats.r[i];
+			if (r->n == 0) {
+				continue;
+			}
+			uint64_t area = (uint64_t)r->w * r->h * r->n;
+			sweet_drm_log("sweetgl: PASS   %ux%u n %u pre %u clr %u full %u ext %u%% draws %u | %s%s%.0u%s%.0u",
+			    r->w, r->h, r->n, r->preload, r->clear, r->full,
+			    (unsigned)(area ? r->px * 100 / area : 0), r->draws, r->why ? r->why : "?",
+			    r->rw ? " by " : "", r->rw, r->rw ? "x" : "", r->rh);
+		}
+		memset(&sweet_pass_stats, 0, sizeof(sweet_pass_stats));
+	}
 	win_bo_new = win_bo_close = win_imports = 0;
 	sweet_drm_win_draws = sweet_drm_win_fbfetch = 0;
 	win_t0 = 0;
