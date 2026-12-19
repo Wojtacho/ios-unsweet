@@ -114,6 +114,15 @@ static bool g_pll_on, g_pll_failed;
 extern "C" volatile uint32_t a510f_g3d_vsel;    /* a510f_touch.c */
 extern "C" uint32_t a510f_g3d_mhz;
 static IOLock *g_lock;
+/*
+ * Round 114: the GPU page tables, VA allocator and AS0 MMU commands have their
+ * own lock. g_lock is held by the queue worker for the whole of every GPU job
+ * (up to ~60 ms), and BO_NEW/BO_FREE took it for gpu_map/gpu_unmap: a buffer
+ * allocation in backboardd waited for the running job (BO_NEW up to 107 ms,
+ * round 112). Mapping unused VA while a job runs is what Linux panfrost does.
+ * Lock order: g_lock, then g_mmu (the reset after a failed job takes both).
+ */
+static IOLock *g_mmu;
 static uint64_t *g_l0;
 static uint64_t g_l0_pa;
 static SInt64 g_bo_bytes;
@@ -584,7 +593,9 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
 	}
 	wr(g_gpu, JS(js, JS_COMMAND), 3);               /* HARD_STOP */
 	IOSleep(1);
+	IOLockLock(g_mmu);                              /* no page-table update during the reset */
 	gpu_reset();
+	IOLockUnlock(g_mmu);
 	return kIOReturnIOError;
 }
 
@@ -1072,10 +1083,10 @@ SweetMaliBO::free()
 		if (idleSeq == 0 || !mali_queue_wait(idleSeq, true)) {
 			mali_queue_idle();              /* no queued job still reads it */
 		}
-		IOLockLock(g_lock);
+		IOLockLock(g_mmu);
 		gpu_unmap(gpuVA, size);
 		va_free(gpuVA, vaSize ? vaSize : size);
-		IOLockUnlock(g_lock);
+		IOLockUnlock(g_mmu);
 	}
 	if (owned) {
 		OSAddAtomic64(-(SInt64)size, &g_bo_bytes);
@@ -1085,6 +1096,172 @@ SweetMaliBO::free()
 	OSSafeReleaseNULL(md);
 	OSSafeReleaseNULL(surface);
 	OSObject::free();
+}
+
+/*
+ * Round 114: zeroed, cache-clean memory made ahead of time. BO_NEW zeroed and
+ * cleaned every new bo in full while backboardd waited (bzero and
+ * FlushPoC_DcacheRegion are near the top of its kernel profile, round 112).
+ * Sizes that missed at least twice in the last 3 s get one spare (two when
+ * they missed 6+ times), made by a background thread in 1 MB steps; spares
+ * not taken within 3 s are freed. At most 16 MB of spares (RAM is tight while
+ * swiping), bos of at most 8 MB. sweetmali_spare=0: off.
+ */
+#define SPARE_N       12
+#define SPARE_BYTES   (16ull << 20)
+#define SPARE_MAX_BO  (8ull << 20)
+#define SPARE_MISS_N  64
+#define SPARE_WINDOW_NS (3ull * NSEC_PER_SEC)
+static struct { IOBufferMemoryDescriptor *md; uint64_t size, at; } g_spare[SPARE_N];
+static uint32_t g_spare_n;
+static uint64_t g_spare_bytes;
+static struct { uint64_t size, at; } g_miss[SPARE_MISS_N];
+static uint32_t g_miss_next;
+static IOLock *g_spare_lock;
+static int g_spare_on = -1;
+/* BO_NEW time split (mach time units) and counts, printed with the call stats */
+static struct { uint64_t alloc, zero, flush, lockw, gpumap, usermap; uint32_t n, spare_hit; } g_bn;
+
+static IOBufferMemoryDescriptor *
+spare_take(uint64_t size)
+{
+	if (g_spare_on <= 0 || g_spare_lock == NULL) {
+		return NULL;
+	}
+	IOBufferMemoryDescriptor *md = NULL;
+	IOLockLock(g_spare_lock);
+	for (uint32_t i = 0; i < g_spare_n; i++) {
+		if (g_spare[i].size == size) {
+			md = g_spare[i].md;
+			g_spare_bytes -= size;
+			g_spare[i] = g_spare[--g_spare_n];
+			break;
+		}
+	}
+	IOLockUnlock(g_spare_lock);
+	return md;
+}
+
+static void
+spare_miss(uint64_t size)
+{
+	if (g_spare_on <= 0 || g_spare_lock == NULL || size > SPARE_MAX_BO) {
+		return;
+	}
+	IOLockLock(g_spare_lock);
+	g_miss[g_miss_next % SPARE_MISS_N].size = size;
+	g_miss[g_miss_next % SPARE_MISS_N].at = mach_absolute_time();
+	g_miss_next++;
+	IOLockWakeup(g_spare_lock, &g_spare_n, false);
+	IOLockUnlock(g_spare_lock);
+}
+
+/* how many spares of size are wanted now (lock held) */
+static uint32_t
+spare_wanted(uint64_t size, uint64_t now)
+{
+	uint32_t c = 0;
+	for (uint32_t i = 0; i < SPARE_MISS_N; i++) {
+		uint64_t ns = 0;
+		if (g_miss[i].size != size || g_miss[i].at == 0) {
+			continue;
+		}
+		absolutetime_to_nanoseconds(now - g_miss[i].at, &ns);
+		c += ns < SPARE_WINDOW_NS;
+	}
+	return c >= 6 ? 2 : c >= 2 ? 1 : 0;
+}
+
+static void
+spare_thread(void *, int)
+{
+	for (;;) {
+		/* free spares that went unused, then make one wanted spare per pass */
+		IOBufferMemoryDescriptor *drop[SPARE_N];
+		uint32_t nd = 0;
+		uint64_t make = 0;
+		IOLockLock(g_spare_lock);
+		uint64_t now = mach_absolute_time();
+		for (uint32_t i = 0; i < g_spare_n;) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(now - g_spare[i].at, &ns);
+			if (ns > SPARE_WINDOW_NS && spare_wanted(g_spare[i].size, now) == 0) {
+				drop[nd++] = g_spare[i].md;
+				g_spare_bytes -= g_spare[i].size;
+				g_spare[i] = g_spare[--g_spare_n];
+			} else {
+				i++;
+			}
+		}
+		for (uint32_t i = 0; i < SPARE_MISS_N && make == 0; i++) {
+			uint64_t sz = g_miss[i].size;
+			if (sz == 0 || g_spare_n >= SPARE_N || g_spare_bytes + sz > SPARE_BYTES) {
+				continue;
+			}
+			uint32_t have = 0;
+			for (uint32_t k = 0; k < g_spare_n; k++) {
+				have += g_spare[k].size == sz;
+			}
+			if (have < spare_wanted(sz, now)) {
+				make = sz;
+				g_spare_bytes += sz;            /* reserved while it is made */
+			}
+		}
+		if (make == 0) {
+			if (nd == 0) {
+				uint64_t dl = 0;
+				clock_interval_to_deadline(500, kMillisecondScale, &dl);
+				IOLockSleepDeadline(g_spare_lock, &g_spare_n, dl, THREAD_UNINT);
+			}
+			IOLockUnlock(g_spare_lock);
+			for (uint32_t i = 0; i < nd; i++) {
+				drop[i]->release();
+			}
+			continue;
+		}
+		IOLockUnlock(g_spare_lock);
+		for (uint32_t i = 0; i < nd; i++) {
+			drop[i]->release();
+		}
+		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared, make, 16384);
+		if (md != NULL) {
+			uint8_t *p = (uint8_t *)md->getBytesNoCopy();
+			for (uint64_t off = 0; off < make; off += (1ull << 20)) {
+				uint64_t n = make - off < (1ull << 20) ? make - off : (1ull << 20);
+				bzero(p + off, n);
+				dc_civac(p + off, n);
+				IOSleep(1);                     /* never hog a CPU */
+			}
+		}
+		IOLockLock(g_spare_lock);
+		if (md != NULL && g_spare_n < SPARE_N) {
+			g_spare[g_spare_n].md = md;
+			g_spare[g_spare_n].size = make;
+			g_spare[g_spare_n].at = mach_absolute_time();
+			g_spare_n++;
+			md = NULL;
+		} else {
+			g_spare_bytes -= make;
+		}
+		IOLockUnlock(g_spare_lock);
+		OSSafeReleaseNULL(md);
+	}
+}
+
+static void
+spare_start(void)
+{
+	int v = 1;
+	PE_parse_boot_argn("sweetmali_spare", &v, sizeof(v));
+	g_spare_lock = IOLockAlloc();
+	thread_t th;
+	g_spare_on = v != 0 && g_spare_lock != NULL &&
+	    kernel_thread_start(spare_thread, NULL, &th) == KERN_SUCCESS;
+	if (g_spare_on > 0) {
+		thread_deallocate(th);
+	}
+	IOLog("SWEET MALI: spare bo memory %s\n", g_spare_on > 0 ? "on" : "off");
 }
 
 /* GPU-map md (size rounded to 4 KB) and map it into task. */
@@ -1100,7 +1277,10 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache, 
 	md->retain();
 	bo->exec = exec;
 	bo->size = (size + 4095) & ~4095ull;
-	IOLockLock(g_lock);
+	uint64_t tl0 = mach_absolute_time();
+	IOLockLock(g_mmu);
+	uint64_t tl1 = mach_absolute_time();
+	g_bn.lockw += tl1 - tl0;
 	uint64_t va = exec ? va_alloc_exec(bo->size) : 0;
 	if (exec && va == 0) {
 		static unsigned full;
@@ -1134,11 +1314,14 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache, 
 			    bo->size, va == 0 ? "VA full" : "page tables full", g_va_used * VA_GRAN >> 20, g_ntables);
 		}
 	}
-	IOLockUnlock(g_lock);
+	IOLockUnlock(g_mmu);
+	uint64_t tl2 = mach_absolute_time();
+	g_bn.gpumap += tl2 - tl1;
 	if (ok && task != NULL) {
 		bo->userMap = md->createMappingInTask(task, 0, kIOMapAnywhere | cache);
 		ok = bo->userMap != NULL;
 	}
+	g_bn.usermap += mach_absolute_time() - tl2;
 	if (!ok) {
 		bo->release();
 		return NULL;
@@ -1153,13 +1336,28 @@ bo_new(uint64_t size, task_t task, bool exec)
 		return NULL;
 	}
 	size = (size + 16383) & ~16383ull;
-	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-	    kIODirectionInOut | kIOMemoryKernelUserShared, size, 16384);
-	if (md == NULL) {
-		return NULL;
+	uint64_t t0 = mach_absolute_time();
+	IOBufferMemoryDescriptor *md = task != NULL ? spare_take(size) : NULL;
+	if (md != NULL) {
+		g_bn.spare_hit++;
+	} else {
+		if (task != NULL) {
+			spare_miss(size);
+		}
+		md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared, size, 16384);
+		if (md == NULL) {
+			return NULL;
+		}
+		uint64_t t1 = mach_absolute_time();
+		g_bn.alloc += t1 - t0;
+		bzero(md->getBytesNoCopy(), size);
+		uint64_t t2 = mach_absolute_time();
+		g_bn.zero += t2 - t1;
+		dc_civac(md->getBytesNoCopy(), size);
+		g_bn.flush += mach_absolute_time() - t2;
 	}
-	bzero(md->getBytesNoCopy(), size);
-	dc_civac(md->getBytesNoCopy(), size);
+	g_bn.n++;
 	SweetMaliBO *bo = bo_make(md, size, task, kIOMapWriteCombineCache, exec);
 	md->release();
 	if (bo != NULL) {
@@ -1560,6 +1758,45 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		}
 		IOLog("%s | pool new %u/%u import %u/%u\n", line, g_pool_hit, g_pool_hit + g_pool_miss, g_imp_hit, g_imp_hit + g_imp_miss);
 		g_pool_hit = g_pool_miss = g_imp_hit = g_imp_miss = 0;
+		/* round 114: where fresh BO_NEW time goes, and the sizes that missed */
+		uint64_t a = 0, z = 0, f = 0, lw = 0, gm = 0, um = 0;
+		absolutetime_to_nanoseconds(g_bn.alloc, &a);
+		absolutetime_to_nanoseconds(g_bn.zero, &z);
+		absolutetime_to_nanoseconds(g_bn.flush, &f);
+		absolutetime_to_nanoseconds(g_bn.lockw, &lw);
+		absolutetime_to_nanoseconds(g_bn.gpumap, &gm);
+		absolutetime_to_nanoseconds(g_bn.usermap, &um);
+		char sizes[160];
+		sizes[0] = 0;
+		if (g_spare_lock != NULL) {
+			IOLockLock(g_spare_lock);
+			uint64_t now = mach_absolute_time();
+			for (uint32_t i = 0, shown = 0; i < SPARE_MISS_N && shown < 8; i++) {
+				uint64_t sz = g_miss[i].size;
+				bool dup = false;
+				for (uint32_t k = 0; k < i; k++) {
+					dup |= g_miss[k].size == sz;
+				}
+				uint64_t ns = 0;
+				absolutetime_to_nanoseconds(now - g_miss[i].at, &ns);
+				if (sz == 0 || dup || ns > 10ull * NSEC_PER_SEC) {
+					continue;
+				}
+				uint32_t c = 0;
+				for (uint32_t k = 0; k < SPARE_MISS_N; k++) {
+					c += g_miss[k].size == sz;
+				}
+				char one[24];
+				snprintf(one, sizeof(one), " %lluK:%u", sz >> 10, c);
+				strlcat(sizes, one, sizeof(sizes));
+				shown++;
+			}
+			IOLockUnlock(g_spare_lock);
+		}
+		IOLog("SWEET MALI BO_NEW/10 s: %u (spare %u), ms: alloc %llu zero %llu flush %llu, mmu lock wait %llu, gpu map %llu, task map %llu | spares %u = %llu KB | missed:%s\n",
+		    g_bn.n, g_bn.spare_hit, a / 1000000, z / 1000000, f / 1000000, lw / 1000000, gm / 1000000, um / 1000000,
+		    g_spare_n, g_spare_bytes >> 10, sizes);
+		bzero(&g_bn, sizeof(g_bn));
 	}
 	return ret;
 }
@@ -1780,7 +2017,8 @@ mali_init(void)
 	g_g3d = ml_io_map(CMU_G3D_PA, 0x1000);
 	g_top = ml_io_map(CMU_TOP_PA, 0x1000);
 	g_lock = IOLockAlloc();
-	if (!g_gpu || !g_pmu || !g_g3d || !g_top || !g_lock) {
+	g_mmu = IOLockAlloc();
+	if (!g_gpu || !g_pmu || !g_g3d || !g_top || !g_lock || !g_mmu) {
 		return false;
 	}
 	if (!gpu_power_clock()) {
@@ -1817,6 +2055,7 @@ sweet_mali_publish(IOService *provider)
 	mali_selftest();
 	mali_draw_test();
 	mali_queue_start();
+	spare_start();                  /* round 114 */
 	SweetMali *m = OSTypeAlloc(SweetMali);
 	if (m != NULL && m->init() && m->attach(provider)) {
 		m->registerService();

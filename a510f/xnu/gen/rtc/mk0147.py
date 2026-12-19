@@ -3,7 +3,8 @@
 a510f_touch.c (from 0110 + 0135): bat_xfer() takes its I2C address from
 bat_addr (PMIC_ADDR unless the RTC code switches it), the RTC code goes
 before touch_thread(), and the touch thread reads the RTC once right after
-it found a working PMIC read mode (it owns that bus).
+it found a working PMIC read mode (it owns that bus); rtc_poll() in its
+loop writes the RTC once NTP gave the time (round 114).
 Run from anywhere: python3 a510f/xnu/gen/rtc/mk0147.py
 """
 import os
@@ -41,6 +42,8 @@ try:
         inc + 'static void\ntouch_thread(__unused void *arg, __unused wait_result_t w)\n')
     rep('\tif (bat_ok) {\n\t\ta510f_cpu_raise();\n',
         '\tif (bat_ok) {\n\t\ta510f_rtc_calendar();\n\t\ta510f_cpu_raise();\n')
+    rep('\t\tkeys_poll();\n\t\tvib_poll();\n',
+        '\t\tkeys_poll();\n\t\tvib_poll();\n\t\trtc_poll();                     /* round 114: RTC write after NTP */\n')
     open(p, 'w', encoding='utf-8', newline='').write(s)
     diff = run('git', 'diff', '--no-color', '--', F)
 finally:
