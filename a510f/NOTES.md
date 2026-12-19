@@ -2169,3 +2169,35 @@ the GPU side together. Each round measures before the next change.
   linear needs only the component alignment, arch < 7; 1088 px = 4352 B
   keeps 64-byte rows and fits 8 MiB), present = flip, plus a GPU-queue
   guard so jobs writing a surface wait until DECON no longer scans it.
+
+### Round 119 RESULT (sweetgl run 50505349089, xnu run 50505349129)
+
+- 668 MHz phases: 187 / 199 frames in 11.1 s (17-18 fps, avg gap 47-50
+  ms), 0 failed jobs; GPU fragment 5.6-5.7 s per phase (~50% busy),
+  1080x1920 passes ~13 ms each.
+- The 4-CPU native copy works: "scale" per present 13 ms -> 5.8 ms (flip
+  wait ~3 ms). FinishObjectAPPLE now only submits (3-37 per 10 s, no
+  blocking waits from it). But "swaps waited" stayed 1.5-2.4 s per 10 s
+  while swiping: the present of frame N waits for frame N's GPU jobs
+  (~29 ms of GPU a frame), and the swap of N+1 waits for that present.
+- THREADS (per 2 s while swiping): coreanimation.display 900-1010 ms
+  (sys 120-160), coreanimation.render 250-320 ms (sys 160-200), the rest
+  < 100 ms each. With ~34 frames per 2 s: the GL (display) thread is
+  ~28 ms CPU a frame, plus ~14 ms in the swap. GPU ~29 ms a frame. Both
+  fit 30 fps IF they overlap; the swap wait serializes them.
+
+### Round 120 (kernel + sweetgl)
+
+- 0125: the swap no longer waits for the running present. At most one
+  frame waits behind it (fQueued; presentFired shows it next), so the
+  swap waits only when two frames are already in flight. Swapped,
+  not yet copied display surfaces go in a small table (id + GPU job
+  number of the swap); a present clears its surfaces once copied.
+- 0122: display guard in the job worker. A fragment job naming a surface
+  (trap 0 4th arg / sel 17 in[2]: up to two ids) waits while that
+  surface has a pending copy from an EARLIER swap (pending seq < job
+  seq), 100 ms at most; "display guard N = ms (timeouts)" in the queue
+  log. No deadlock: a blocked job only waits for presents of frames
+  swapped before it was queued, whose GPU jobs come earlier in order.
+- sweetgl: imported IOSurfaces of 1080x1920x4 bytes and up remember their
+  id; fragment submits name them.

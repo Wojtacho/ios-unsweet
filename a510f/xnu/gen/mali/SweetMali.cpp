@@ -23,13 +23,13 @@
  *   12 IMPORT     in [IOSurface id] out [handle, gpu_va, user_va, size]
  *   13 SUBMIT     in [jc, requirements (bit 0 = fragment)]  out [js status, us]
  *   14 WAIT       in [handle, timeout]  (no-op)
- *   17 SUBMIT_ASYNC in [jc, requirements]  out [sequence number]  (job queue)
+ *   17 SUBMIT_ASYNC in [jc, requirements(, display surface ids)]  out [sequence number]  (job queue)
  *   18 WAIT_SEQ   in [seq, block]  out [done]
  *   15 GET_PARAM  in [panfrost DRM_PANFROST_PARAM_*]  out [value]
  *
  * Round 116, fast paths (IOConnectTrapN: no Mach message, ~5 us instead of
  * ~50 us on these cores; sweetgl made ~75 SweetMali calls per frame):
- *   trap 0 SUBMIT_ASYNC (jc, requirements, user u64[2] <- [seq, failed jobs])
+ *   trap 0 SUBMIT_ASYNC (jc, requirements, user u64[2] <- [seq, failed jobs], display surface id)
  *   trap 1 WAIT_SEQ     (seq, block) -> kIOReturnSuccess when done, else kIOReturnTimeout
  *   trap 2 BO_FREE      (handle)
  *   trap 3 HELLO        () -> kIOReturnSuccess
@@ -716,7 +716,63 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
 extern "C" kern_return_t kernel_thread_start(void (*)(void *, int), void *, thread_t *);
 extern "C" void thread_deallocate(thread_t);
 static IOLock *g_qlock;
-static struct { uint64_t jc; uint32_t req; uint64_t t; uint32_t fbd[2048]; bool fbd_ok; } g_q[MALI_QLEN];
+static struct { uint64_t jc; uint32_t req; uint64_t t; uint32_t fbd[2048]; bool fbd_ok; uint64_t disp; } g_q[MALI_QLEN];
+
+/*
+ * Round 120: the display guard. A fragment job that uses one of
+ * CoreAnimation's display surfaces (sweetgl names it at submit) waits here
+ * while the panel copy of an EARLIER frame of that surface is still pending
+ * (SweetFramebuffer: sweet_fb_surface_busy). So the swap no longer has to
+ * wait for the previous present: CoreAnimation builds the next frame while
+ * the GPU and the copy finish the last one, and only the GPU's writes into a
+ * surface still being copied wait. 100 ms at most (then it runs anyway).
+ * `disp`: up to two surface ids (low and high 32 bits), the job's
+ * display-sized imported surfaces.
+ */
+extern "C" bool sweet_fb_surface_busy(uint32_t id, uint64_t seq);     /* SweetFramebuffer.cpp */
+static IOLock *g_guard_lock;
+static uint32_t g_guard_gen;
+static uint32_t g_guard_n, g_guard_timeouts;
+static uint64_t g_guard_us;
+
+extern "C" void
+sweet_mali_guard_wake(void)
+{
+	if (g_guard_lock == NULL) {
+		return;
+	}
+	IOLockLock(g_guard_lock);
+	g_guard_gen++;
+	IOLockWakeup(g_guard_lock, &g_guard_gen, false);
+	IOLockUnlock(g_guard_lock);
+}
+
+static void
+mali_guard_wait(uint64_t disp, uint64_t seq)
+{
+	uint32_t id = (uint32_t)disp, id2 = (uint32_t)(disp >> 32);
+	if (g_guard_lock == NULL) {
+		return;
+	}
+	uint64_t t0 = mach_absolute_time(), deadline = 0;
+	clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+	bool waited = false;
+	IOLockLock(g_guard_lock);
+	while ((id != 0 && sweet_fb_surface_busy(id, seq)) || (id2 != 0 && sweet_fb_surface_busy(id2, seq))) {
+		waited = true;
+		if (IOLockSleepDeadline(g_guard_lock, &g_guard_gen, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			g_guard_timeouts++;
+			break;
+		}
+	}
+	IOLockUnlock(g_guard_lock);
+	if (waited) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		g_guard_n++;
+		g_guard_us += ns / 1000;
+	}
+}
 static uint32_t g_q_delay_us;                   /* sweetmali_qdelay: wait before each job (test) */
 static uint64_t g_q_empty_us, g_q_lockw_us;     /* worker: asleep on an empty queue, waiting for g_lock (round 102) */
 static uint32_t g_q_dumps;
@@ -907,10 +963,14 @@ mali_queue_worker(__unused void *arg, __unused int wres)
 			memcpy(fbd_at_submit, g_q[seq % MALI_QLEN].fbd, sizeof(fbd_at_submit));
 		}
 		uint32_t req = g_q[seq % MALI_QLEN].req;
+		uint64_t disp = g_q[seq % MALI_QLEN].disp;
 		uint32_t depth = (uint32_t)(g_q_submitted - g_q_done);
 		IOLockUnlock(g_qlock);
 		uint32_t status = 0;
 		uint64_t us = 0;
+		if (disp != 0 && (req & 1)) {
+			mali_guard_wait(disp, seq);     /* round 120: not into a surface the panel copy still reads */
+		}
 		{
 			uint64_t l0 = mach_absolute_time(), ns = 0;
 			IOLockLock(g_lock);
@@ -1142,10 +1202,13 @@ mali_queue_worker(__unused void *arg, __unused int wres)
 		}
 		absolutetime_to_nanoseconds(now - g_q_t0, &ns);
 		if (ns >= 2000000000ull) {
-			IOLog("SWEET MALI: queue %llu ms: %u jobs (%u fragment, %u failed), GPU busy %llu ms (max job %llu ms), deepest queue %u, waits %llu ms, queue empty %llu ms, g_lock wait %llu ms\n",
+			IOLog("SWEET MALI: queue %llu ms: %u jobs (%u fragment, %u failed), GPU busy %llu ms (max job %llu ms), deepest queue %u, waits %llu ms, queue empty %llu ms, g_lock wait %llu ms, display guard %u = %llu ms (%u timeouts)\n",
 			    ns / 1000000, g_q_n, g_q_frag, g_q_failed, g_q_busy_us / 1000, g_q_max_us / 1000,
-			    g_q_depth_max, g_q_wait_us / 1000, g_q_empty_us / 1000, g_q_lockw_us / 1000);
+			    g_q_depth_max, g_q_wait_us / 1000, g_q_empty_us / 1000, g_q_lockw_us / 1000,
+			    g_guard_n, g_guard_us / 1000, g_guard_timeouts);
 			g_q_empty_us = g_q_lockw_us = 0;
+			g_guard_n = g_guard_timeouts = 0;
+			g_guard_us = 0;
 			g_q_t0 = 0;
 			g_q_n = g_q_frag = g_q_failed = g_q_depth_max = 0;
 			g_q_busy_us = g_q_max_us = g_q_wait_us = 0;
@@ -1155,7 +1218,7 @@ mali_queue_worker(__unused void *arg, __unused int wres)
 
 /* Queue a job chain: its sequence number, 0 if the queue is off. */
 static uint64_t
-mali_queue_submit(uint64_t jc, uint32_t req)
+mali_queue_submit(uint64_t jc, uint32_t req, uint64_t disp = 0)
 {
 	if (!g_q_on) {
 		return 0;
@@ -1170,6 +1233,7 @@ mali_queue_submit(uint64_t jc, uint32_t req)
 	}
 	g_q[seq % MALI_QLEN].jc = jc;
 	g_q[seq % MALI_QLEN].req = req;
+	g_q[seq % MALI_QLEN].disp = disp;
 	g_q[seq % MALI_QLEN].t = mach_absolute_time();
 	/*
 	 * The first 64 bytes of the job's 64 KB-aligned pool bo (where queued
@@ -1267,6 +1331,7 @@ mali_queue_start(void)
 	PE_parse_boot_argn("sweetmali_async", &on, sizeof(on));
 	PE_parse_boot_argn("sweetmali_qdelay", &g_q_delay_us, sizeof(g_q_delay_us));
 	g_qlock = IOLockAlloc();
+	g_guard_lock = IOLockAlloc();                   /* round 120: display guard */
 	if (!on || g_qlock == NULL) {
 		IOLog("SWEET MALI: job queue off, synchronous submits\n");
 		return;
@@ -1901,7 +1966,7 @@ public:
 	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
-	IOReturn trapSubmit(void *jc, void *req, void *out, void *, void *, void *);
+	IOReturn trapSubmit(void *jc, void *req, void *out, void *disp, void *, void *);
 	IOReturn trapWait(void *seq, void *block, void *, void *, void *, void *);
 	IOReturn trapFree(void *handle, void *, void *, void *, void *, void *);
 	IOReturn trapHello(void *, void *, void *, void *, void *, void *);
@@ -2298,13 +2363,13 @@ SweetMaliUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
 	return &sweet_mali_traps[index];
 }
 
-/* trap 0: (jc, requirements, user u64[2] <- [seq, failed jobs so far]) */
+/* trap 0: (jc, requirements, user u64[2] <- [seq, failed jobs so far], display surface id or 0) */
 IOReturn
-SweetMaliUserClient::trapSubmit(void *jc, void *req, void *out, void *, void *, void *)
+SweetMaliUserClient::trapSubmit(void *jc, void *req, void *out, void *disp, void *, void *)
 {
 	uint64_t t0 = mach_absolute_time();
 	__asm__ volatile ("dsb sy" : : : "memory");     /* as sel 17: drain this CPU's write-combined writes */
-	uint64_t seq = mali_queue_submit((uint64_t)jc, (uint32_t)(uintptr_t)req);
+	uint64_t seq = mali_queue_submit((uint64_t)jc, (uint32_t)(uintptr_t)req, (uint64_t)(uintptr_t)disp);
 	if (seq == 0) {
 		return kIOReturnUnsupported;
 	}
@@ -2492,7 +2557,7 @@ SweetMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
 		 * them (DATA_INVALID_FAULT 0x58 on fresh jobs). Drain here.
 		 */
 		__asm__ volatile ("dsb sy" : : : "memory");
-		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1]);
+		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1], nin >= 3 ? in[2] : 0);
 		if (seq == 0) {
 			return kIOReturnUnsupported;
 		}
@@ -2804,6 +2869,11 @@ sweet_mali_seq(void)
 }
 extern "C" void
 sweet_mali_wait_seq(uint64_t)
+{
+}
+extern "C" void sweet_mali_guard_wake(void);
+extern "C" void
+sweet_mali_guard_wake(void)
 {
 }
 #endif /* SWEET_GIC_V2 */

@@ -1282,3 +1282,247 @@ rep("""			const uint8_t *sp = (const uint8_t *)(src + s->offset);
 			sweet_fit_run(&nj);""")
 open(p, 'w', encoding='utf-8', newline='\n').write(s)
 print('ok native copy on 4 CPUs')
+
+# --- round 120: the swap does not wait for the previous present (display guard)
+# Round 119: swaps still waited 2.3 s per 10 s while swiping although the
+# copy took 5.8 ms: the present of frame N waits for frame N's GPU jobs,
+# and CoreAnimation's display thread (~50% busy) sat in the swap of N+1
+# until then, so frames landed on the 3rd vsync (~50 ms). Now at most one
+# frame waits behind the running present and the swap returns; the GPU
+# queue (SweetMali mali_guard_wait) holds a later frame's fragment jobs on
+# a display surface until that surface's pending copy is done.
+s = open(p, encoding='utf-8').read()
+rep("""	uint64_t now = mach_absolute_time();
+	uint64_t seq = sweet_mali_seq();                /* this frame's GPU jobs are all queued */
+	IOLockLock(fLock);
+	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+	fPendingSeq = seq;""", """	uint64_t now = mach_absolute_time();
+	uint64_t seq = sweet_mali_seq();                /* this frame's GPU jobs are all queued */
+	IOLockLock(fLock);
+	if (!fWakeSkip && !fPowerOff && sweet_fb_async && fPresentTimer != NULL && now - fLastPresent >= fMinGap) {
+		/* round 120: wait only while a present runs AND another frame already waits behind it */
+		uint64_t w0 = mach_absolute_time();
+		while (fPresentBusy && fQueued) {
+			IOLockSleep(fLock, &fPresentBusy, THREAD_UNINT);
+		}
+		fTSwapWait += mach_absolute_time() - w0;
+	}
+	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+	fPendingSeq = seq;""")
+rep("""		uint64_t w0 = mach_absolute_time();
+		while (fPresentBusy) {
+			IOLockSleep(fLock, &fPresentBusy, THREAD_UNINT);
+		}
+		fTSwapWait += mach_absolute_time() - w0;
+		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);  /* the newest swap */
+		fPendingSeq = seq;
+		fPresentBusy = true;
+		fDirty = true;
+		fLastPresent = mach_absolute_time();
+		IOLockUnlock(fLock);
+		fPresentTimer->setTimeoutUS(1);
+		due = false;""", """		sweet_fb_pend_mark(rec, seq);
+		bool start = !fPresentBusy;
+		if (start) {
+			fPresentBusy = true;
+		} else {
+			fQueued = true;         /* presentFired takes it when the running present ends */
+		}
+		fDirty = true;
+		fLastPresent = mach_absolute_time();
+		IOLockUnlock(fLock);
+		if (start) {
+			fPresentTimer->setTimeoutUS(1);
+		}
+		due = false;""")
+rep("""	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+	uint64_t seq = 0;
+	IOLockLock(fb->fLock);
+	if (rec != NULL) {
+		memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+		seq = fb->fPendingSeq;
+		fb->fDirty = false;
+	}
+	IOLockUnlock(fb->fLock);
+	if (rec != NULL) {
+		fb->present(rec, seq);
+		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+	}
+	IOLockLock(fb->fLock);
+	fb->fPresentBusy = false;
+	IOLockWakeup(fb->fLock, &fb->fPresentBusy, false);
+	IOLockUnlock(fb->fLock);
+}""", """	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+	for (;;) {
+		uint64_t seq = 0;
+		IOLockLock(fb->fLock);
+		if (rec != NULL) {
+			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+			seq = fb->fPendingSeq;
+			fb->fDirty = false;
+		}
+		fb->fQueued = false;
+		IOLockWakeup(fb->fLock, &fb->fPresentBusy, false);      /* a swap waiting for the queue slot */
+		IOLockUnlock(fb->fLock);
+		if (rec != NULL) {
+			fb->present(rec, seq);
+		} else {
+			sweet_fb_pend_clear_all();
+		}
+		/* round 120: a frame queued behind this present: show it now */
+		IOLockLock(fb->fLock);
+		if (fb->fQueued && rec != NULL && !fb->fPowerOff) {
+			IOLockUnlock(fb->fLock);
+			continue;
+		}
+		fb->fQueued = false;
+		sweet_fb_pend_clear_all();      /* nothing pending any more (also a frame dropped at power off) */
+		fb->fPresentBusy = false;
+		IOLockWakeup(fb->fLock, &fb->fPresentBusy, false);
+		IOLockUnlock(fb->fLock);
+		break;
+	}
+	if (rec != NULL) {
+		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+	}
+}""")
+rep("""			IOLockUnlock(fb->fPresentLock);
+		}
+		IOLockLock(fb->fLock);
+		fb->fPresentBusy = false;
+		IOLockWakeup(fb->fLock, &fb->fPresentBusy, false);
+		IOLockUnlock(fb->fLock);
+		return;
+	}
+	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);""", """			IOLockUnlock(fb->fPresentLock);
+		}
+		IOLockLock(fb->fLock);
+		fb->fQueued = false;            /* round 120: a frame queued at power off is dropped */
+		sweet_fb_pend_clear_all();
+		fb->fPresentBusy = false;
+		IOLockWakeup(fb->fLock, &fb->fPresentBusy, false);
+		IOLockUnlock(fb->fLock);
+		return;
+	}
+	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);""")
+rep("""		OSSafeReleaseNULL(rmap);
+		s->release();
+	}
+	if (fFlip && fDraw != fBufVA[fShown]) {
+		flipTo(fShown ^ 1);
+	}""", """		OSSafeReleaseNULL(rmap);
+		s->release();
+	}
+	sweet_fb_pend_clear(rec, seq);  /* round 120: copied; the GPU may draw into these surfaces again */
+	if (fFlip && fDraw != fBufVA[fShown]) {
+		flipTo(fShown ^ 1);
+	}""")
+rep("""	uint64_t            fTSwapWait;     /* swaps waiting for the previous present (async) */""",
+    """	uint64_t            fTSwapWait;     /* swaps waiting for the previous present (async) */
+	bool                fQueued;        /* round 120: a swapped frame waits behind the running present */""")
+rep("""static uint32_t             sweet_fb_async = 1;""", """static uint32_t             sweet_fb_async = 1;
+
+/*
+ * Round 120: display surfaces swapped but not yet copied to the panel, with
+ * the GPU job number of their swap. SweetMali's worker asks before a
+ * fragment job that uses one: a job queued after that swap draws the NEXT
+ * frame into the surface and waits until the copy is done.
+ */
+#define SWEET_FB_PEND 4
+static struct { uint32_t id; uint64_t seq; } sweet_fb_pend[SWEET_FB_PEND];
+static IOSimpleLock *sweet_fb_pend_lock;
+extern "C" void sweet_mali_guard_wake(void);                                /* SweetMali.cpp */
+static uint32_t get32(const uint8_t *p, uint32_t off);
+
+static void
+sweet_fb_pend_mark(const uint8_t *rec, uint64_t seq)
+{
+	if (sweet_fb_pend_lock == NULL || seq == 0) {
+		return;
+	}
+	uint32_t mask = get32(rec, 0x104);
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+		uint32_t id = get32(rec, 0x54 + 4 * l);
+		if (!(mask & (1u << l)) || id == 0) {
+			continue;
+		}
+		int slot = -1;
+		for (int k = 0; k < SWEET_FB_PEND && slot < 0; k++) {
+			slot = sweet_fb_pend[k].id == id ? k : -1;
+		}
+		for (int k = 0; k < SWEET_FB_PEND && slot < 0; k++) {
+			slot = sweet_fb_pend[k].id == 0 ? k : -1;
+		}
+		if (slot >= 0) {
+			sweet_fb_pend[slot].id = id;
+			sweet_fb_pend[slot].seq = seq > sweet_fb_pend[slot].seq ? seq : sweet_fb_pend[slot].seq;
+		}
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+}
+
+static void
+sweet_fb_pend_clear(const uint8_t *rec, uint64_t seq)
+{
+	if (sweet_fb_pend_lock == NULL || seq == 0) {
+		return;
+	}
+	uint32_t mask = get32(rec, 0x104);
+	bool any = false;
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+		uint32_t id = get32(rec, 0x54 + 4 * l);
+		for (int k = 0; k < SWEET_FB_PEND && (mask & (1u << l)) && id != 0; k++) {
+			if (sweet_fb_pend[k].id == id && sweet_fb_pend[k].seq <= seq) {
+				sweet_fb_pend[k].id = 0;
+				sweet_fb_pend[k].seq = 0;
+				any = true;
+			}
+		}
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+	if (any) {
+		sweet_mali_guard_wake();
+	}
+}
+
+static void
+sweet_fb_pend_clear_all(void)
+{
+	if (sweet_fb_pend_lock == NULL) {
+		return;
+	}
+	bool any = false;
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (int k = 0; k < SWEET_FB_PEND; k++) {
+		any |= sweet_fb_pend[k].id != 0;
+		sweet_fb_pend[k].id = 0;
+		sweet_fb_pend[k].seq = 0;
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+	if (any) {
+		sweet_mali_guard_wake();
+	}
+}
+
+/* SweetMali's worker: may a fragment job queued as `seq` draw into surface `id`? */
+extern "C" bool
+sweet_fb_surface_busy(uint32_t id, uint64_t seq)
+{
+	bool busy = false;
+	if (sweet_fb_pend_lock == NULL) {
+		return false;
+	}
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (int k = 0; k < SWEET_FB_PEND; k++) {
+		busy |= sweet_fb_pend[k].id == id && sweet_fb_pend[k].seq != 0 && sweet_fb_pend[k].seq < seq;
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+	return busy;
+}""")
+rep("""	PE_parse_boot_argn("sweetfb_async", &sweet_fb_async, sizeof(sweet_fb_async));""",
+    """	PE_parse_boot_argn("sweetfb_async", &sweet_fb_async, sizeof(sweet_fb_async));
+	sweet_fb_pend_lock = IOSimpleLockAlloc();""")
+open(p, 'w', encoding='utf-8', newline='\n').write(s)
+print('ok round 120 display guard')

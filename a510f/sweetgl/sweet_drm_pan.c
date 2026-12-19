@@ -63,7 +63,7 @@
  * and the kernel's read-only job queue page: "is job N done?" is a load.
  * Older kernels: trap 3 fails, the selectors stay. SWEETGL_TRAPS=0: off.
  */
-#define TRAP_SUBMIT     0       /* (jc, requirements, u64 out[2]) */
+#define TRAP_SUBMIT     0       /* (jc, requirements, u64 out[2], display surface ids) */
 #define TRAP_WAIT       1       /* (seq, block) */
 #define TRAP_FREE       2       /* (handle) */
 #define TRAP_HELLO      3
@@ -86,6 +86,7 @@ static trap_fn trap6;
 struct sbo {
 	uint64_t gpu, map, size;
 	uint64_t seq;                   /* last queued job that used it */
+	uint32_t surf;                  /* round 120: imported display-sized IOSurface id, else 0 */
 };
 
 struct prime {
@@ -117,6 +118,12 @@ static kern_return_t
 ktrap(uint32_t index, uintptr_t a, uintptr_t b, uintptr_t c)
 {
 	return trap6(conn, index, a, b, c, 0, 0, 0);
+}
+
+static kern_return_t
+ktrap4(uint32_t index, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
+{
+	return trap6(conn, index, a, b, c, d, 0, 0);
 }
 
 /*
@@ -616,12 +623,35 @@ get_param(struct drm_panfrost_get_param *p)
 static int
 submit_async(struct drm_panfrost_submit *s)
 {
-	uint64_t in[2] = {s->jc, s->requirements}, out[2] = {0, 0};
+	/*
+	 * Round 120: a fragment job names the display-sized surfaces it uses
+	 * (CoreAnimation's render targets): the kernel holds it while the panel
+	 * copy of an earlier frame of that surface is pending, so the swap
+	 * no longer waits for the previous present.
+	 */
+	uint64_t disp = 0;
+	if (s->requirements & 1) {
+		const uint32_t *hh = (const uint32_t *)(uintptr_t)s->bo_handles;
+		pthread_mutex_lock(&lock);
+		for (uint32_t i = 0; hh != NULL && i < s->bo_handle_count; i++) {
+			struct sbo *b = sbo(hh[i]);
+			if (b == NULL || b->surf == 0 || (uint32_t)disp == b->surf) {
+				continue;
+			}
+			if ((uint32_t)disp == 0) {
+				disp = b->surf;
+			} else if ((disp >> 32) == 0) {
+				disp |= (uint64_t)b->surf << 32;
+			}
+		}
+		pthread_mutex_unlock(&lock);
+	}
+	uint64_t in[3] = {s->jc, s->requirements, disp}, out[2] = {0, 0};
 	uint32_t n = 2;
 	uint64_t c0 = now_ns();
 	kern_return_t kr = traps ?
-	    ktrap(TRAP_SUBMIT, (uintptr_t)s->jc, (uintptr_t)s->requirements, (uintptr_t)out) :
-	    IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, 2, out, &n);
+	    ktrap4(TRAP_SUBMIT, (uintptr_t)s->jc, (uintptr_t)s->requirements, (uintptr_t)out, (uintptr_t)disp) :
+	    IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, 3, out, &n);
 	uint64_t seq = out[0];
 	uint64_t c1 = now_ns();
 	pthread_mutex_lock(&lock);
@@ -843,6 +873,13 @@ sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, 
 	pthread_mutex_lock(&lock);
 	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_IMPORT, &in, 1, out, &n);
 	int err = bo_reply(kr, out, handle);
+	if (err == 0) {
+		struct sbo *b = sbo(*handle);
+		if (b != NULL) {
+			/* round 120: display-sized (1080x1920x4 and up): the kernel's display guard */
+			b->surf = out[3] >= 1080ull * 1920 * 4 ? surface_id : 0;
+		}
+	}
 	pthread_mutex_unlock(&lock);
 	if (err == 0) {
 		*size = out[3];
