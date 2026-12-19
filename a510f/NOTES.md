@@ -1919,3 +1919,34 @@ Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
 - Next candidates: user map (createMappingInTask) and gpu_map per BO_NEW
   -> keep spares GPU+task mapped (whole-bo reuse, not just memory); BO_FREE
   queue drain; the 1194x1164 blur target ping-pong flushes.
+
+## 2026-12-19: round 115 (kernel only, run 50484088412, a510f-ios-boot-r115.tar)
+
+- Changes: bo size steps (<=25% bigger) + pool hits one step up; pool 4 s /
+  48 MB / 128 (1 s / 16 MB under 96 MB free); evicted/aged bos released on
+  the spare thread; "pool/10 s" and "slow frame" logs (sweetmali_frame_mark
+  from 0144 present). First build failed: the frame-stats edit dropped the
+  `static uint64_t *g_l0;` line (restored).
+- RTC: the next boot read 2026-12-19 12:06:23 UTC from the chip and set
+  the calendar before Wi-Fi; NTP then corrected by ~2 s and rewrote it. The
+  time survives reboots. User set the time zone to Warsaw by hand: status
+  bar 13:08, correct.
+- BO_FREE: 1070 ms -> 11 ms per round, max 87 ms -> 0.14 ms. Fixed.
+- BO_NEW: 4.7 s (r114 4.6), pool hits up to 41 of 75-186 per 10 s. Free RAM
+  while swiping is 14-41 MB, so the low-memory limit (16 MB, 1 s) is on
+  almost always: drops by bytes/age, misses mostly "none". RAM, not the pool
+  design, is the limit. Kept on (no harm).
+- Frames: 2875, avg gap 53.3 ms (18.8 fps), 53% <= 34 ms (r114 19.2 fps,
+  56%): same within noise.
+- SLOW FRAMES (210 frames of 60-250 ms): backboardd's kernel calls are small
+  (avg new 7.7 ms, wait 2.8, submit 1.2). Two kinds:
+  * GPU-bound: 90-140 ms of GPU time in 25-50 jobs for one frame, jobs
+    queued behind each other (sum of queue waits 1-3.7 s). THE GPU IS THE
+    BOTTLENECK for swipe frames.
+  * ~100 ms gaps with 4 jobs and ~0 GPU: a 10 Hz redraw while idle, not
+    swipe frames.
+- GPU clock 668 MHz, but the memory bus (MIF) stays low; the other A510F
+  port (orhunnx/ios-a5xelte) got more fps at G3D 400 MHz than 668/800
+  because MIF limits. Next: per-job GPU time by job type and target size,
+  try G3D 400/533 MHz, look at MIF carefully (a CMU_MIF read once locked
+  the bus, NOTES line ~1278).
