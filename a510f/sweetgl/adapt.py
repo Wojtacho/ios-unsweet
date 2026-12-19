@@ -2887,3 +2887,61 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)"""),
 	glDrawElements(mode, count, type, indices);
 	sweet_cover.valid = 0;"""),
 ])
+
+
+# Round 118: no CPU waits for the GPU in GL. Round 117's wait log: every
+# long block of backboardd's render thread (44 of 44 syncobj waits, 0.1-0.75 s
+# per 10 s, 7-31 queued jobs each) is CoreAnimation's own glFinish
+# (st_glFinish from one QuartzCore call site in its run loop); sgl_Flush
+# (glFlush) then found the queue empty. The kernel already waits for the GPU
+# wherever a frame leaves the GPU: the panel copy of a presented surface
+# (sweet_mali_wait_seq) and IOSurface CPU locks of imported surfaces; GPU
+# readers share the one in-order job queue. So glFinish and glFlush only
+# hand the batch to the queue and return. Round 51 went back to waiting
+# because failed jobs returned: those were the 1056x1068 tile-count bug
+# (mesa-fixup.py, round 117). SWEETGL_GLFINISH=1 / SWEETGL_FINISH=1: wait.
+edit('gen-dispatch.py', [
+    ("""'glReadPixels', 'glBlitFramebufferEXT')}""",
+     """'glReadPixels', 'glBlitFramebufferEXT', 'glFinish')}"""),
+])
+edit('eagl.h', [
+    ("""void sgl_Flush(void *rctx);""",
+     """void sgl_Flush(void *rctx);
+void sgl_Finish(void *rctx);"""),
+])
+edit('eagl.c', [
+    ("""		finish = !(e != NULL && e[0] == '0');      /* round 51: glFlush did not raise the frame rate (the kernel present waits) and brought back failed jobs: wait again; SWEETGL_FINISH=0 flushes */""",
+     """		finish = e != NULL && e[0] == '1';         /* round 118: flush (see adapt.py); SWEETGL_FINISH=1 waits */"""),
+    ("""void
+sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)""",
+     """/* round 118: CoreAnimation's glFinish hands the batch to the GPU queue (see adapt.py) */
+void
+sgl_Finish(void *rctx)
+{
+	SGL_CUR(rctx);
+	pend_clear_apply();
+	static int wait = -1;
+	if (wait < 0) {
+		const char *e = getenv("SWEETGL_GLFINISH");
+		wait = e != NULL && e[0] == '1';
+		sweet_drm_log("sweetgl: glFinish %s", wait ? "waits for the GPU (SWEETGL_GLFINISH=1)" : "flushes (round 118)");
+	}
+	if (wait) {
+		glFinish();
+	} else {
+		glFlush();
+	}
+}
+
+void
+sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)"""),
+    # round 99-103 backdrop probes (glReadPixels of render targets: GPU syncs
+    # on the render thread, 4-10 per 10 s in round 117): SWEETGL_BDPROBE=1 on
+    ("""	if (seen[i].n >= 3 || (seen[i].n > 0 && ts.tv_sec - seen[i].last < 5) || bd_budget <= 0) {""",
+     """	static int probe = -1;
+	if (probe < 0) {
+		const char *e = getenv("SWEETGL_BDPROBE");
+		probe = e != NULL && e[0] == '1';
+	}
+	if (!probe || seen[i].n >= 3 || (seen[i].n > 0 && ts.tv_sec - seen[i].last < 5) || bd_budget <= 0) {"""),
+])

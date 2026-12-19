@@ -2107,3 +2107,26 @@ the GPU side together. Each round measures before the next change.
   dylib of the CI artifact.
 - Script round117.txt: as 116 with two 668 MHz phases instead of the clock
   steps.
+
+### Round 117 RESULT (out/r117, sweetgl run 50497595287)
+
+- Mesa tile fix: 0 failed GPU jobs in the whole round (r116: 800+ in the
+  clock block alone). Screenshots fine (home, folder blur).
+- Round average 20.9 fps, 60% of gaps <= 34 ms (r116 18.7 / 52% with slow
+  clock phases, r115 18.8 / 53%). 668 MHz phases: 190 and 203 frames in
+  11.1 s (17.1 / 18.3 fps, gaps 49 / 46 ms): like r116's 668 phases; the
+  1056x1068 blur now really draws (+~250 ms GPU per phase).
+- Blocking waits named (sweetgl offsets via llvm-symbolizer on the unpadded
+  dylib of the artifact):
+  * syncobj, ALL 44 logged: CoreAnimation's own glFinish (st_glFinish ->
+    panfrost_fence_finish) from one QuartzCore call site in its run loop,
+    7-31 jobs ahead, 14-80 ms; 0.1-0.75 s per 10 s while swiping.
+  * bo (11 MB = the 1242x2208 display surface): sweetgl's own round-99
+    backdrop probe sgl_bd_tex -> glReadPixels (debug leftover), 4-10 / 10 s.
+  * sgl_Flush's glFinish: avg 56-146 us (CA's glFinish drained it first).
+
+### Round 118 (sweetgl only, kernel r116)
+
+- glFinish (new dispatch wrapper sgl_Finish) and glFlush (sgl_Flush) hand
+  the batch to the queue without waiting; SWEETGL_GLFINISH=1 /
+  SWEETGL_FINISH=1 wait. Backdrop probes off (SWEETGL_BDPROBE=1 on).
