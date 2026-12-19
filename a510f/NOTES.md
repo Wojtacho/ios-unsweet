@@ -2293,3 +2293,30 @@ the GPU side together. Each round measures before the next change.
   draws or 400 ms): each 1080x1920 draw is followed by a flush; "DRAWPROF
   s#i" describes it (program, blend equation/factors, bbox, textures),
   "DRAWGPU s#i" gives its own fragment job's GPU time.
+
+### Round 124 RESULT (sweetgl run 50517446587)
+
+- Swipe frames 17.3 / 17.1 / 17.3 fps; 565 draws timed one per pass.
+- A one-draw screen pass costs ~6 ms preloaded and ~3.5 ms without
+  preload (storing 1080x1920 is ~3.3 ms, preloading ~2.5 ms), whatever the
+  draw: each pass split is ~5 ms. The ~28 ms first pass of a swipe frame
+  (14 draws) is store ~3.3 ms plus: four opaque full-screen fills (prog 3,
+  overwritten by the wallpaper) ~2 ms, the gradient wallpaper with noise
+  ~2.3 ms, three big IOSurface layers (1326x1160, 1271x1823, 1326x1326,
+  ~1.7-2.8 ns/px) ~9 ms, the large widget's blur composite ~2.3 ms and
+  the dock (1080x261 at the bottom: darkenSourceOver with noise, read by
+  framebuffer fetch) ~4-6 ms = ~20 ns/px.
+- Icon labels: a framebuffer-fetch program at 220x117 per label costs
+  ~15 ns/px (~0.4 ms per label, ~5-6 ms per frame); icons themselves are
+  cheap (~0.05 ms).
+- Mesa's Midgard compiler puts a tile-buffer wait at the very start of
+  every framebuffer-fetch shader (midgard_compile.c: TARGET_TILEBUF_WAIT
+  before the whole body), so no texture fetch overlaps the wait.
+
+### Round 125 (sweetgl only, kernel r123)
+
+- Profiler sessions start at a screen draw and then take every target
+  (blur passes too), 140 draws / 600 ms; each DRAWPROF line adds the
+  compiled fragment shader's Midgard stats (instructions, bundles, work
+  registers, threads, spills, fbread/discard/early-z/blend shader), and
+  each program's fragment source is logged once ("FSRC").

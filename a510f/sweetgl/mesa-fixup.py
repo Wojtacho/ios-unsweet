@@ -380,3 +380,44 @@ void sweet_drm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif
    struct pan_blend_state pan_blend = blend->pan;"""),
 ])
+
+
+# Round 125 (speed): the compiled fragment shader of each profiled draw
+# (round 124's DRAWPROF): Midgard stats (instructions, bundles, work
+# registers, threads, spills), framebuffer fetch, discard, early-z and
+# whether its blending needs a blend shader. include/sweet_pass.h.
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""#ifdef __APPLE__
+   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = sweet_cover_full(ctx, batch, info);
+#endif""", """#ifdef __APPLE__
+   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = sweet_cover_full(ctx, batch, info);
+   if (sweet_draw_fs.want) {
+      const struct panfrost_compiled_shader *sfs = ctx->prog[MESA_SHADER_FRAGMENT];
+      if (sfs && sfs->info.stats.isa == PAN_STAT_MIDGARD) {
+         const struct midgard_stats *ms = &sfs->info.stats.midgard;
+         sweet_draw_fs.valid = 1;
+         sweet_draw_fs.inst = ms->inst;
+         sweet_draw_fs.bundles = ms->bundles;
+         sweet_draw_fs.quadwords = ms->quadwords;
+         sweet_draw_fs.regs = ms->registers;
+         sweet_draw_fs.threads = ms->threads;
+         sweet_draw_fs.loops = ms->loops;
+         sweet_draw_fs.spills = ms->spills;
+         sweet_draw_fs.fills = ms->fills;
+         sweet_draw_fs.tls = sfs->info.tls_size;
+         sweet_draw_fs.fbread = sfs->info.fs.outputs_read != 0;
+         sweet_draw_fs.discard = sfs->info.fs.can_discard;
+         sweet_draw_fs.early_z = sfs->info.fs.can_early_z;
+      }
+   }
+#endif"""),
+])
+edit('src/gallium/drivers/panfrost/pan_context.c', [
+    ("""      sweet_blend_n++;
+      if (r == NULL) {""", """      sweet_blend_n++;
+      if (sweet_draw_fs.want)
+         sweet_draw_fs.blendsh = 1;
+      if (r == NULL) {"""),
+])

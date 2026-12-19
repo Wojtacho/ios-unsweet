@@ -3048,12 +3048,15 @@ sgl_obj_note(int test, GLenum object, GLuint name)
 # it gets its own fragment job; sweet_draw_tag marks that job's pass and
 # sweet_drm_pan.c logs its GPU time ("sweetgl: DRAWGPU"). The image is the
 # same; those frames are slower. "sweetgl: DRAWPROF" describes each draw.
-# SWEETGL_DRAWPROF=0: off.
+# SWEETGL_DRAWPROF=0: off. Round 125: a session starts at a screen draw
+# and then profiles every target (140 draws or 600 ms); each draw also gets
+# its compiled fragment shader's Midgard stats, and each program's fragment
+# source is logged once ("sweetgl: FSRC").
 edit('eagl.c', [
     ("""/* round 113: the draw's window rectangle when it is one quad with no hole (else valid = 0) */
 static void
 sgl_cover_note(""", """/* round 124: per-draw GPU time on the screen target */
-static struct { int on; int session, left; double next, until; int idx; char desc[200]; } dp = {-1};
+static struct { int on; int session, left; double next, until; int idx, prog, ndumped; char desc[320]; uint8_t dumped[PROG_MAX]; } dp = {-1};
 
 static double
 dp_now(void)
@@ -3145,20 +3148,18 @@ dp_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei coun
 	if (!dp.on) {
 		return false;
 	}
-	GLint vp[4] = {0};
-	glGetIntegerv(GL_VIEWPORT, vp);
-	if (vp[2] != 1080 || vp[3] != 1920) {
-		return false;
-	}
 	double t = dp_now();
 	if (dp.left <= 0) {
-		if (dp.session >= 8 || t < dp.next) {
+		/* round 125: a session starts at a screen draw, then takes every target */
+		GLint vp[4] = {0};
+		glGetIntegerv(GL_VIEWPORT, vp);
+		if (vp[2] != 1080 || vp[3] != 1920 || dp.session >= 8 || t < dp.next) {
 			return false;
 		}
 		dp.session++;
-		dp.left = 70;
+		dp.left = 140;
 		dp.idx = 0;
-		dp.until = t + 0.4;
+		dp.until = t + 0.6;
 		dp.next = t + 6.0;
 		sweet_drm_log("sweetgl: DRAWPROF session %d at %.1f s", dp.session, t);
 	}
@@ -3178,14 +3179,57 @@ dp_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei coun
 	glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq);
 	bool bb = dp_bbox(itype, indices, first, count, box);
 	GLuint t0 = unit_held[0], t1 = unit_held[1];
+	GLint dvp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, dvp);
+	dp.prog = prog;
 	snprintf(dp.desc, sizeof(dp.desc),
-	    "prog %d mode %u n %d blend %u eq 0x%x rgb 0x%x/0x%x a 0x%x/0x%x box %s%d,%d %dx%d tex0 %u %c %ux%u s%u tex1 %u %c %ux%u",
-	    prog, mode, count, bl, eq, sr, dr, sa, da, bb ? "" : "? ", box[0], box[1], box[2], box[3],
+	    "vp %dx%d prog %d mode %u n %d blend %u eq 0x%x rgb 0x%x/0x%x a 0x%x/0x%x box %s%d,%d %dx%d tex0 %u %c %ux%u s%u tex1 %u %c %ux%u",
+	    dvp[2], dvp[3], prog, mode, count, bl, eq, sr, dr, sa, da, bb ? "" : "? ", box[0], box[1], box[2], box[3],
 	    t0, t0 < 8192 && tex_src[t0].kind ? tex_src[t0].kind : '-', t0 < 8192 ? tex_src[t0].w : 0,
 	    t0 < 8192 ? tex_src[t0].h : 0, t0 < 8192 ? tex_src[t0].surf : 0,
 	    t1, t1 < 8192 && tex_src[t1].kind ? tex_src[t1].kind : '-', t1 < 8192 ? tex_src[t1].w : 0,
 	    t1 < 8192 ? tex_src[t1].h : 0);
+	memset(&sweet_draw_fs, 0, sizeof(sweet_draw_fs));
+	sweet_draw_fs.want = 1;
 	return true;
+}
+
+/* round 125: a profiled program's fragment shader source, once, a line per log line */
+static void
+dp_dump_source(GLint prog)
+{
+	if (prog <= 0 || prog >= PROG_MAX || dp.dumped[prog] || dp.ndumped >= 64) {
+		return;
+	}
+	dp.dumped[prog] = 1;
+	dp.ndumped++;
+	GLuint sh[4] = {0};
+	GLsizei n = 0;
+	glGetAttachedShaders((GLuint)prog, 4, &n, sh);
+	for (GLsizei k = 0; k < n; k++) {
+		GLint type = 0, len = 0;
+		glGetShaderiv(sh[k], GL_SHADER_TYPE, &type);
+		if (type != GL_FRAGMENT_SHADER) {
+			continue;
+		}
+		glGetShaderiv(sh[k], GL_SHADER_SOURCE_LENGTH, &len);
+		char *src = len > 0 ? malloc((size_t)len + 1) : NULL;
+		if (src == NULL) {
+			continue;
+		}
+		glGetShaderSource(sh[k], len + 1, NULL, src);
+		sweet_drm_log("sweetgl: FSRC %d begin (%d bytes)", prog, len);
+		for (char *l = src; *l != 0;) {
+			char *e = strchr(l, '\\n');
+			size_t ln = e != NULL ? (size_t)(e - l) : strlen(l);
+			if (ln > 0) {
+				sweet_drm_log("sweetgl: FSRC %d | %.*s", prog, (int)(ln > 220 ? 220 : ln), l);
+			}
+			l += ln + (e != NULL ? 1 : 0);
+		}
+		sweet_drm_log("sweetgl: FSRC %d end", prog);
+		free(src);
+	}
 }
 
 /* after a profiled draw: its own fragment job */
@@ -3195,10 +3239,20 @@ dp_post(bool on)
 	if (!on) {
 		return;
 	}
+	sweet_draw_fs.want = 0;
+	char fsd[120] = "";
+	if (sweet_draw_fs.valid) {
+		snprintf(fsd, sizeof(fsd), " | fs inst %u bund %u qw %u reg %u thr %u loop %u spill %u/%u tls %u%s%s%s%s",
+		    sweet_draw_fs.inst, sweet_draw_fs.bundles, sweet_draw_fs.quadwords, sweet_draw_fs.regs,
+		    sweet_draw_fs.threads, sweet_draw_fs.loops, sweet_draw_fs.spills, sweet_draw_fs.fills,
+		    sweet_draw_fs.tls, sweet_draw_fs.fbread ? " fbread" : "", sweet_draw_fs.discard ? " discard" : "",
+		    sweet_draw_fs.early_z ? " earlyz" : "", sweet_draw_fs.blendsh ? " blendsh" : "");
+	}
 	sweet_draw_tag = ((uint32_t)dp.session << 12) | (uint32_t)dp.idx;
 	glFlush();
 	sweet_draw_tag = 0;
-	sweet_drm_log("sweetgl: DRAWPROF %d#%d: %s", dp.session, dp.idx, dp.desc);
+	sweet_drm_log("sweetgl: DRAWPROF %d#%d: %s%s", dp.session, dp.idx, dp.desc, fsd);
+	dp_dump_source(dp.prog);
 }
 
 /* round 113: the draw's window rectangle when it is one quad with no hole (else valid = 0) */

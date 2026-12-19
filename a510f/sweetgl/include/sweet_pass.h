@@ -76,6 +76,14 @@ struct sweet_pass_cur {
 
 extern struct sweet_pass_cur sweet_pass_cur;
 extern uint32_t sweet_draw_tag;         /* round 124: eagl.c sets it around a profiled draw's flush */
+
+/* round 125: the compiled fragment shader of a profiled draw (Mesa fills it when want is set) */
+struct sweet_draw_fs {
+	int want, valid;
+	uint32_t inst, bundles, quadwords, regs, threads, loops, spills, fills, tls;
+	uint8_t fbread, discard, early_z, blendsh;
+};
+extern struct sweet_draw_fs sweet_draw_fs;
 extern uint32_t sweet_blend_n, sweet_blend_dropped;
 
 #endif
