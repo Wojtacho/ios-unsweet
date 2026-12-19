@@ -138,6 +138,7 @@ static MaliSlow g_slow[10];
 static uint32_t g_slow_n, g_slow_seen;
 static IOSimpleLock *g_slow_lock;
 void sweetmali_frame_mark(uint64_t gap_abs);     /* called by SweetFramebuffer present (0144) */
+static uint64_t *g_l0;
 static uint64_t g_l0_pa;
 static SInt64 g_bo_bytes;
 static SInt32 g_bo_count;

@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -0,0 +1,2460 @@
+@@ -0,0 +1,2461 @@
 +/*
 + * SweetMali: kernel driver for the A510F's Mali-T720 MP2 (Exynos 7580),
 + * shaped after Linux panfrost (drivers/gpu/drm/panfrost) so that Mesa's
@@ -144,6 +144,7 @@ index 0000000..1111111
 +static uint32_t g_slow_n, g_slow_seen;
 +static IOSimpleLock *g_slow_lock;
 +void sweetmali_frame_mark(uint64_t gap_abs);     /* called by SweetFramebuffer present (0144) */
++static uint64_t *g_l0;
 +static uint64_t g_l0_pa;
 +static SInt64 g_bo_bytes;
 +static SInt32 g_bo_count;
