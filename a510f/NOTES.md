@@ -1856,3 +1856,18 @@ Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
   "A510F RTC:" lines and the status-bar clock. Fields invalid or earlier
   than the build floor -> the build-time date stays. Round 113's GPU change
   waits for round 112's PASS lines.
+- Round 112 RESULT (out/r112): 2990 frames, 5569 passes on the 1080x1920
+  screen = 1.86 per frame (not 4: round 110's estimate counted vertex jobs).
+  5567 of 5569 screen passes PRELOADED (CA never clears), 3071 full screen,
+  average extent 60%. Reasons: "Gallium flush" (frame end) 3267; the rest
+  are dependency flushes, mostly the 1194x1164 variable-blur target
+  ping-ponging with the screen (screen read by it 330+66, screen flushed
+  because it writes something the screen batch reads 323; its own passes
+  428, mostly cleared). fps unchanged (~11-15 while swiping).
+- Round 113 sweetgl (run 50474606145): no preload when a batch's first draw
+  is an opaque quad over the whole target (eagl.c sgl_cover_note ->
+  sweet_cover; Mesa pan_cmdstream.c sweet_cover_full checks the state;
+  pan_job.c clears rts[0].preload). PASS header line counts "skipped the
+  preload". SWEETGL_NOPRELOAD=0: off. Kernel = a510f-ios-boot-r113.tar.
+  Next candidate: the 1194x1164 ping-pong (a copy-on-write rename of the
+  texture the screen batch still reads would avoid those flushes).
