@@ -26,6 +26,7 @@
  * One device per process; the "fd" is /dev/null. Imported IOSurfaces become
  * prime fds (dups of /dev/null) that drmPrimeFDToHandle maps back.
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -71,6 +72,19 @@ struct qpage {
 };
 static const struct qpage *qpage;
 static int traps;
+/*
+ * The iOS SDK marks IOConnectTrapN unavailable; the Mach trap behind them
+ * (iokit_user_client_trap, libsystem_kernel) takes the same arguments.
+ * Looked up at run time: missing -> selectors.
+ */
+typedef kern_return_t (*trap_fn)(mach_port_t, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+static trap_fn trap6;
+
+static kern_return_t
+ktrap(uint32_t index, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+	return trap6(conn, index, a, b, c, 0, 0, 0);
+}
 
 struct sbo {
 	uint64_t gpu, map, size;
@@ -248,8 +262,19 @@ connect_dev(void)
 		sweet_drm_log("sweetgl: kernel traps off (SWEETGL_TRAPS=0)");
 		return;
 	}
-	if (IOConnectTrap0(conn, TRAP_HELLO) != KERN_SUCCESS) {
-		sweet_drm_log("sweetgl: no kernel traps (older kernel): selectors");
+	const char *how = "iokit_user_client_trap";
+	trap6 = (trap_fn)dlsym(RTLD_DEFAULT, how);
+	if (trap6 == NULL) {
+		how = "IOConnectTrap6";
+		trap6 = (trap_fn)dlsym(RTLD_DEFAULT, how);
+	}
+	if (trap6 == NULL) {
+		sweet_drm_log("sweetgl: no trap entry point found: selectors");
+		return;
+	}
+	kern_return_t hk = ktrap(TRAP_HELLO, 0, 0, 0);
+	if (hk != KERN_SUCCESS) {
+		sweet_drm_log("sweetgl: no kernel traps (0x%x, older kernel?): selectors", hk);
 		return;
 	}
 	mach_vm_address_t a = 0;
@@ -259,7 +284,7 @@ connect_dev(void)
 		qpage = (const struct qpage *)(uintptr_t)a;
 	}
 	traps = 1;
-	sweet_drm_log("sweetgl: kernel traps on, queue page %s (0x%x)", qpage != NULL ? "mapped" : "NOT mapped", mk);
+	sweet_drm_log("sweetgl: kernel traps on (%s), queue page %s (0x%x)", how, qpage != NULL ? "mapped" : "NOT mapped", mk);
 }
 
 int
@@ -352,7 +377,7 @@ seq_done(uint64_t seq, int block)
 		}
 	}
 	if (traps) {
-		return IOConnectTrap2(conn, TRAP_WAIT, (uintptr_t)seq, block ? 1u : 0u) == KERN_SUCCESS;
+		return ktrap(TRAP_WAIT, (uintptr_t)seq, block ? 1u : 0u, 0) == KERN_SUCCESS;
 	}
 	uint64_t in[2] = {seq, block ? 1u : 0u}, out = 0;
 	uint32_t n = 1;
@@ -402,7 +427,7 @@ close_bo(uint32_t handle)
 	if (b != NULL) {
 		uint64_t in = handle;
 		if (traps) {
-			IOConnectTrap1(conn, TRAP_FREE, (uintptr_t)handle);
+			ktrap(TRAP_FREE, (uintptr_t)handle, 0, 0);
 		} else {
 			IOConnectCallScalarMethod(conn, SEL_BO_FREE, &in, 1, NULL, NULL);
 		}
@@ -442,7 +467,7 @@ submit_async(struct drm_panfrost_submit *s)
 	uint32_t n = 2;
 	uint64_t c0 = now_ns();
 	kern_return_t kr = traps ?
-	    IOConnectTrap3(conn, TRAP_SUBMIT, (uintptr_t)s->jc, (uintptr_t)s->requirements, (uintptr_t)out) :
+	    ktrap(TRAP_SUBMIT, (uintptr_t)s->jc, (uintptr_t)s->requirements, (uintptr_t)out) :
 	    IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, 2, out, &n);
 	uint64_t seq = out[0];
 	uint64_t c1 = now_ns();
