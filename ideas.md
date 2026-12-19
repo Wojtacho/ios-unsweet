@@ -82,7 +82,7 @@ Current focus (2026-12-19): speed, a steady 30 fps on home-screen swipes
 
 ## Hardware
 
-- [ ] **Real date and time** (S-M) (partly: calendar set to the patch time at boot, round 47; the 30 s IORTC wait at boot is skipped, round 94; RTC still to read)
+- [ ] **Real date and time** (S-M) (partly: calendar set to the patch time at boot, round 47; the 30 s IORTC wait at boot is skipped, round 94; round 113 reads the S2MPU03 RTC, 0147, to be tested)
   The phone starts in 1969: no RTC driver yet. Read the S2MPU03 PMIC's real-time
   clock (through the HSI2C3 batcher, like the touch power and the CPU voltage)
   and set the kernel clock from it.

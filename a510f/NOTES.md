@@ -1851,3 +1851,8 @@ Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
   Log lines "sweetgl: PASS". Next: cut the cause (e.g. passes that end
   only because CA reads the screen for a backdrop could keep a small
   extent; "Texture barrier" ones are fbfetch).
+- Round 113 kernel (c1b9f3f, run 50470535981): 0147 real date/time from the
+  S2MPU03 RTC (I2C 0x06, Samsung rtc-sec.c map; read only). Check the
+  "A510F RTC:" lines and the status-bar clock. Fields invalid or earlier
+  than the build floor -> the build-time date stays. Round 113's GPU change
+  waits for round 112's PASS lines.
