@@ -1825,3 +1825,29 @@ file system), Wi-Fi interrupts/DMA, remove a510fsbsql when no longer needed.
   ROUND [KERNEL_RUN] (kernel -> boot tar -> flash; sweetgl -> install; run).
   On the phone now: kernel round 102 (a510f-ios-boot-r102.tar), sweetgl round
   104.
+
+## 2026-12-18/19: rounds 106-112 (speed, 30 fps goal)
+
+Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
+- 0142/0145 VM and surface logs; 0146 surface zombies keep only the state
+  page (free RAM after Safari 20-50 -> 241 MB). 0131 background throttle
+  starts 20 s after boot (extension kill loops gone). CPU 1400 MHz (r109).
+- Round 108 GPU bo pool (exact size). Round 110 tried Mesa's 2x range
+  matching: more GPU faults, no gain -> reverted (daa1ac4, kernel run
+  50389130387 = a510f-ios-boot-r112.tar).
+- Round 111 (branch a510f-nofit, deleted): sweetfb_fit=0 gave NO fps gain.
+  The CPU fit scale is not the bottleneck.
+- Native 1080x1920 is ALREADY how the screen is drawn: round 64's path
+  (sweetgl NAT_W, "surface N drawn at 1080x1920 (native 1080p)") is on.
+  Rendering the whole ADT canvas at 1080x1920 would change iOS's layout
+  (scale 3 -> 360x640 points), so it was not done.
+- Round 110 per-target GPU time while swiping (10 s): 1080x1920 ~646 frag
+  jobs, 3150 ms for ~150 frames = ~4 passes a frame at ~5 ms. That is
+  roughly a full-screen load+store per pass. GPU busy 55-65%, the rest is
+  backboardd CPU (~60 ms a frame).
+- Round 112 (sweetgl run 50468950153, kernel r112 tar): MEASUREMENT. Mesa
+  pan_job.c (mesa-fixup.py) counts each pass on targets >= 1M px by flush
+  reason (+ the target that forced it), preload, clear, extent, draws.
+  Log lines "sweetgl: PASS". Next: cut the cause (e.g. passes that end
+  only because CA reads the screen for a backdrop could keep a small
+  extent; "Texture barrier" ones are fbfetch).
