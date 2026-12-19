@@ -1891,3 +1891,31 @@ Goal (user): steady 30 fps home-screen swipes. Round 110: ~11-15 fps.
     stretches), bzero, memcmp_zero, bo_new, FlushPoC, bo_make, gpu_unmap.
     Round 114: pre-zeroed bo pool filled by a background thread + per-call
     time split, to take allocation off backboardd's frame path.
+
+## 2026-12-19: round 114 (kernel only, run 50480092906, boot tar a510f-ios-boot-r114.tar)
+
+- Changes: SweetMali page tables/VA under their own lock (`g_mmu`) instead of
+  the job lock `g_lock`; background thread with pre-zeroed spare memory for
+  bo sizes that missed 2+ times in 3 s (<= 16 MB, `sweetmali_spare=0` off);
+  BO_NEW time split every 10 s. Kernel SNTP to time.apple.com after the
+  Wi-Fi DNS test (`a510fntp=0` off), then RTC write (WUDR) + read-back.
+- Time: WORKS. "A510F NTP: 17.253.108.125 stratum 1, round trip 53 ms",
+  "A510F RTC: write 2026-12-19 11:23:13 UTC: 0, read back = written". Status
+  bar 03:24 Sat 19 = correct time in the Cupertino zone (user turned off
+  Settings > Date & Time > Set Automatically; zone must be picked by hand).
+  Next boots should read the right time from the RTC before Wi-Fi.
+- BO_NEW over the whole round: r113 1447 calls 13.3 s, max 110 ms ->
+  r114 1814 calls 4.6 s, max 49 ms. "mmu lock wait" was 0 every interval:
+  the job lock was the big cost. Remaining split (busy 10 s): alloc ~137 ms,
+  gpu map ~106, task map ~111, zero ~45, flush ~29; spares cover ~30-45%
+  of fresh BO_NEWs; sizes vary a lot (16K-5.5M). BO_FREE max went to 87 ms
+  (r113 28 ms): free() still drains the GPU queue when idleSeq unknown.
+- Frames (SWEET FPS, whole round): r113 2597 frames avg gap 57.5 ms, 48%
+  <= 34 ms; r114 3110 frames avg 52.2 ms, 56% <= 34 ms (r112 54.0 / 54%).
+  Better but not 30 fps: ~1/3 of gaps still 67-250 ms.
+- GPU job errors: same kinds as r113, fewer (82 vs 167). Screenshots OK;
+  first switcher black background is old and intermittent (r100, 101, 108,
+  109, 111, 112 too).
+- Next candidates: user map (createMappingInTask) and gpu_map per BO_NEW
+  -> keep spares GPU+task mapped (whole-bo reuse, not just memory); BO_FREE
+  queue drain; the 1194x1164 blur target ping-pong flushes.
