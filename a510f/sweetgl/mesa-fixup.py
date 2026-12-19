@@ -285,3 +285,18 @@ edit('src/gallium/drivers/panfrost/pan_job.c', [
    sweet_pass_note(&fb, batch);
 #endif"""),
 ])
+
+# Round 117: GPUs without hierarchical tiling (Mali-T720) pick the tile size
+# so that there are fewer than 64 tiles in each direction, but width / 63
+# rounds down: 1025-1071 pixels stay at 16-pixel tiles, 65-67 tiles. CA's
+# 1056x1068 blur target (66x67 tiles) failed on every frame of a home swipe
+# (DATA_INVALID in the tiler job, then its fragment job; ~80 batches per
+# 10 s in round 116, each a GPU hard stop + reset, the blur never drawn).
+# Round up instead: 1056x1068 gets 32-pixel tiles (33x34), the other sizes
+# keep theirs (1080 -> 32, 1920 -> 32, 1194 -> 32, 1008 and below -> 16).
+edit('src/panfrost/lib/pan_tiler.c', [
+    ("""   best_w = MAX2(best_w, util_next_power_of_two(width / 63));
+   best_h = MAX2(best_h, util_next_power_of_two(height / 63));""",
+     """   best_w = MAX2(best_w, util_next_power_of_two(DIV_ROUND_UP(width, 63)));
+   best_h = MAX2(best_h, util_next_power_of_two(DIV_ROUND_UP(height, 63)));"""),
+])

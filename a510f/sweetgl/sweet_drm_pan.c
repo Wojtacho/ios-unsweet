@@ -28,6 +28,7 @@
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -360,9 +361,74 @@ sync_get(uint32_t h)
 	return h < nsync ? sync_seq[h] : 0;
 }
 
+/*
+ * Round 117: who blocks on the GPU. Round 116 (traps): backboardd's render
+ * thread still waited 0.7-1.8 s per 10 s for queued jobs in 16-21 blocking
+ * waits (45-90 ms each, up to 150 ms) while the GPU worked through ~a frame
+ * of jobs: the CPU and the GPU take turns instead of overlapping. Each wait
+ * of >= 5 ms is logged (first 60): duration, what for, how many jobs were
+ * still ahead, and the callers (image+offset; sweetgl offsets name Mesa
+ * functions with the unpadded dylib of the CI artifact). Every 10 s: count
+ * and total by kind.
+ */
+static void
+wait_log(uint64_t ms, const char *why, uint64_t size, uint64_t ahead)
+{
+	static uint32_t told, win_n[3];
+	static uint64_t win_t0, win_ms[3];
+	int k = why[0] == 'b' ? 0 : why[0] == 's' ? 1 : 2;
+	uint64_t now = now_ns();
+	if (win_t0 == 0) {
+		win_t0 = now;
+	}
+	win_n[k]++;
+	win_ms[k] += ms;
+	if (now - win_t0 >= 10000000000ull) {
+		sweet_drm_log("sweetgl: blocking waits >= 5 ms/10 s: bo %u = %llu ms, syncobj %u = %llu ms, other %u = %llu ms",
+		    win_n[0], (unsigned long long)win_ms[0], win_n[1], (unsigned long long)win_ms[1], win_n[2],
+		    (unsigned long long)win_ms[2]);
+		memset(win_n, 0, sizeof(win_n));
+		memset(win_ms, 0, sizeof(win_ms));
+		win_t0 = now;
+	}
+	if (told >= 60) {
+		return;
+	}
+	told++;
+	void *bt[16];
+	int n = backtrace(bt, 16);
+	char line[230];
+	int len = snprintf(line, sizeof(line), "sweetgl: WAIT %llu ms %s %llu KB, %llu jobs ahead |",
+	    (unsigned long long)ms, why, (unsigned long long)(size >> 10), (unsigned long long)ahead);
+	for (int i = 2; i < n && len > 0 && len < (int)sizeof(line) - 28; i++) {
+		Dl_info di;
+		if (dladdr(bt[i], &di) && di.dli_fname != NULL) {
+			const char *b = strrchr(di.dli_fname, '/');
+			b = b != NULL ? b + 1 : di.dli_fname;
+			len += snprintf(line + len, sizeof(line) - len, " %.9s+0x%lx", b,
+			    (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase));
+		} else {
+			len += snprintf(line + len, sizeof(line) - len, " %p", bt[i]);
+		}
+		if (len >= (int)sizeof(line) - 28 && i + 1 < n) {
+			sweet_drm_log("%s", line);
+			len = snprintf(line, sizeof(line), "sweetgl: WAIT ...");
+		}
+	}
+	sweet_drm_log("%s", line);
+}
+
+static int seq_done_why(uint64_t seq, int block, const char *why, uint64_t size);
+
 /* Job seq done? block: wait for it. No lock held. */
 static int
 seq_done(uint64_t seq, int block)
+{
+	return seq_done_why(seq, block, "other", 0);
+}
+
+static int
+seq_done_why(uint64_t seq, int block, const char *why, uint64_t size)
 {
 	if (seq == 0 || async != 1) {
 		return 1;
@@ -377,7 +443,13 @@ seq_done(uint64_t seq, int block)
 		}
 	}
 	if (traps) {
-		return ktrap(TRAP_WAIT, (uintptr_t)seq, block ? 1u : 0u, 0) == KERN_SUCCESS;
+		uint64_t ahead = qpage != NULL ? seq - qpage->done : 0, t0 = now_ns();
+		int ok = ktrap(TRAP_WAIT, (uintptr_t)seq, block ? 1u : 0u, 0) == KERN_SUCCESS;
+		uint64_t ms = (now_ns() - t0) / 1000000;
+		if (block && ms >= 5) {
+			wait_log(ms, why, size, ahead);
+		}
+		return ok;
 	}
 	uint64_t in[2] = {seq, block ? 1u : 0u}, out = 0;
 	uint32_t n = 1;
@@ -567,7 +639,7 @@ command(unsigned nr, void *data)
 		struct drm_panfrost_wait_bo *w = data;
 		pthread_mutex_lock(&lock);
 		struct sbo *b = sbo(w->handle);
-		uint64_t seq = b ? b->seq : 0;
+		uint64_t seq = b ? b->seq : 0, bsize = b ? b->size : 0;
 		pthread_mutex_unlock(&lock);
 		/*
 		 * SWEETGL_WAITBO_BLOCK=1: a "busy?" poll (timeout 0) waits for the
@@ -580,7 +652,7 @@ command(unsigned nr, void *data)
 			const char *e = getenv("SWEETGL_WAITBO_BLOCK");
 			block_polls = e != NULL && e[0] == '1';
 		}
-		return seq_done(seq, w->timeout_ns != 0 || block_polls) ? 0 : -ETIMEDOUT;
+		return seq_done_why(seq, w->timeout_ns != 0 || block_polls, "bo", bsize) ? 0 : -ETIMEDOUT;
 	}
 	case DRM_PANFROST_CREATE_BO:
 		return create_bo(data);
@@ -975,7 +1047,7 @@ drmSyncobjWait(int fd, uint32_t *h, unsigned n, int64_t t, unsigned f, uint32_t 
 		*s = 0;
 	}
 	/* t: absolute deadline (ns); 0 or past = poll. Any later deadline waits for the job. */
-	return seq_done(sync_max(h, n), t > 0) ? 0 : -ETIME;
+	return seq_done_why(sync_max(h, n), t > 0, "syncobj", 0) ? 0 : -ETIME;
 }
 
 int

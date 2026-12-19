@@ -2058,3 +2058,52 @@ the GPU side together. Each round measures before the next change.
   mapped".
 - Script twrp-write/scripts/round116.txt: round 115's steps, then after the
   switcher a clock block: 4 phases of 8 home swipes at 668, 534, 400, 668.
+
+### Round 116 RESULT (out/r116; sweetgl run 50494181360 after two build fixes)
+
+- Traps work ("kernel traps on (iokit_user_client_trap), queue page
+  mapped"): SUBMIT trap 1300-1800 calls per 10 s in 9-12 ms (~7 us each,
+  was ~55 us as a Mach message); WAIT polls are loads from the queue page
+  (no calls); only 16-21 BLOCKING waits per 10 s remain, but they take
+  0.7-1.8 s (45-90 ms each, max 150 ms).
+- The iOS SDK marks IOConnectTrapN unavailable: sweetgl calls the Mach trap
+  iokit_user_client_trap found with dlsym.
+- G3D clock A/B (8 home swipes per phase, "SWEET MALI phase" lines):
+  | MHz | fps (frames/11 s) | avg gap | 1080x1920 fragment pass | GPU/frame |
+  | 668 | 16.6 / 18.5 | 51 / 46 ms | 13.2 ms | ~26 ms |
+  | 534 | 14.8 | 57 ms | 15.9 ms | 32 ms |
+  | 400 | 13.7 | 63 ms | 19.9 ms | 39 ms |
+  Pass time scales ~90% with the clock: the GPU is COMPUTE-bound (shader /
+  fill), not DRAM-bound. MIF is not the lever.
+- Vertex/tiler jobs are only ~5% of GPU time (265 of 5100 ms per phase):
+  VT/F overlap would gain almost nothing. Dropped.
+- Frame ~ GPU time + ~22 ms at every clock: backboardd CPU ~38-45 ms a frame
+  (user ~31, sys ~10-13) and the blocking waits are on the critical path.
+  Present copy barely holds swaps now (swaps waited 163 ms / 10 s): the
+  zero-copy present is lower priority than thought.
+- Failed jobs per section like r115 (prof 212 vs 248, postkill 108 vs 120):
+  not the traps, not the pool (FBD bos fresh, spare and pool alike). Nearly
+  EVERY 1056x1068 batch fails (fragment 4-13 ms for 64-169 jobs per 10 s).
+  Cause found in Mesa pan_tiler.c pan_choose_tile_size: tile = next_pow2(
+  width / 63) rounds down, so 1056x1068 gets 16-pixel tiles = 66x67 tiles,
+  over the "< 64 tiles each way" limit; every other target is within it.
+- Round average 18.7 fps (r115 18.8) including the slow 534/400 phases.
+- backboardd profile: mach_msg2_trap 1529 samples (r115 2031); the rest of
+  its kernel time is other Mach messages (CA commits, IOSurface,
+  IOMobileFramebuffer), not SweetMali. kernel_task (GPU worker polling)
+  11k samples: busy-waits a core while the GPU runs.
+- 10 Hz redraw while idle (100 ms frames with 4 jobs, ~0 GPU): not swipe
+  frames; it inflates the round's average gap.
+
+### Round 117 (sweetgl only; kernel stays r116)
+
+- mesa-fixup.py: pan_choose_tile_size rounds width / 63 up (1056x1068 ->
+  32-pixel tiles, 33x34; other sizes unchanged). Expect the failed-job
+  counts to drop to ~0 and the 1056x1068 blur to be drawn (it costs some
+  real GPU time now).
+- sweetgl: "sweetgl: WAIT N ms bo|syncobj|other K KB, J jobs ahead | callers"
+  for each blocking wait >= 5 ms (first 60), "blocking waits >= 5 ms/10 s"
+  totals. Callers are image+offset; name sweetgl offsets with the unpadded
+  dylib of the CI artifact.
+- Script round117.txt: as 116 with two 668 MHz phases instead of the clock
+  steps.
