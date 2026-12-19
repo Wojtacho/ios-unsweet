@@ -44,7 +44,7 @@ index c4ea224..fd19760 100755
  	}
  	/*
  	 * A510F: the panel copy runs on its own workloop (presentFired). Run
-@@ -1177,6 +1205,20 @@ AppleCLCD::present(const uint8_t *rec, uint64_t seq)
+@@ -1177,6 +1205,22 @@ AppleCLCD::present(const uint8_t *rec, uint64_t seq)
  		flipTo(fShown ^ 1);
  	}
  	uint64_t dt = mach_absolute_time() - t0;
@@ -52,6 +52,8 @@ index c4ea224..fd19760 100755
 +		uint64_t now = t0 + dt, gap = 0;
 +		if (fLastPresentAt != 0) {
 +			absolutetime_to_nanoseconds(now - fLastPresentAt, &gap);
++			void sweetmali_frame_mark(uint64_t gap_abs);    /* SweetMali.cpp (0122), round 115 */
++			sweetmali_frame_mark(now - fLastPresentAt);
 +			uint64_t ms = gap / 1000000;
 +			int bin = ms <= 17 ? 0 : ms <= 34 ? 1 : ms <= 50 ? 2 : ms <= 67 ? 3 : ms <= 100 ? 4 : ms <= 250 ? 5 : -1;
 +			if (bin >= 0) {

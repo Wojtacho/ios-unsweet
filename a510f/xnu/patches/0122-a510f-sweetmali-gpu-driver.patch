@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -0,0 +1,2227 @@
+@@ -0,0 +1,2460 @@
 +/*
 + * SweetMali: kernel driver for the A510F's Mali-T720 MP2 (Exynos 7580),
 + * shaped after Linux panfrost (drivers/gpu/drm/panfrost) so that Mesa's
@@ -129,7 +129,21 @@ index 0000000..1111111
 + * Lock order: g_lock, then g_mmu (the reset after a failed job takes both).
 + */
 +static IOLock *g_mmu;
-+static uint64_t *g_l0;
++/*
++ * Round 115: what each slow frame waited on. Since the last present
++ * (SweetFramebuffer calls sweetmali_frame_mark): time in BO_NEW, BO_FREE,
++ * IMPORT, submits, WAIT_SEQ, the GPU's job time and how long jobs sat in
++ * the queue. Gaps over 60 ms keep the 10 worst per 10 s, printed with the
++ * call stats ("SWEET MALI slow frames").
++ */
++enum { FR_NEW, FR_FREE, FR_IMP, FR_SUB, FR_WAIT, FR_OTHER, FR_GPU, FR_QWAIT, FR_N };
++static uint64_t g_fr[FR_N];            /* mach time units, FR_GPU/FR_QWAIT in us */
++static uint32_t g_fr_jobs, g_fr_newn;
++struct MaliSlow { uint32_t gap_ms, ms[FR_N], jobs, newn; };
++static MaliSlow g_slow[10];
++static uint32_t g_slow_n, g_slow_seen;
++static IOSimpleLock *g_slow_lock;
++void sweetmali_frame_mark(uint64_t gap_abs);     /* called by SweetFramebuffer present (0144) */
 +static uint64_t g_l0_pa;
 +static SInt64 g_bo_bytes;
 +static SInt32 g_bo_count;
@@ -737,6 +751,9 @@ index 0000000..1111111
 +		uint64_t age_ns = 0;
 +		absolutetime_to_nanoseconds(mach_absolute_time() - queued_at, &age_ns);
 +		IOReturn r = gpu_run(jc, req, &status, &us);
++		g_fr[FR_GPU] += us;
++		g_fr[FR_QWAIT] += age_ns / 1000;
++		g_fr_jobs++;
 +		/*
 +		 * DATA_INVALID (0x58) on a queued job whose descriptors did not change
 +		 * since submit (round 22 fingerprints): transient GPU state, not bad
@@ -1104,6 +1121,107 @@ index 0000000..1111111
 +	OSObject::free();
 +}
 +
++void
++sweetmali_frame_mark(uint64_t gap_abs)
++{
++	uint64_t v[FR_N];
++	for (int i = 0; i < FR_N; i++) {
++		v[i] = g_fr[i];
++		g_fr[i] = 0;
++	}
++	uint32_t jobs = g_fr_jobs, newn = g_fr_newn;
++	g_fr_jobs = g_fr_newn = 0;
++	uint64_t gap = 0;
++	absolutetime_to_nanoseconds(gap_abs, &gap);
++	if (gap < 60ull * 1000000 || gap > 250ull * 1000000 || g_slow_lock == NULL) {
++		return;                                 /* fast, or idle (not a frame of an animation) */
++	}
++	MaliSlow f;
++	f.gap_ms = (uint32_t)(gap / 1000000);
++	for (int i = 0; i < FR_N; i++) {
++		uint64_t ns = 0;
++		if (i == FR_GPU || i == FR_QWAIT) {
++			ns = v[i] * 1000;
++		} else {
++			absolutetime_to_nanoseconds(v[i], &ns);
++		}
++		f.ms[i] = (uint32_t)(ns / 1000000);
++	}
++	f.jobs = jobs;
++	f.newn = newn;
++	IOSimpleLockLock(g_slow_lock);
++	g_slow_seen++;
++	uint32_t at = g_slow_n;
++	if (g_slow_n == 10) {
++		at = 0;
++		for (uint32_t i = 1; i < 10; i++) {
++			if (g_slow[i].gap_ms < g_slow[at].gap_ms) {
++				at = i;
++			}
++		}
++		if (g_slow[at].gap_ms >= f.gap_ms) {
++			at = 10;
++		}
++	} else {
++		g_slow_n++;
++	}
++	if (at < 10) {
++		g_slow[at] = f;
++	}
++	IOSimpleLockUnlock(g_slow_lock);
++}
++
++/*
++ * Round 115: bo size steps. Ordinary bos (not shader ones: the shader window
++ * is small) are made in steps: 16 KB up to 64 KB, then 4 steps per power of
++ * two (at most 25% bigger, ~12% on average), so a freed bo fits later
++ * requests of nearby sizes (r114: sizes 16K-5.5M, pool hits 3-22 of ~100).
++ * sweetmali_class=0: exact sizes.
++ */
++static int g_class_on = -1;
++
++static uint64_t
++bo_class(uint64_t s)
++{
++	s = (s + 16383) & ~16383ull;
++	if (g_class_on <= 0 || s <= 65536) {
++		return s;
++	}
++	unsigned b = 63 - (unsigned)__builtin_clzll(s);
++	uint64_t step = 1ull << (b - 2);
++	return (s + step - 1) & ~(step - 1);
++}
++
++/*
++ * Round 115: bos released on the spare thread. Freeing a bo unmaps it page
++ * by page, unwires its memory and, if the GPU may still use it, waits for the
++ * whole job queue: BO_FREE up to 87 ms in backboardd (r114, pool full or
++ * entries too old). Up to 256 wait here; inline when the list is full.
++ */
++#define DEFER_N 256
++static OSObject *g_defer[DEFER_N];
++static uint32_t g_defer_n, g_defer_total, g_defer_inline;
++static bool g_defer_on;
++static IOLock *g_spare_lock;
++
++static void
++bo_release_later(OSObject *bo)
++{
++	if (g_defer_on) {
++		IOLockLock(g_spare_lock);
++		if (g_defer_n < DEFER_N) {
++			g_defer[g_defer_n++] = bo;
++			g_defer_total++;
++			IOLockWakeup(g_spare_lock, &g_spare_lock, false);
++			IOLockUnlock(g_spare_lock);
++			return;
++		}
++		g_defer_inline++;
++		IOLockUnlock(g_spare_lock);
++	}
++	bo->release();
++}
++
 +/*
 + * Round 114: zeroed, cache-clean memory made ahead of time. BO_NEW zeroed and
 + * cleaned every new bo in full while backboardd waited (bzero and
@@ -1123,7 +1241,6 @@ index 0000000..1111111
 +static uint64_t g_spare_bytes;
 +static struct { uint64_t size, at; } g_miss[SPARE_MISS_N];
 +static uint32_t g_miss_next;
-+static IOLock *g_spare_lock;
 +static int g_spare_on = -1;
 +/* BO_NEW time split (mach time units) and counts, printed with the call stats */
 +static struct { uint64_t alloc, zero, flush, lockw, gpumap, usermap; uint32_t n, spare_hit; } g_bn;
@@ -1158,7 +1275,7 @@ index 0000000..1111111
 +	g_miss[g_miss_next % SPARE_MISS_N].size = size;
 +	g_miss[g_miss_next % SPARE_MISS_N].at = mach_absolute_time();
 +	g_miss_next++;
-+	IOLockWakeup(g_spare_lock, &g_spare_n, false);
++	IOLockWakeup(g_spare_lock, &g_spare_lock, false);
 +	IOLockUnlock(g_spare_lock);
 +}
 +
@@ -1184,9 +1301,20 @@ index 0000000..1111111
 +	for (;;) {
 +		/* free spares that went unused, then make one wanted spare per pass */
 +		IOBufferMemoryDescriptor *drop[SPARE_N];
-+		uint32_t nd = 0;
++		OSObject *rel[64];
++		uint32_t nd = 0, nr = 0;
 +		uint64_t make = 0;
 +		IOLockLock(g_spare_lock);
++		while (g_defer_n > 0 && nr < 64) {
++			rel[nr++] = g_defer[--g_defer_n];
++		}
++		if (nr > 0) {
++			IOLockUnlock(g_spare_lock);
++			for (uint32_t i = 0; i < nr; i++) {
++				rel[i]->release();      /* may wait for the GPU queue: fine here */
++			}
++			continue;
++		}
 +		uint64_t now = mach_absolute_time();
 +		for (uint32_t i = 0; i < g_spare_n;) {
 +			uint64_t ns = 0;
@@ -1199,7 +1327,7 @@ index 0000000..1111111
 +				i++;
 +			}
 +		}
-+		for (uint32_t i = 0; i < SPARE_MISS_N && make == 0; i++) {
++		for (uint32_t i = 0; g_spare_on > 0 && i < SPARE_MISS_N && make == 0; i++) {
 +			uint64_t sz = g_miss[i].size;
 +			if (sz == 0 || g_spare_n >= SPARE_N || g_spare_bytes + sz > SPARE_BYTES) {
 +				continue;
@@ -1217,7 +1345,7 @@ index 0000000..1111111
 +			if (nd == 0) {
 +				uint64_t dl = 0;
 +				clock_interval_to_deadline(500, kMillisecondScale, &dl);
-+				IOLockSleepDeadline(g_spare_lock, &g_spare_n, dl, THREAD_UNINT);
++				IOLockSleepDeadline(g_spare_lock, &g_spare_lock, dl, THREAD_UNINT);
 +			}
 +			IOLockUnlock(g_spare_lock);
 +			for (uint32_t i = 0; i < nd; i++) {
@@ -1258,16 +1386,22 @@ index 0000000..1111111
 +static void
 +spare_start(void)
 +{
-+	int v = 1;
++	int v = 1, d = 1, c = 1;
 +	PE_parse_boot_argn("sweetmali_spare", &v, sizeof(v));
++	PE_parse_boot_argn("sweetmali_defer", &d, sizeof(d));
++	PE_parse_boot_argn("sweetmali_class", &c, sizeof(c));
++	g_class_on = c != 0;
++	g_slow_lock = IOSimpleLockAlloc();
 +	g_spare_lock = IOLockAlloc();
 +	thread_t th;
-+	g_spare_on = v != 0 && g_spare_lock != NULL &&
-+	    kernel_thread_start(spare_thread, NULL, &th) == KERN_SUCCESS;
-+	if (g_spare_on > 0) {
++	bool started = g_spare_lock != NULL && kernel_thread_start(spare_thread, NULL, &th) == KERN_SUCCESS;
++	if (started) {
 +		thread_deallocate(th);
 +	}
-+	IOLog("SWEET MALI: spare bo memory %s\n", g_spare_on > 0 ? "on" : "off");
++	g_spare_on = started && v != 0;
++	g_defer_on = started && d != 0;
++	IOLog("SWEET MALI: spare bo memory %s, frees on the spare thread %s, bo size steps %s\n",
++	    g_spare_on > 0 ? "on" : "off", g_defer_on ? "on" : "off", g_class_on > 0 ? "on" : "off");
 +}
 +
 +/* GPU-map md (size rounded to 4 KB) and map it into task. */
@@ -1506,11 +1640,21 @@ index 0000000..1111111
 +	0x0c0, 0x0c4, 0x0c8, 0x0cc, 0x0d0, 0x0d4, 0x0d8, 0x0dc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x0f0, 0x0f4, 0x0f8, 0x0fc,
 +};
 +
-+#define MALI_POOL_N      96
-+#define MALI_POOL_BYTES  (32ull << 20)
-+#define MALI_POOL_AGE_NS (2ull * NSEC_PER_SEC)
++/*
++ * Round 115: entries kept 4 s (was 2) and owned ones up to 48 MB (was 32),
++ * 128 entries; with under 96 MB free RAM: 1 s and 16 MB (Safari).
++ */
++#define MALI_POOL_N      128
++#define MALI_POOL_BYTES  (48ull << 20)
++#define MALI_POOL_AGE_NS (4ull * NSEC_PER_SEC)
++#define MALI_POOL_LOW_BYTES  (16ull << 20)
++#define MALI_POOL_LOW_AGE_NS (1ull * NSEC_PER_SEC)
++#define MALI_LOW_FREE    (96ull << 20)
++extern "C" unsigned int vm_page_free_count;
 +static int g_pool_on = -1;
 +static uint32_t g_pool_hit, g_pool_miss, g_imp_hit, g_imp_miss;
++/* round 115: pool misses (no entry of the size / one still in GPU use), drops (age / bytes / full), bigger-step hits */
++static uint32_t g_pm_none, g_pm_busy, g_pd_age, g_pd_bytes, g_pd_full, g_pool_up;
 +
 +class SweetMaliUserClient : public IOUserClient {
 +	OSDeclareDefaultStructors(SweetMaliUserClient);
@@ -1572,12 +1716,22 @@ index 0000000..1111111
 +{
 +	uint64_t now = mach_absolute_time();
 +	uint32_t j = 0;
++	bool low = (uint64_t)vm_page_free_count * 16384ull < MALI_LOW_FREE;
++	uint64_t max_age = low ? MALI_POOL_LOW_AGE_NS : MALI_POOL_AGE_NS;
++	uint64_t max_bytes = low ? MALI_POOL_LOW_BYTES : MALI_POOL_BYTES;
 +	for (uint32_t i = 0; i < fPoolN; i++) {
 +		PoolEnt e = fPool[i];
 +		uint64_t age = 0;
 +		absolutetime_to_nanoseconds(now - e.at, &age);
-+		bool over = e.bo->owned && fPoolBytes > MALI_POOL_BYTES;
-+		if (all || ((age > MALI_POOL_AGE_NS || over) && mali_queue_wait(e.seq, true))) {
++		bool over = e.bo->owned && fPoolBytes > max_bytes;
++		if (all || ((age > max_age || over) && mali_queue_wait(e.seq, true))) {
++			if (!all) {
++				if (age > max_age) {
++					g_pd_age++;
++				} else {
++					g_pd_bytes++;
++				}
++			}
 +			if (e.bo->owned) {
 +				fPoolBytes -= e.bo->size;
 +			}
@@ -1600,6 +1754,7 @@ index 0000000..1111111
 +	IOLockLock(fPoolLock);
 +	poolReap(drop, &nd, false);
 +	if (fPoolN >= MALI_POOL_N) {
++		g_pd_full++;
 +		drop[nd++] = fPool[0].bo;               /* oldest; free() drains the queue if needed */
 +		if (fPool[0].bo->owned) {
 +			fPoolBytes -= fPool[0].bo->size;
@@ -1616,7 +1771,7 @@ index 0000000..1111111
 +	}
 +	IOLockUnlock(fPoolLock);
 +	for (uint32_t i = 0; i < nd; i++) {
-+		drop[i]->release();
++		bo_release_later(drop[i]);
 +	}
 +}
 +
@@ -1627,26 +1782,56 @@ index 0000000..1111111
 +	SweetMaliBO *drop[MALI_POOL_N + 1];
 +	uint32_t nd = 0;
 +	SweetMaliBO *got = NULL;
++	/* round 115: or the next size step up (ordinary bos), when no exact one is idle */
++	uint64_t up = surface == NULL && !exec && g_class_on > 0 ? bo_class(size + 16384) : 0;
++	int alt = -1;
++	bool busy = false;
 +	IOLockLock(fPoolLock);
 +	for (uint32_t i = fPoolN; i-- > 0;) {           /* newest first */
 +		SweetMaliBO *bo = fPool[i].bo;
 +		bool match = surface != NULL ? (bo->surface == surface && !bo->owned) :
 +		    (bo->owned && bo->size == size && bo->exec == exec);
-+		if (match && mali_queue_wait(fPool[i].seq, true)) {
-+			got = bo;
-+			got->idleSeq = 0;
-+			if (bo->owned) {
-+				fPoolBytes -= bo->size;
++		bool near = up != 0 && bo->owned && !bo->exec && bo->size == up;
++		if (!match && !near) {
++			continue;
++		}
++		if (!mali_queue_wait(fPool[i].seq, true)) {
++			busy = true;
++			continue;
++		}
++		if (near) {
++			if (alt < 0) {
++				alt = (int)i;
 +			}
-+			memmove(&fPool[i], &fPool[i + 1], (fPoolN - i - 1) * sizeof(fPool[0]));
-+			fPoolN--;
-+			break;
++			continue;
++		}
++		alt = (int)i;
++		up = 0;
++		break;
++	}
++	if (alt >= 0) {
++		uint32_t i = (uint32_t)alt;
++		got = fPool[i].bo;
++		got->idleSeq = 0;
++		if (got->owned) {
++			fPoolBytes -= got->size;
++		}
++		if (up != 0) {
++			g_pool_up++;
++		}
++		memmove(&fPool[i], &fPool[i + 1], (fPoolN - i - 1) * sizeof(fPool[0]));
++		fPoolN--;
++	} else if (surface == NULL) {
++		if (busy) {
++			g_pm_busy++;
++		} else {
++			g_pm_none++;
 +		}
 +	}
 +	poolReap(drop, &nd, false);
 +	IOLockUnlock(fPoolLock);
 +	for (uint32_t i = 0; i < nd; i++) {
-+		drop[i]->release();
++		bo_release_later(drop[i]);
 +	}
 +	return got;
 +}
@@ -1738,6 +1923,11 @@ index 0000000..1111111
 +	IOReturn ret = dispatchMethod(selector, args);
 +	uint64_t t1 = mach_absolute_time(), dt = t1 - t0;
 +	uint32_t i = selector < MALI_NSEL ? selector : 0;
++	{
++		int b = selector == 10 ? FR_NEW : selector == 11 ? FR_FREE : selector == 12 ? FR_IMP :
++		    (selector == 13 || selector == 17) ? FR_SUB : selector == 18 ? FR_WAIT : FR_OTHER;
++		g_fr[b] += dt;
++	}
 +	OSIncrementAtomic((volatile SInt32 *)&g_call_n[i]);
 +	OSAddAtomic64((SInt64)dt, (volatile SInt64 *)&g_call_abs[i]);
 +	if (dt > g_call_max[i]) {
@@ -1803,6 +1993,41 @@ index 0000000..1111111
 +		    g_bn.n, g_bn.spare_hit, a / 1000000, z / 1000000, f / 1000000, lw / 1000000, gm / 1000000, um / 1000000,
 +		    g_spare_n, g_spare_bytes >> 10, sizes);
 +		bzero(&g_bn, sizeof(g_bn));
++		/* round 115: pool misses/drops, frees moved to the spare thread, slow frames */
++		IOLog("SWEET MALI pool/10 s: hits a step up %u, misses: none %u busy %u, drops: age %u bytes %u full %u | "
++		    "frees later %u (inline, list full %u), %u waiting | free RAM %llu MB\n",
++		    g_pool_up, g_pm_none, g_pm_busy, g_pd_age, g_pd_bytes, g_pd_full, g_defer_total, g_defer_inline,
++		    g_defer_n, (uint64_t)vm_page_free_count * 16384ull >> 20);
++		g_pool_up = g_pm_none = g_pm_busy = g_pd_age = g_pd_bytes = g_pd_full = 0;
++		g_defer_total = g_defer_inline = 0;
++		if (g_slow_lock != NULL) {
++			MaliSlow sl[10];
++			uint32_t n, seen;
++			IOSimpleLockLock(g_slow_lock);
++			n = g_slow_n;
++			seen = g_slow_seen;
++			memcpy(sl, g_slow, sizeof(sl));
++			g_slow_n = g_slow_seen = 0;
++			IOSimpleLockUnlock(g_slow_lock);
++			for (uint32_t k = 0; k < n; k++) {      /* worst first */
++				uint32_t w = k;
++				for (uint32_t q = k + 1; q < n; q++) {
++					if (sl[q].gap_ms > sl[w].gap_ms) {
++						w = q;
++					}
++				}
++				MaliSlow t = sl[k];
++				sl[k] = sl[w];
++				sl[w] = t;
++			}
++			for (uint32_t k = 0; k < n; k++) {
++				IOLog("SWEET MALI slow frame %u/%u: %u ms | calls ms: new %u (%u) free %u import %u submit %u wait %u other %u | "
++				    "GPU %u ms in %u jobs, queued %u ms\n",
++				    k + 1, seen, sl[k].gap_ms, sl[k].ms[FR_NEW], sl[k].newn, sl[k].ms[FR_FREE], sl[k].ms[FR_IMP],
++				    sl[k].ms[FR_SUB], sl[k].ms[FR_WAIT], sl[k].ms[FR_OTHER], sl[k].ms[FR_GPU], sl[k].jobs,
++				    sl[k].ms[FR_QWAIT]);
++			}
++		}
 +	}
 +	return ret;
 +}
@@ -1820,15 +2045,23 @@ index 0000000..1111111
 +		if (nin < 2) {
 +			return kIOReturnBadArgument;
 +		}
-+		if (g_pool_on > 0 && in[0] != 0 && in[0] <= (256ull << 20)) {
-+			SweetMaliBO *bo = poolTake((in[0] + 16383) & ~16383ull, (in[1] & 1) == 0, NULL);
-+			if (bo != NULL) {
-+				g_pool_hit++;
-+				return boReply(bo, args);
-+			}
-+			g_pool_miss++;
++		if (in[0] == 0 || in[0] > (256ull << 20)) {
++			return kIOReturnBadArgument;
 +		}
-+		return boReply(bo_new(in[0], fTask, (in[1] & 1) == 0), args);      /* 1: PANFROST_BO_NOEXEC */
++		{
++			bool exec = (in[1] & 1) == 0;           /* 1: PANFROST_BO_NOEXEC */
++			uint64_t sz = exec ? (in[0] + 16383) & ~16383ull : bo_class(in[0]);
++			g_fr_newn++;
++			if (g_pool_on > 0) {
++				SweetMaliBO *bo = poolTake(sz, exec, NULL);
++				if (bo != NULL) {
++					g_pool_hit++;
++					return boReply(bo, args);
++				}
++				g_pool_miss++;
++			}
++			return boReply(bo_new(sz, fTask, exec), args);
++		}
 +	case 11: {                                      /* BO_FREE */
 +		if (nin < 1 || in[0] == 0 || in[0] > fBOs->getCount()) {
 +			return kIOReturnBadArgument;
