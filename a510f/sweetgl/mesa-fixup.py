@@ -198,3 +198,90 @@ sweet_pass_note(const struct pan_fb_info *fb, const struct panfrost_batch *b)
    sweet_pass_note(&fb, batch);
 #endif"""),
 ])
+
+# Round 113 (speed): a batch whose first draw is an opaque quad over the
+# whole target (eagl.c's sweet_cover, checked against the state here) does
+# not preload the old contents: every pixel is written before anything reads
+# it. Round 112: every screen pass preloaded, more than half of them full
+# screen (CA starts each swipe frame with the wallpaper).
+edit('src/gallium/drivers/panfrost/pan_job.h', [
+    ("""struct panfrost_batch {
+   struct panfrost_context *ctx;""",
+     """struct panfrost_batch {
+   struct panfrost_context *ctx;
+
+   /* A510F round 113: the first draw covers the whole target opaquely */
+   bool sweet_full_cover;"""),
+])
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""#include "pan_cmdstream.h"
+""", """#include "pan_cmdstream.h"
+#ifdef __APPLE__
+#include "sweet_pass.h"
+#endif
+"""),
+    ("""static void
+panfrost_single_draw_direct(struct panfrost_batch *batch,""",
+     """#ifdef __APPLE__
+/* round 113: does this draw (the batch's first) overwrite every pixel of the target? */
+static bool
+sweet_cover_full(struct panfrost_context *ctx, struct panfrost_batch *batch,
+                 const struct pipe_draw_info *info)
+{
+   if (!sweet_cover.valid || batch->clear || batch->key.nr_cbufs != 1 ||
+       !batch->key.cbufs[0].texture || util_framebuffer_get_num_samples(&batch->key) > 1)
+      return false;
+   if (info->instance_count != 1 ||
+       (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
+        info->mode != MESA_PRIM_TRIANGLE_FAN))
+      return false;
+   const struct panfrost_blend_state *bl = ctx->blend;
+   if (!bl || bl->base.logicop_enable || bl->base.alpha_to_coverage ||
+       bl->base.rt[0].blend_enable || bl->base.rt[0].colormask != 0xf)
+      return false;
+   const struct panfrost_zsa_state *zsa = ctx->depth_stencil;
+   if (zsa && (zsa->base.alpha_enabled || (zsa->enabled && !zsa->zs_always_passes)))
+      return false;
+   const struct panfrost_rasterizer *rast = ctx->rasterizer;
+   if (!rast || rast->base.rasterizer_discard || rast->base.cull_face != PIPE_FACE_NONE)
+      return false;
+   unsigned w = batch->key.width, h = batch->key.height;
+   if (rast->base.scissor &&
+       (ctx->scissor.minx > 0 || ctx->scissor.miny > 0 || ctx->scissor.maxx < w || ctx->scissor.maxy < h))
+      return false;
+   if ((ctx->sample_mask & 1) == 0)
+      return false;
+   const struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
+   if (!fs || fs->info.fs.can_discard || fs->info.fs.writes_coverage || fs->info.fs.outputs_read)
+      return false;
+   const float t = 0.25f;
+   return sweet_cover.x0 <= t && sweet_cover.y0 <= t && sweet_cover.x1 >= (float)w - t &&
+          sweet_cover.y1 >= (float)h - t;
+}
+#endif
+
+static void
+panfrost_single_draw_direct(struct panfrost_batch *batch,"""),
+    ("""   if (vertex_count > 0)
+      JOBX(launch_draw)(batch, info, drawid_offset, draw, vertex_count);
+   batch->draw_count++;""",
+     """#ifdef __APPLE__
+   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = sweet_cover_full(ctx, batch, info);
+#endif
+   if (vertex_count > 0)
+      JOBX(launch_draw)(batch, info, drawid_offset, draw, vertex_count);
+   batch->draw_count++;"""),
+])
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""#ifdef __APPLE__
+   sweet_pass_note(&fb, batch);
+#endif""",
+     """#ifdef __APPLE__
+   if (batch->sweet_full_cover && fb.rt_count == 1 && fb.rts[0].preload) {
+      fb.rts[0].preload = false;
+      sweet_nopreload_n++;
+   }
+   sweet_pass_note(&fb, batch);
+#endif"""),
+])

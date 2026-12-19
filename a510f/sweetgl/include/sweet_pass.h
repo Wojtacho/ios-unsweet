@@ -28,4 +28,17 @@ struct sweet_pass_stats {
 
 extern struct sweet_pass_stats sweet_pass_stats;
 
+/*
+ * Round 113: the current draw's window rectangle when it is one quad that
+ * covers it without a hole (eagl.c sets it just before the draw and clears
+ * it after); Mesa's first draw of a batch turns it into "no preload".
+ */
+struct sweet_cover {
+	int valid;
+	float x0, y0, x1, y1;
+};
+
+extern struct sweet_cover sweet_cover;
+extern uint32_t sweet_nopreload_n;      /* passes that skipped the preload (sweet_drm_pan.c prints it) */
+
 #endif

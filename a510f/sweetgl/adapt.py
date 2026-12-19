@@ -2721,3 +2721,169 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 			return copy_surface(s, target, format, type, w, h, pitch, why);
 		}'''),
 ])
+
+
+# Round 113 (speed): no reload of the old screen when a pass starts with an
+# opaque rectangle over the whole target. Round 112: 5567 of 5569 screen
+# passes preloaded (CA never clears the screen) and 3071 covered the whole
+# screen; during swipes each frame starts with the wallpaper, which overwrites
+# every pixel, so loading the old frame into the tile buffer is wasted.
+# Here: the draw's geometry (a single quad, all vertices on its 4 corners,
+# triangles covering it without a hole, affine matrix, z inside the clip
+# range) in window coordinates goes to Mesa (sweet_cover, read during the
+# draw); Mesa's first draw of a batch then checks the state (no blend, full
+# color mask, no discard or output read, no depth/stencil kill, no culling
+# or scissor smaller than the target, one sample) and the rectangle against
+# the target size (pan_cmdstream.c / pan_job.c in mesa-fixup.py).
+# SWEETGL_NOPRELOAD=0: off.
+edit('eagl.c', [
+    ("""void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)""", """#include "sweet_pass.h"
+
+/* round 113: the draw's window rectangle when it is one quad with no hole (else valid = 0) */
+static void
+sgl_cover_note(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *e = getenv("SWEETGL_NOPRELOAD");
+		enabled = !(e != NULL && e[0] == '0');
+	}
+	sweet_cover.valid = 0;
+	if (!enabled || !((count == 4 && (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN)) ||
+	    (count == 6 && mode == GL_TRIANGLES))) {
+		return;
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog <= 0 || prog >= PROG_MAX) {
+		return;
+	}
+	if (as_posloc[prog] == 0) {
+		GLint pl = glGetAttribLocation(prog, "vertex_position"), ml = glGetUniformLocation(prog, "vertex_matrix");
+		as_posloc[prog] = pl >= 0 && ml >= 0 ? pl + 1 : -1;
+		as_matloc[prog] = ml >= 0 ? ml + 1 : -1;
+	}
+	if (as_posloc[prog] < 0) {
+		return;
+	}
+	GLint loc = as_posloc[prog] - 1, on = 0, size = 0, type = 0, stride = 0, buf = 0, ebuf = 0;
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	if (!on) {
+		return;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	if (indices != NULL) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	if (buf != 0 || ebuf != 0 || type != GL_FLOAT || size < 2 || size > 4) {
+		return;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	void *ptr = NULL;
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (ptr == NULL) {
+		return;
+	}
+	GLfloat m[16];
+	glGetUniformfv(prog, as_matloc[prog] - 1, m);
+	if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f) {
+		return;
+	}
+	size_t st = (size_t)(stride ? stride : size * 4);
+	float cx[6], cy[6];
+	float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+	for (GLsizei v = 0; v < count; v++) {
+		GLint idx = first + v;
+		if (indices != NULL) {
+			idx = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+			      itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : (GLint)((const GLuint *)indices)[v];
+		}
+		const float *e = (const float *)(const void *)((const uint8_t *)ptr + (size_t)idx * st);
+		float x = e[0], y = e[1], z = size > 2 ? e[2] : 0.0f, w = size > 3 ? e[3] : 1.0f;
+		if (w != 1.0f) {
+			return;
+		}
+		float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+		if (cz < -1.0f || cz > 1.0f) {
+			return;         /* clipped by the near/far planes */
+		}
+		cx[v] = m[0] * x + m[4] * y + m[8] * z + m[12];
+		cy[v] = m[1] * x + m[5] * y + m[9] * z + m[13];
+		minx = cx[v] < minx ? cx[v] : minx;
+		maxx = cx[v] > maxx ? cx[v] : maxx;
+		miny = cy[v] < miny ? cy[v] : miny;
+		maxy = cy[v] > maxy ? cy[v] : maxy;
+	}
+	/* every vertex on a corner: corner id bit 0 = right, bit 1 = top */
+	const float eps = 1e-4f;
+	int id[6], seen = 0;
+	for (GLsizei v = 0; v < count; v++) {
+		bool l = __builtin_fabsf(cx[v] - minx) < eps, r = __builtin_fabsf(cx[v] - maxx) < eps;
+		bool b = __builtin_fabsf(cy[v] - miny) < eps, t = __builtin_fabsf(cy[v] - maxy) < eps;
+		if ((!l && !r) || (!b && !t)) {
+			return;
+		}
+		id[v] = (r ? 1 : 0) | (t ? 2 : 0);
+		seen |= 1 << id[v];
+	}
+	if (seen != 0xf) {
+		return;
+	}
+	/* two triangles, each on 3 distinct corners, missing opposite corners (id ^ 3) */
+	int miss[2];
+	if (count == 4) {
+		int all = (1 << id[0]) | (1 << id[1]) | (1 << id[2]) | (1 << id[3]);
+		if (all != 0xf) {
+			return;
+		}
+		miss[0] = id[3];
+		miss[1] = mode == GL_TRIANGLE_STRIP ? id[0] : id[1];
+	} else {
+		for (int k = 0; k < 2; k++) {
+			int s3 = (1 << id[3 * k]) | (1 << id[3 * k + 1]) | (1 << id[3 * k + 2]);
+			if (__builtin_popcount(s3) != 3) {
+				return;
+			}
+			miss[k] = __builtin_ctz(~s3 & 0xf);
+		}
+	}
+	if ((miss[0] ^ miss[1]) != 3) {
+		return;
+	}
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] <= 0 || vp[3] <= 0) {
+		return;
+	}
+	/* clipped to the viewport (and the clip volume) */
+	if (minx < -1.0f) minx = -1.0f;
+	if (maxx > 1.0f) maxx = 1.0f;
+	if (miny < -1.0f) miny = -1.0f;
+	if (maxy > 1.0f) maxy = 1.0f;
+	sweet_cover.x0 = vp[0] + (minx + 1.0f) * 0.5f * vp[2];
+	sweet_cover.x1 = vp[0] + (maxx + 1.0f) * 0.5f * vp[2];
+	sweet_cover.y0 = vp[1] + (miny + 1.0f) * 0.5f * vp[3];
+	sweet_cover.y1 = vp[1] + (maxy + 1.0f) * 0.5f * vp[3];
+	sweet_cover.valid = 1;
+}
+
+void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)"""),
+    ("""	bool as_set = sgl_auto_scissor(0, NULL, first, count);
+	sgl_probe(mode, count, 0, NULL, first);
+	glDrawArrays(mode, first, count);""", """	bool as_set = sgl_auto_scissor(0, NULL, first, count);
+	sgl_probe(mode, count, 0, NULL, first);
+	sgl_cover_note(mode, 0, NULL, first, count);
+	glDrawArrays(mode, first, count);
+	sweet_cover.valid = 0;"""),
+    ("""	bool as_set = sgl_auto_scissor(type, indices, 0, count);
+	sgl_probe(mode, count, type, indices, 0);
+	glDrawElements(mode, count, type, indices);""", """	bool as_set = sgl_auto_scissor(type, indices, 0, count);
+	sgl_probe(mode, count, type, indices, 0);
+	sgl_cover_note(mode, type, indices, 0, count);
+	glDrawElements(mode, count, type, indices);
+	sweet_cover.valid = 0;"""),
+])
