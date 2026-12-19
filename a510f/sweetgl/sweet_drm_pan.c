@@ -80,12 +80,6 @@ static int traps;
 typedef kern_return_t (*trap_fn)(mach_port_t, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static trap_fn trap6;
 
-static kern_return_t
-ktrap(uint32_t index, uintptr_t a, uintptr_t b, uintptr_t c)
-{
-	return trap6(conn, index, a, b, c, 0, 0, 0);
-}
-
 struct sbo {
 	uint64_t gpu, map, size;
 	uint64_t seq;                   /* last queued job that used it */
@@ -115,6 +109,12 @@ static uint32_t nsync;
 static struct { int fd; uint64_t seq; } sfiles[256];
 static uint32_t sfile_next;
 static uint32_t submits, failed_submits;
+
+static kern_return_t
+ktrap(uint32_t index, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+	return trap6(conn, index, a, b, c, 0, 0, 0);
+}
 
 /*
  * Where frame time goes (logged every 2 s of activity): GPU job time as the
