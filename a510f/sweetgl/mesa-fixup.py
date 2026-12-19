@@ -300,3 +300,63 @@ edit('src/panfrost/lib/pan_tiler.c', [
      """   best_w = MAX2(best_w, util_next_power_of_two(DIV_ROUND_UP(width, 63)));
    best_h = MAX2(best_h, util_next_power_of_two(DIV_ROUND_UP(height, 63)));"""),
 ])
+
+
+# Round 122 (speed): count draws that need a blend shader (slow on Midgard)
+# by format, target size and equation; include/sweet_pass.h.
+edit('src/gallium/drivers/panfrost/pan_context.c', [
+    ("""#include "panfrost_tracepoints.h"
+""",
+     """#include "panfrost_tracepoints.h"
+#ifdef __APPLE__
+#include "sweet_pass.h"
+void sweet_drm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#endif
+"""),
+    ("""   /* Otherwise, we need to grab a shader */
+   struct pan_blend_state pan_blend = blend->pan;""",
+     """   /* Otherwise, we need to grab a shader */
+#ifdef __APPLE__
+   {
+      const struct pan_blend_equation *e = &blend->pan.rts[rti].equation;
+      unsigned w = surf->texture ? surf->texture->width0 : 0;
+      unsigned h = surf->texture ? surf->texture->height0 : 0;
+      struct sweet_blend_row *r = NULL;
+      for (unsigned i = 0; i < SWEET_BLEND_ROWS && r == NULL; i++) {
+         struct sweet_blend_row *c = &sweet_blend_rows[i];
+         if (c->n == 0 || (c->fmt == fmt && c->w == w && c->h == h && c->enabled == e->blend_enable &&
+                           c->opaque == info.opaque && c->func == e->rgb_func &&
+                           c->src == e->rgb_src_factor && c->dst == e->rgb_dst_factor))
+            r = c;
+      }
+      sweet_blend_n++;
+      if (r == NULL) {
+         sweet_blend_dropped++;
+      } else {
+         if (r->n == 0) {
+            r->fmt = fmt;
+            r->w = w;
+            r->h = h;
+            r->enabled = e->blend_enable;
+            r->opaque = info.opaque;
+            r->func = e->rgb_func;
+            r->src = e->rgb_src_factor;
+            r->dst = e->rgb_dst_factor;
+            r->ff = fixed_function;
+         }
+         r->n++;
+      }
+      static unsigned logged;
+      if (logged < 24 && (r == NULL || r->n == 1)) {
+         logged++;
+         sweet_drm_log("sweetgl: BLENDSH new: %s %ux%u blend %u opaque %u rgb func %u src %u dst %u "
+                       "fixed-function eq %u blendable %u alpha_to_one %u consts 0x%x",
+                       util_format_short_name(fmt), w, h, e->blend_enable, info.opaque, e->rgb_func,
+                       e->rgb_src_factor, e->rgb_dst_factor, fixed_function,
+                       dev->blendable_formats[fmt].internal != 0, blend->base.alpha_to_one,
+                       info.constant_mask);
+      }
+   }
+#endif
+   struct pan_blend_state pan_blend = blend->pan;"""),
+])

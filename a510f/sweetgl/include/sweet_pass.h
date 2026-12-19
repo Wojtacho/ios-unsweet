@@ -41,4 +41,23 @@ struct sweet_cover {
 extern struct sweet_cover sweet_cover;
 extern uint32_t sweet_nopreload_n;      /* passes that skipped the preload (sweet_drm_pan.c prints it) */
 
+/*
+ * Round 122: draws that need a Midgard blend shader (Mesa pan_context.c
+ * panfrost_get_blend: the format is not fixed-function blendable, a float
+ * target, alpha-to-one, several blend constants, or an equation the
+ * fixed-function blender cannot do). A blend shader runs per pixel after the
+ * fragment shader and is slow on Midgard. sweet_drm_pan.c prints and clears
+ * the rows with the stats window; the first combinations are logged once.
+ */
+#define SWEET_BLEND_ROWS 8
+
+struct sweet_blend_row {
+	uint16_t fmt, w, h;
+	uint8_t enabled, opaque, func, src, dst, ff;
+	uint32_t n;
+};
+
+extern struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];
+extern uint32_t sweet_blend_n, sweet_blend_dropped;
+
 #endif

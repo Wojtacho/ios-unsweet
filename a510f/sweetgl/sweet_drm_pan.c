@@ -138,6 +138,8 @@ static uint32_t win_n, win_frag;
 static uint32_t win_bo_new, win_bo_close, win_imports;  /* round 50: kernel buffer churn */
 uint32_t sweet_drm_win_fbfetch, sweet_drm_win_draws;    /* round 52: eagl.c counts */
 struct sweet_pass_stats sweet_pass_stats;               /* round 112: Mesa pan_job.c fills it */
+struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];      /* round 122: Mesa pan_context.c fills it */
+uint32_t sweet_blend_n, sweet_blend_dropped;
 struct sweet_cover sweet_cover;                         /* round 113: eagl.c -> Mesa */
 uint32_t sweet_nopreload_n;
 static struct rusage win_ru;
@@ -283,6 +285,21 @@ win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 			    r->rw ? " by " : "", r->rw, r->rw ? "x" : "", r->rh);
 		}
 		memset(&sweet_pass_stats, 0, sizeof(sweet_pass_stats));
+	}
+	/* round 122: draws with a Midgard blend shader */
+	if (sweet_blend_n != 0) {
+		char line[200];
+		int o = 0;
+		for (int i = 0; i < SWEET_BLEND_ROWS && o < (int)sizeof(line) - 40; i++) {
+			const struct sweet_blend_row *r = &sweet_blend_rows[i];
+			if (r->n != 0) {
+				o += snprintf(line + o, sizeof(line) - o, "%s fmt %u %ux%u b%u o%u %u/%u/%u x%u",
+				    o ? ";" : "", r->fmt, r->w, r->h, r->enabled, r->opaque, r->func, r->src, r->dst, r->n);
+			}
+		}
+		sweet_drm_log("sweetgl: BLENDSH %u draws (%u not listed):%s", sweet_blend_n, sweet_blend_dropped, line);
+		memset(sweet_blend_rows, 0, sizeof(sweet_blend_rows));
+		sweet_blend_n = sweet_blend_dropped = 0;
 	}
 	thread_cpu_log();
 	win_bo_new = win_bo_close = win_imports = 0;

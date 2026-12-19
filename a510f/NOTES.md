@@ -2226,3 +2226,15 @@ the GPU side together. Each round measures before the next change.
 - 0131 profiler: 131072-slot table (r119 lost ~100k samples), 40 PCs and
   70 caller frames for backboardd; the profile now runs in a 3rd 668 MHz
   swipe phase (round121.txt), not 2 min after boot.
+
+### Round 122 (sweetgl only, prepared during r121)
+
+- GPU looks like the swipe limit (80-95% busy windows); a 1080x1920 pass
+  costs ~13 ms though the panel is only ~1.5 ms of 1-cycle fill at
+  668 MHz x 2 cores. Suspect: Midgard blend shaders (Mesa uses one when the
+  format is not fixed-function blendable, e.g. half-float targets, or for
+  several constants / alpha-to-one; "Midgard requires a blend shader even"
+  for opaque output to such formats).
+- Mesa pan_context.c panfrost_get_blend counts draws that take a blend
+  shader by format / target size / equation: "sweetgl: BLENDSH" per stats
+  window, first 24 combinations logged once ("BLENDSH new").
