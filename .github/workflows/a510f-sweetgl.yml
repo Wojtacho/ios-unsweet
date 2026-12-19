@@ -35,8 +35,42 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Tools
+        timeout-minutes: 20
         run: |
-          brew install ninja bison flex pkgconf llvm spirv-llvm-translator spirv-tools
+          if [ "$(uname -m)" = x86_64 ]; then
+            # Homebrew has no Intel bottles for current formulas any more, so
+            # brew install built LLVM from source for hours (2026-12-19). The
+            # Intel (sonoma) bottles of the last good build (2026-11-20) are
+            # still on ghcr.io: pour exactly those from local files. Only
+            # what libLLVM/the translator link (z3, zstd, lz4, xz); llvm's
+            # python/sqlite/openssl dependencies are for lldb and not needed.
+            B=$RUNNER_TEMP/bottles; mkdir -p $B
+            for e in \
+              z3:5.1.0:c425f32bab80691b5f38e709fbe2c66de6cec21c393128829eab1b80bd0d98c1 \
+              zstd:1.5.7:fa320bd56f0b839438336ae22fa6f404522e53f8297d72de04355f5483324499 \
+              lz4:1.10.0:05ee9befaf6fba64f9d0b96779d88dc7137cf126af7daae89177fe6a7743f85b \
+              xz:5.8.3:fcd2df6962b5b94ef14232d02df71ee0b329482c2d8478942e07287f016ebe73 \
+              bison:3.8.2:cadf52c2fd93ef340f01a36a8468b8725f5218ee6c62773b3838b8c01c862c9b \
+              llvm:22.1.8_2:9201a38c2614edf8243dc5e3b1734f3c48a359059a5f5dadf1e56472dcf384ea \
+              spirv-llvm-translator:22.1.5:07b172978601651fec24066c29e3eabb41c1412dfc75da54008e79916f0f85cf \
+              spirv-tools:1.4.357.0:6aaa2f3af843c0cc540ec797ea023da04105278f680bbec07ed0597b980a54e8; do
+              n=${e%%:*}; r=${e#*:}; v=${r%%:*}; d=${r#*:}
+              f=$B/$n--$v.sonoma.bottle.tar.gz
+              curl -fsSL --retry 5 -H "Authorization: Bearer QQ==" -o $f \
+                "https://ghcr.io/v2/homebrew/core/$n/blobs/sha256:$d"
+              echo "$d  $f" | shasum -a 256 -c -
+            done
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+            for n in z3 zstd lz4 xz bison llvm spirv-llvm-translator spirv-tools; do
+              brew list --versions $n >/dev/null && brew unlink $n >/dev/null 2>&1 || true
+              brew install --ignore-dependencies --force-bottle $B/$n--*.bottle.tar.gz
+            done
+            command -v ninja >/dev/null || pip3 install --break-system-packages -q ninja || true
+            command -v pkg-config >/dev/null || brew install pkgconf
+            "$(brew --prefix llvm)/bin/llvm-config" --version
+          else
+            brew install ninja bison flex pkgconf llvm spirv-llvm-translator spirv-tools
+          fi
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q meson mako pyyaml packaging pycparser
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
