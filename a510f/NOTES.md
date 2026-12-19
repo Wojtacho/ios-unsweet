@@ -2261,3 +2261,35 @@ the GPU side together. Each round measures before the next change.
 - sweetgl: Mesa pan_job.c notes each pass (target, preload, clear,
   extent, draws, why it ended); the fragment submit keeps it with its seq;
   every stats window "sweetgl: PASSGPU" adds GPU time per pass kind.
+
+### Round 122 RESULT (sweetgl run 50512478644, kernel r121)
+
+- Swipe frames 16.6 / 17.4 / 17.0 fps (diagnostic only), 0 failed jobs.
+- BLENDSH: blend shaders are used for two CA equations (pipe enums):
+  rgb ADD src DST_ALPHA (4) dst INV_SRC_ALPHA (19) = premultiplied
+  source-atop, on the 1194x1164 blur target (60-70 draws per 2 s while
+  swiping) and on small targets (96x96, 64x96, 416x204, 352x471 ...);
+  and src INV_DST_ALPHA (20) dst ONE (1) = destination-over on the
+  1080x1920 screen (~20 per 2 s). Mesa (pan_blend.c) refuses DST_ALPHA as
+  the source factor on arch < 6 and needs matching src/dst factors for
+  fixed function, so both run a per-pixel blend shader on Midgard.
+
+### Round 123 RESULT (sweetgl run 50514459655, xnu run 50514459687)
+
+- Swipe frames 16.8 / 16.7 / 17.7 fps, 0 failed jobs.
+- PASSGPU (per 2 s while swiping), the biggest cost by far:
+  1080x1920 pre 0 clr 0 ext >=90% ~14 draws, ended "read by another
+  target by 184x184": ~20 x 28 ms = 530-560 ms per 2 s, i.e. ~28 ms of
+  a ~60 ms swipe frame for the FIRST screen pass (no preload: r113's
+  opaque first quad works). Next: 1194x1164 clr ~4 draws 8.5 ms x 33 =
+  ~275 ms; preloaded screen passes with 19-55 draws only 9-10 ms each;
+  pre 0 passes with 64+ draws 36 ms. So a few early draws of each frame
+  are very expensive (round 122: one full-screen destination-over blend
+  shader draw per frame is a candidate).
+
+### Round 124 (sweetgl only, kernel r123)
+
+- Per-draw GPU profiler: 8 sessions (from 112 s, every 6 s, <= 70 screen
+  draws or 400 ms): each 1080x1920 draw is followed by a flush; "DRAWPROF
+  s#i" describes it (program, blend equation/factors, bbox, textures),
+  "DRAWGPU s#i" gives its own fragment job's GPU time.

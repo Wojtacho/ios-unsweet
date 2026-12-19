@@ -71,9 +71,11 @@ struct sweet_pass_cur {
 	uint8_t pre, clr, ext, draws_q;
 	uint32_t draws;
 	const char *why;
+	uint32_t tag;                   /* round 124: a profiled single draw (session << 12 | index), else 0 */
 };
 
 extern struct sweet_pass_cur sweet_pass_cur;
+extern uint32_t sweet_draw_tag;         /* round 124: eagl.c sets it around a profiled draw's flush */
 extern uint32_t sweet_blend_n, sweet_blend_dropped;
 
 #endif

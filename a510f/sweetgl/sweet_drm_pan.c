@@ -142,6 +142,7 @@ uint32_t sweet_drm_win_fbfetch, sweet_drm_win_draws;    /* round 52: eagl.c coun
 struct sweet_pass_stats sweet_pass_stats;               /* round 112: Mesa pan_job.c fills it */
 struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];      /* round 122: Mesa pan_context.c fills it */
 struct sweet_pass_cur sweet_pass_cur;                           /* round 123: Mesa pan_job.c sets it */
+uint32_t sweet_draw_tag;                                        /* round 124: eagl.c's draw profiler */
 
 /*
  * Round 123: GPU time per kind of render pass. Each fragment submit keeps
@@ -187,6 +188,11 @@ pq_harvest(void)
 		}
 		uint32_t us = qpage->job_us[pq[i].seq % QPAGE_JOBS];
 		const struct sweet_pass_cur *c = &pq[i].c;
+		if (c->tag != 0) {
+			/* round 124: one profiled draw's own pass */
+			sweet_drm_log("sweetgl: DRAWGPU %u#%u: %u us (%ux%u pre %u clr %u ext %u%% draws %u)",
+			    c->tag >> 12, c->tag & 0xfff, us, c->w, c->h, c->pre, c->clr, c->ext, c->draws);
+		}
 		struct pclass *k = NULL, *small = NULL;
 		for (int j = 0; j < PC_N && k == NULL; j++) {
 			struct pclass *q = &pcls[j];

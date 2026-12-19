@@ -3037,3 +3037,185 @@ sgl_obj_note(int test, GLenum object, GLuint name)
 
 /* round 118: CoreAnimation's glFinish hands the batch to the GPU queue (see adapt.py) */"""),
 ])
+
+
+# Round 124 (speed): GPU time of single draws on the screen. Round 123:
+# the first screen pass of a swipe frame (no preload, ~14 draws, ended by a
+# 184x184 backdrop capture) costs ~28 ms of GPU, about half a swipe frame,
+# while a preloaded pass with ~55 draws costs ~9.5 ms. A few times per run
+# (from 112 s after boot, every 6 s, 8 sessions of up to 70 screen draws or
+# 400 ms) each draw into the 1080x1920 target is followed by a flush, so
+# it gets its own fragment job; sweet_draw_tag marks that job's pass and
+# sweet_drm_pan.c logs its GPU time ("sweetgl: DRAWGPU"). The image is the
+# same; those frames are slower. "sweetgl: DRAWPROF" describes each draw.
+# SWEETGL_DRAWPROF=0: off.
+edit('eagl.c', [
+    ("""/* round 113: the draw's window rectangle when it is one quad with no hole (else valid = 0) */
+static void
+sgl_cover_note(""", """/* round 124: per-draw GPU time on the screen target */
+static struct { int on; int session, left; double next, until; int idx; char desc[200]; } dp = {-1};
+
+static double
+dp_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* the draw's window bounding box from client-memory positions (false: unknown) */
+static bool
+dp_bbox(GLenum itype, const void *indices, GLint first, GLsizei count, GLint box[4])
+{
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog <= 0 || prog >= PROG_MAX || count <= 0 || count > 4096) {
+		return false;
+	}
+	if (as_posloc[prog] == 0) {
+		GLint pl = glGetAttribLocation(prog, "vertex_position"), ml = glGetUniformLocation(prog, "vertex_matrix");
+		as_posloc[prog] = pl >= 0 && ml >= 0 ? pl + 1 : -1;
+		as_matloc[prog] = ml >= 0 ? ml + 1 : -1;
+	}
+	if (as_posloc[prog] < 0) {
+		return false;
+	}
+	GLint loc = as_posloc[prog] - 1, on = 0, size = 0, type = 0, stride = 0, buf = 0, ebuf = 0;
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	if (indices != NULL) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	if (!on || buf != 0 || ebuf != 0 || type != GL_FLOAT || size < 2 || size > 4) {
+		return false;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	void *ptr = NULL;
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (ptr == NULL) {
+		return false;
+	}
+	GLfloat m[16];
+	glGetUniformfv(prog, as_matloc[prog] - 1, m);
+	size_t st = (size_t)(stride ? stride : size * 4);
+	float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+	for (GLsizei v = 0; v < count; v++) {
+		GLint idx = first + v;
+		if (indices != NULL) {
+			idx = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+			      itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : (GLint)((const GLuint *)indices)[v];
+		}
+		const float *e = (const float *)(const void *)((const uint8_t *)ptr + (size_t)idx * st);
+		float x = e[0], y = e[1], z = size > 2 ? e[2] : 0.0f, w = size > 3 ? e[3] : 1.0f;
+		float cw = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+		if (cw <= 0.0f) {
+			return false;
+		}
+		float cx = (m[0] * x + m[4] * y + m[8] * z + m[12] * w) / cw;
+		float cy = (m[1] * x + m[5] * y + m[9] * z + m[13] * w) / cw;
+		minx = cx < minx ? cx : minx;
+		maxx = cx > maxx ? cx : maxx;
+		miny = cy < miny ? cy : miny;
+		maxy = cy > maxy ? cy : maxy;
+	}
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	minx = minx < -1.0f ? -1.0f : minx > 1.0f ? 1.0f : minx;
+	maxx = maxx < -1.0f ? -1.0f : maxx > 1.0f ? 1.0f : maxx;
+	miny = miny < -1.0f ? -1.0f : miny > 1.0f ? 1.0f : miny;
+	maxy = maxy < -1.0f ? -1.0f : maxy > 1.0f ? 1.0f : maxy;
+	box[0] = vp[0] + (GLint)((minx + 1.0f) * 0.5f * vp[2]);
+	box[1] = vp[1] + (GLint)((miny + 1.0f) * 0.5f * vp[3]);
+	box[2] = (GLint)((maxx - minx) * 0.5f * vp[2] + 0.5f);
+	box[3] = (GLint)((maxy - miny) * 0.5f * vp[3] + 0.5f);
+	return true;
+}
+
+/* before a draw: is it profiled? (describes it in dp.desc) */
+static bool
+dp_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if (dp.on < 0) {
+		const char *e = getenv("SWEETGL_DRAWPROF");
+		dp.on = !(e != NULL && e[0] == '0');
+		dp.next = 112.0;
+	}
+	if (!dp.on) {
+		return false;
+	}
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] != 1080 || vp[3] != 1920) {
+		return false;
+	}
+	double t = dp_now();
+	if (dp.left <= 0) {
+		if (dp.session >= 8 || t < dp.next) {
+			return false;
+		}
+		dp.session++;
+		dp.left = 70;
+		dp.idx = 0;
+		dp.until = t + 0.4;
+		dp.next = t + 6.0;
+		sweet_drm_log("sweetgl: DRAWPROF session %d at %.1f s", dp.session, t);
+	}
+	if (t > dp.until) {
+		dp.left = 0;
+		return false;
+	}
+	dp.left--;
+	dp.idx++;
+	GLint prog = 0, sr = 0, dr = 0, sa = 0, da = 0, eq = 0, box[4] = {0, 0, 0, 0};
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	GLboolean bl = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &sr);
+	glGetIntegerv(GL_BLEND_DST_RGB, &dr);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &sa);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &da);
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq);
+	bool bb = dp_bbox(itype, indices, first, count, box);
+	GLuint t0 = unit_held[0], t1 = unit_held[1];
+	snprintf(dp.desc, sizeof(dp.desc),
+	    "prog %d mode %u n %d blend %u eq 0x%x rgb 0x%x/0x%x a 0x%x/0x%x box %s%d,%d %dx%d tex0 %u %c %ux%u s%u tex1 %u %c %ux%u",
+	    prog, mode, count, bl, eq, sr, dr, sa, da, bb ? "" : "? ", box[0], box[1], box[2], box[3],
+	    t0, t0 < 8192 && tex_src[t0].kind ? tex_src[t0].kind : '-', t0 < 8192 ? tex_src[t0].w : 0,
+	    t0 < 8192 ? tex_src[t0].h : 0, t0 < 8192 ? tex_src[t0].surf : 0,
+	    t1, t1 < 8192 && tex_src[t1].kind ? tex_src[t1].kind : '-', t1 < 8192 ? tex_src[t1].w : 0,
+	    t1 < 8192 ? tex_src[t1].h : 0);
+	return true;
+}
+
+/* after a profiled draw: its own fragment job */
+static void
+dp_post(bool on)
+{
+	if (!on) {
+		return;
+	}
+	sweet_draw_tag = ((uint32_t)dp.session << 12) | (uint32_t)dp.idx;
+	glFlush();
+	sweet_draw_tag = 0;
+	sweet_drm_log("sweetgl: DRAWPROF %d#%d: %s", dp.session, dp.idx, dp.desc);
+}
+
+/* round 113: the draw's window rectangle when it is one quad with no hole (else valid = 0) */
+static void
+sgl_cover_note("""),
+    ("""	sgl_cover_note(mode, 0, NULL, first, count);
+	glDrawArrays(mode, first, count);
+	sweet_cover.valid = 0;""", """	sgl_cover_note(mode, 0, NULL, first, count);
+	bool dp_on = dp_pre(mode, 0, NULL, first, count);
+	glDrawArrays(mode, first, count);
+	sweet_cover.valid = 0;
+	dp_post(dp_on);"""),
+    ("""	sgl_cover_note(mode, type, indices, 0, count);
+	glDrawElements(mode, count, type, indices);
+	sweet_cover.valid = 0;""", """	sgl_cover_note(mode, type, indices, 0, count);
+	bool dp_on = dp_pre(mode, type, indices, 0, count);
+	glDrawElements(mode, count, type, indices);
+	sweet_cover.valid = 0;
+	dp_post(dp_on);"""),
+])
