@@ -38,7 +38,9 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_info.h>
 #include <IOKit/IOKitLib.h>
 
 #include "xf86drm.h"
@@ -149,6 +151,84 @@ tv_us(struct timeval t)
 	return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_usec;
 }
 
+/*
+ * Round 119: CPU time per thread of this process (backboardd) since the last
+ * window, busiest 6: is CoreAnimation's render thread the serial limit?
+ * "sweetgl: THREADS in N ms: name cpu ms (sys ms) pri P; ..."
+ */
+#define THR_MAX 128
+static struct { uint64_t id, ns, sys; } thr_prev[THR_MAX];
+static int thr_n;
+static uint64_t thr_t;
+
+static void
+thread_cpu_log(void)
+{
+	thread_act_array_t th = NULL;
+	mach_msg_type_number_t n = 0;
+	if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) {
+		return;
+	}
+	static struct { uint64_t id, ns, sys; } cur[THR_MAX];
+	struct { uint64_t d, sys; int pri; char name[28]; } top[6];
+	int ncur = 0, ntop = 0;
+	memset(top, 0, sizeof(top));
+	for (mach_msg_type_number_t i = 0; i < n; i++) {
+		thread_extended_info_data_t ei;
+		thread_identifier_info_data_t ii;
+		mach_msg_type_number_t c1 = THREAD_EXTENDED_INFO_COUNT, c2 = THREAD_IDENTIFIER_INFO_COUNT;
+		if (thread_info(th[i], THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c1) == KERN_SUCCESS &&
+		    thread_info(th[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &c2) == KERN_SUCCESS) {
+			uint64_t ns = ei.pth_user_time + ei.pth_system_time;
+			if (ncur < THR_MAX) {
+				cur[ncur].id = ii.thread_id;
+				cur[ncur].ns = ns;
+				cur[ncur].sys = ei.pth_system_time;
+				ncur++;
+			}
+			for (int k = 0; k < thr_n; k++) {
+				if (thr_prev[k].id != ii.thread_id || ns <= thr_prev[k].ns) {
+					continue;
+				}
+				uint64_t d = ns - thr_prev[k].ns;
+				uint64_t sd = ei.pth_system_time > thr_prev[k].sys ? ei.pth_system_time - thr_prev[k].sys : 0;
+				int at = ntop < 6 ? ntop++ : 5;
+				if (at == 5 && top[5].d >= d) {
+					break;
+				}
+				while (at > 0 && top[at - 1].d < d) {
+					top[at] = top[at - 1];
+					at--;
+				}
+				top[at].d = d;
+				top[at].sys = sd;
+				top[at].pri = ei.pth_curpri;
+				const char *nm = ei.pth_name[0] ? ei.pth_name : "?";
+				nm += strncmp(nm, "com.apple.", 10) == 0 ? 10 : 0;
+				snprintf(top[at].name, sizeof(top[at].name), "%s", nm);
+				break;
+			}
+		}
+		mach_port_deallocate(mach_task_self(), th[i]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof(th[0]));
+	memcpy(thr_prev, cur, (size_t)ncur * sizeof(cur[0]));
+	thr_n = ncur;
+	uint64_t t = now_ns(), span = thr_t ? t - thr_t : 0;
+	thr_t = t;
+	if (span == 0 || ntop == 0) {
+		return;
+	}
+	char line[190];
+	int o = 0;
+	for (int i = 0; i < ntop && o < (int)sizeof(line) - 1; i++) {
+		o += snprintf(line + o, sizeof(line) - (size_t)o, "%s%.20s %llu (%llu) p%d", i ? "; " : "", top[i].name,
+		    (unsigned long long)(top[i].d / 1000000u), (unsigned long long)(top[i].sys / 1000000u), top[i].pri);
+	}
+	sweet_drm_log("sweetgl: THREADS %u in %llu ms, CPU ms (sys): %s", (unsigned)n,
+	    (unsigned long long)(span / 1000000u), line);
+}
+
 static void
 win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 {
@@ -197,6 +277,7 @@ win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 		}
 		memset(&sweet_pass_stats, 0, sizeof(sweet_pass_stats));
 	}
+	thread_cpu_log();
 	win_bo_new = win_bo_close = win_imports = 0;
 	sweet_drm_win_draws = sweet_drm_win_fbfetch = 0;
 	win_t0 = 0;

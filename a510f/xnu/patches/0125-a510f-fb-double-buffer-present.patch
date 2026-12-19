@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 0f8e61a..c4ea224 100644
+index 0f8e61a..2bb6cbb 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -82,6 +82,42 @@ enum {
@@ -102,7 +102,7 @@ index 0f8e61a..c4ea224 100644
  	void presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx, int32_t sy,
  	    int32_t dx, int32_t dy, int32_t w, int32_t h);
  };
-@@ -174,6 +252,233 @@ public:
+@@ -174,6 +252,260 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
@@ -152,6 +152,33 @@ index 0f8e61a..c4ea224 100644
 +	int32_t b1 = j->py0 + (int32_t)((int64_t)rows * (band + 1) / nbands);
 +	uint32_t *buf = sweet_fit_rows[band];
 +	if (b0 >= b1 || buf == NULL) {
++		return;
++	}
++	if (j->col == NULL) {
++		/*
++		 * Round 119: a native surface (drawn at 1080x1920 by the GPU), 1:1
++		 * rows: drop the band's stale source lines, then copy its rows. On
++		 * one CPU this took ~13 ms a frame and every swap waited for it.
++		 */
++		uintptr_t a = (uintptr_t)(j->base + (uint64_t)b0 * j->bpr) & ~(uintptr_t)63;
++		uintptr_t end = (uintptr_t)(j->base + (uint64_t)b1 * j->bpr);
++		for (; a < end; a += 64) {
++			__asm__ volatile ("dc civac, %0" : : "r"(a) : "memory");
++		}
++		__asm__ volatile ("dsb sy" : : : "memory");
++		const size_t n = (size_t)(j->px1 - j->px0) * 4;
++		const uint32_t keep = j->dim != 0 && j->dim < 256 ? 256 - j->dim : 256;
++		for (int32_t y = b0; y < b1; y++) {
++			const uint8_t *row = j->base + (uint64_t)y * j->bpr + (uint64_t)j->px0 * 4;
++			uint8_t *out = (uint8_t *)(j->draw + (uint64_t)y * j->drawBpr + (uint64_t)j->px0 * 4);
++			if (keep == 256) {
++				memcpy(out, row, n);
++			} else {
++				for (size_t k = 0; k < n; k++) {
++					out[k] = (uint8_t)((row[k] * keep) >> 8);
++				}
++			}
++		}
 +		return;
 +	}
 +	/* source rows this band reads, out of the cache first */
@@ -336,7 +363,7 @@ index 0f8e61a..c4ea224 100644
  bool
  AppleCLCD::start(IOService *provider)
  {
-@@ -244,8 +549,52 @@ AppleCLCD::start(IOService *provider)
+@@ -244,8 +576,52 @@ AppleCLCD::start(IOService *provider)
  	uint32_t hz = 10;
  	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
  	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
@@ -389,7 +416,7 @@ index 0f8e61a..c4ea224 100644
  	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
  	setProperty("external", false);
  	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
-@@ -272,6 +621,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -272,6 +648,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  	AppleCLCD *fb = (AppleCLCD *)owner;
  	uint64_t now = mach_absolute_time();
  	uint64_t count = ++fb->fVsyncCount;
@@ -397,7 +424,7 @@ index 0f8e61a..c4ea224 100644
  	uint64_t values[6] = {
  		(uint32_t)count, (uint32_t)(count >> 32),
  		(uint32_t)now, (uint32_t)(now >> 32),
-@@ -285,6 +635,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -285,6 +662,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -426,7 +453,7 @@ index 0f8e61a..c4ea224 100644
  		/* Fade out: halve every channel each vsync, then black, then idle. */
  		uint32_t step = fb->fFadeStep;
  		if (step <= 6) {
-@@ -293,7 +665,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -293,7 +692,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		IOLockUnlock(fb->fLock);
  		if (step <= 6) {
  			for (uint32_t y = 0; y < fb->fHeight; y++) {
@@ -435,7 +462,7 @@ index 0f8e61a..c4ea224 100644
  				for (uint32_t x = 0; x < fb->fWidth; x++) {
  					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
  				}
-@@ -302,21 +674,96 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -302,21 +701,96 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
  		return;
  	}
@@ -467,16 +494,16 @@ index 0f8e61a..c4ea224 100644
 +	 */
 +	bool flush = fb->fDirty && !fb->fPresentBusy && fb->fPresentTimer != NULL &&
 +	    now - fb->fLastPresent >= fb->fMinGap;
++	if (flush) {
++		fb->fLastPresent = now;
++		fb->fPresentBusy = true;
++	}
++	IOLockUnlock(fb->fLock);
  	if (flush) {
 -		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
 -		if (rec != NULL) {
 -			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
 -			fb->fDirty = false;
-+		fb->fLastPresent = now;
-+		fb->fPresentBusy = true;
-+	}
-+	IOLockUnlock(fb->fLock);
-+	if (flush) {
 +		fb->fPresentTimer->setTimeoutUS(1);
 +	}
 +	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
@@ -540,7 +567,7 @@ index 0f8e61a..c4ea224 100644
  }
  
  void
-@@ -347,6 +794,8 @@ get32(const uint8_t *p, uint32_t off)
+@@ -347,6 +821,8 @@ get32(const uint8_t *p, uint32_t off)
  }
  
  static uint32_t sweet_fb_swaps_logged;
@@ -549,7 +576,7 @@ index 0f8e61a..c4ea224 100644
  
  /*
   * A510F: layer pixel formats. Every 4-byte format used to be copied as if it
-@@ -412,24 +861,156 @@ static uint64_t sweet_fb_swap_count;
+@@ -412,24 +888,156 @@ static uint64_t sweet_fb_swap_count;
  void
  AppleCLCD::swap(const uint8_t *rec)
  {
@@ -709,7 +736,7 @@ index 0f8e61a..c4ea224 100644
  		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
  			/* Not PE_initialize_console(kPEDisableScreen): its console switch
  			 * writes the read-only-late cons_ops_index and panics. */
-@@ -448,8 +1029,35 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -448,8 +1056,35 @@ AppleCLCD::present(const uint8_t *rec)
  		if (!(mask & (1u << layer)) || id == 0) {
  			continue;
  		}
@@ -747,7 +774,7 @@ index 0f8e61a..c4ea224 100644
  			sweet_fb_swaps_logged++;
  			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
  			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
-@@ -460,7 +1068,16 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -460,7 +1095,16 @@ AppleCLCD::present(const uint8_t *rec)
  			OSSafeReleaseNULL(s);
  			continue;
  		}
@@ -765,7 +792,7 @@ index 0f8e61a..c4ea224 100644
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  		sweet_fb_note_format(s->pixelFormat, bpe, s->width, s->height);
  		if (w <= 0 || h <= 0) {
-@@ -473,8 +1090,45 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -473,8 +1117,38 @@ AppleCLCD::present(const uint8_t *rec)
  		if (dx < 0 || dy < 0) {
  			dx = dy = 0;
  		}
@@ -781,19 +808,12 @@ index 0f8e61a..c4ea224 100644
 +		    s->width == 1242 && s->height == 2208 && s->bytesPerRow >= 1080 * 4 && sx == 0 && sy == 0 &&
 +		    s->memory != NULL && s->offset + (uint64_t)1920 * s->bytesPerRow <= s->memory->getLength()) {
 +			const uint8_t *sp = (const uint8_t *)(src + s->offset);
-+			sweet_fb_dc_civac((uintptr_t)sp, (uint64_t)1920 * s->bytesPerRow);
-+			uint32_t keep = fDim != 0 && fDim < 256 ? 256 - fDim : 256;
-+			for (uint32_t y = 0; y < 1920; y++) {
-+				const uint8_t *row = sp + (uint64_t)y * s->bytesPerRow;
-+				uint8_t *out = (uint8_t *)(fDraw + (uint64_t)y * fRowBytes);
-+				if (keep == 256) {
-+					memcpy(out, row, 1080 * 4);
-+				} else {
-+					for (uint32_t k = 0; k < 1080 * 4; k++) {
-+						out[k] = (uint8_t)((row[k] * keep) >> 8);
-+					}
-+				}
-+			}
++			/* round 119: bands of rows on the fit workers (sweet_fit_band, col NULL) */
++			struct sweet_fit_job nj = {
++				sp, s->bytesPerRow, fDraw, fRowBytes, NULL, 0, 0, 0, 0, 1080, 1920,
++				0, 1080, 0, 1920, 1, 1, fDim,
++			};
++			sweet_fit_run(&nj);
 +			static bool told;
 +			if (!told) {
 +				told = true;
@@ -811,7 +831,7 @@ index 0f8e61a..c4ea224 100644
  			s->release();
  			continue;
  		}
-@@ -511,13 +1165,41 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -511,13 +1185,41 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  		if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
@@ -854,7 +874,7 @@ index 0f8e61a..c4ea224 100644
  }
  
  /*
-@@ -547,7 +1229,7 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
+@@ -547,7 +1249,7 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
  	if (!fFitCleared) {
  		/* Black pillarbox (the console text was there). */
  		for (uint32_t y = 0; y < fHeight; y++) {
@@ -863,7 +883,7 @@ index 0f8e61a..c4ea224 100644
  		}
  		fFitCleared = true;
  	}
-@@ -570,19 +1252,53 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
+@@ -570,19 +1272,53 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
  	const uint8_t *base = (const uint8_t *)(src + s->offset);
  	const uint32_t fmt = s->pixelFormat;
  	const bool convert = fmt == SWEET_FMT_L10R || fmt == SWEET_FMT_W30R;
@@ -919,7 +939,7 @@ index 0f8e61a..c4ea224 100644
  	}
  }
  
-@@ -737,7 +1453,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -737,7 +1473,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			if (off != fFB->fPowerOff) {
  				fFB->fPowerOff = off;
  				fFB->fFadeStep = 0;

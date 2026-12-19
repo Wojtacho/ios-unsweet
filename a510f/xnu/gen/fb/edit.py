@@ -1257,3 +1257,28 @@ rep("""	PE_parse_boot_argn("sweetfb_async", &sweet_fb_async, sizeof(sweet_fb_asy
 	PE_parse_boot_argn("sweetfb_allwait", &sweet_fb_allwait, sizeof(sweet_fb_allwait));""")
 open(p, 'w', encoding='utf-8', newline='\n').write(s)
 print('ok present waits for its own frame')
+
+# --- round 119: the native 1:1 copy on the fit workers (4 CPUs, was one: ~13 ms a frame)
+s = open(p, encoding='utf-8').read()
+rep("""			const uint8_t *sp = (const uint8_t *)(src + s->offset);
+			sweet_fb_dc_civac((uintptr_t)sp, (uint64_t)1920 * s->bytesPerRow);
+			uint32_t keep = fDim != 0 && fDim < 256 ? 256 - fDim : 256;
+			for (uint32_t y = 0; y < 1920; y++) {
+				const uint8_t *row = sp + (uint64_t)y * s->bytesPerRow;
+				uint8_t *out = (uint8_t *)(fDraw + (uint64_t)y * fRowBytes);
+				if (keep == 256) {
+					memcpy(out, row, 1080 * 4);
+				} else {
+					for (uint32_t k = 0; k < 1080 * 4; k++) {
+						out[k] = (uint8_t)((row[k] * keep) >> 8);
+					}
+				}
+			}""", """			const uint8_t *sp = (const uint8_t *)(src + s->offset);
+			/* round 119: bands of rows on the fit workers (sweet_fit_band, col NULL) */
+			struct sweet_fit_job nj = {
+				sp, s->bytesPerRow, fDraw, fRowBytes, NULL, 0, 0, 0, 0, 1080, 1920,
+				0, 1080, 0, 1920, 1, 1, fDim,
+			};
+			sweet_fit_run(&nj);""")
+open(p, 'w', encoding='utf-8', newline='\n').write(s)
+print('ok native copy on 4 CPUs')

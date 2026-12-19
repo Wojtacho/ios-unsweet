@@ -2130,3 +2130,42 @@ the GPU side together. Each round measures before the next change.
 - glFinish (new dispatch wrapper sgl_Finish) and glFlush (sgl_Flush) hand
   the batch to the queue without waiting; SWEETGL_GLFINISH=1 /
   SWEETGL_FINISH=1 wait. Backdrop probes off (SWEETGL_BDPROBE=1 on).
+
+### Round 118 RESULT (out/r118, sweetgl run 50501105733, kernel r116)
+
+- No change: 668 MHz phases 195 / 197 frames per 11.1 s (r117 190 / 203),
+  GPU fragment ~5.1-5.2 s per phase (GPU busy ~49%), 0 failed jobs.
+- The new sgl_Finish never ran ("glFinish flushes" never logged): CA does
+  not call glFinish. Disassembly of QuartzCore+0x1828e4 (bytes read from
+  the phone's shared cache through TWRP): a loop of
+  `blr [dispatch + 0xeb8]` = slot 470 glFinishObjectAPPLE(GL_TEXTURE 0x1702,
+  name) over a texture's names (else IOSurfaceLock/Unlock of its surface).
+  sailfish implements FinishObjectAPPLE (and TestObjectAPPLE) as a whole
+  glFinish: syncobj waits 3-27 per 10 s, 0.14-0.82 s per 10 s.
+- Bigger: "swaps waited" 2.0-2.1 s per 10 s while swiping (~10 ms a
+  frame). The swap of frame N+1 waits for the present of N = GPU of N + the
+  panel copy. The native 1080x1920 copy ("scale 13 ms" per present) ran on
+  ONE CPU (dc civac of 9.8 MB, then 1920 row memcpys into write-combined
+  DECON memory); only the fit (non-native) path used the 4 workers.
+- Per swipe frame (48 ms): backboardd CPU ~39 ms over all threads
+  (user ~1000 + sys ~400 ms per 2 s), swap waits ~10 ms, FinishObject
+  waits ~4 ms.
+- CalendarWidgetExtension uses a whole core in every profile since r112
+  (~16k ticks, ~20% of all samples); throttled to darwin background, not
+  yet explained.
+
+### Round 119 (kernel + sweetgl)
+
+- 0125: the native 1:1 copy on the 4 fit workers (`sweet_fit_band` with
+  `col` NULL: each band drops its source lines and copies its rows).
+- sweetgl: glFinishObjectAPPLE / glTestObjectAPPLE only submit
+  (SWEETGL_OBJWAIT=1 waits); "sweetgl: OBJ /10 s" counts; "sweetgl:
+  THREADS" per-thread CPU of backboardd every stats window.
+- Next (round 120 plan): zero-copy present. DECON 7580 can scan any
+  buffer (VIDW_ADD0 + VIDW_WHOLE_X/Y + VIDW_OFFSET_X/Y, shadow-protected);
+  CA alternates two display surfaces (ids 2, 4; bpr 5120) and surface
+  505 is only a texture. Plan: map the two render-target display surfaces'
+  GPU bos onto DECON's two 8 MiB buffers with a tight pitch (Midgard
+  linear needs only the component alignment, arch < 7; 1088 px = 4352 B
+  keeps 64-byte rows and fits 8 MiB), present = flip, plus a GPU-queue
+  guard so jobs writing a surface wait until DECON no longer scans it.

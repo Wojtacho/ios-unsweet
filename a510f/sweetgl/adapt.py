@@ -2945,3 +2945,95 @@ sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)"""),
 	}
 	if (!probe || seen[i].n >= 3 || (seen[i].n > 0 && ts.tv_sec - seen[i].last < 5) || bd_budget <= 0) {"""),
 ])
+
+
+# Round 119: CoreAnimation's per-frame GPU waits were not glFinish (slot 89,
+# round 118's wrapper never ran) but glFinishObjectAPPLE(GL_TEXTURE, name)
+# (slot 470; QuartzCore loops over a texture's names, else locks the
+# IOSurface), which sailfish implements as a whole glFinish: 14-27 waits of
+# up to 80 ms per 10 s, 7-31 queued jobs each. Here they only submit: Mesa
+# orders GL use of the texture itself (uploads wait or shadow, deletes keep
+# the bo until the GPU is done), CPU access to an IOSurface waits for the
+# GPU in the kernel lock (gpuImported, round 60), and the job queue runs in
+# order. TestObjectAPPLE likewise. SWEETGL_OBJWAIT=1: wait as before.
+edit('eagl.c', [
+    ("""sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)
+{
+	(void)object;
+	(void)name;
+	SGL_CUR(rctx);
+	pend_clear_apply();
+	glFinish();""", """sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)
+{
+	SGL_CUR(rctx);
+	pend_clear_apply();
+	if (sgl_objwait()) {
+		glFinish();
+	} else {
+		glFlush();
+	}
+	sgl_obj_note(0, object, (GLuint)name);"""),
+    ("""sgl_TestObjectAPPLE(void *rctx, GLenum object, GLuint name)
+{
+	(void)object;
+	(void)name;
+	SGL_CUR(rctx);
+	glFinish();
+	return GL_TRUE;""", """sgl_TestObjectAPPLE(void *rctx, GLenum object, GLuint name)
+{
+	SGL_CUR(rctx);
+	if (sgl_objwait()) {
+		glFinish();
+	} else {
+		glFlush();
+	}
+	sgl_obj_note(1, object, name);
+	return GL_TRUE;"""),
+    ("""/* round 118: CoreAnimation's glFinish hands the batch to the GPU queue (see adapt.py) */""",
+     """/* round 119: glFinishObjectAPPLE / glTestObjectAPPLE submit only (see adapt.py) */
+static int
+sgl_objwait(void)
+{
+	static int wait = -1;
+	if (wait < 0) {
+		const char *e = getenv("SWEETGL_OBJWAIT");
+		wait = e != NULL && e[0] == '1';
+		sweet_drm_log("sweetgl: glFinishObjectAPPLE/glTestObjectAPPLE %s", wait ? "wait for the GPU (SWEETGL_OBJWAIT=1)" :
+		    "submit only (round 119)");
+	}
+	return wait;
+}
+
+/* calls per 10 s: "sweetgl: OBJ finish n (texture n, other n, names n..n), test n" */
+static void
+sgl_obj_note(int test, GLenum object, GLuint name)
+{
+	static uint64_t t0;
+	static uint32_t fin, fin_tex, test_n, lo = ~0u, hi;
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	uint64_t now = mach_absolute_time();
+	if (t0 == 0) {
+		t0 = now;
+	}
+	if (test) {
+		test_n++;
+	} else {
+		fin++;
+		fin_tex += object == GL_TEXTURE;
+	}
+	lo = name < lo ? name : lo;
+	hi = name > hi ? name : hi;
+	if ((now - t0) * tb.numer / tb.denom >= 10000000000ull) {
+		sweet_drm_log("sweetgl: OBJ /10 s: finish %u (texture %u, other %u), test %u, names %u..%u", fin, fin_tex,
+		    fin - fin_tex, test_n, lo, hi);
+		t0 = now;
+		fin = fin_tex = test_n = hi = 0;
+		lo = ~0u;
+	}
+}
+
+/* round 118: CoreAnimation's glFinish hands the batch to the GPU queue (see adapt.py) */"""),
+])

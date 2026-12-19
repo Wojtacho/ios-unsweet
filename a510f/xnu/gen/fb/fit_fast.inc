@@ -35,6 +35,33 @@ sweet_fit_band(const struct sweet_fit_job *j, uint32_t band, uint32_t nbands)
 	if (b0 >= b1 || buf == NULL) {
 		return;
 	}
+	if (j->col == NULL) {
+		/*
+		 * Round 119: a native surface (drawn at 1080x1920 by the GPU), 1:1
+		 * rows: drop the band's stale source lines, then copy its rows. On
+		 * one CPU this took ~13 ms a frame and every swap waited for it.
+		 */
+		uintptr_t a = (uintptr_t)(j->base + (uint64_t)b0 * j->bpr) & ~(uintptr_t)63;
+		uintptr_t end = (uintptr_t)(j->base + (uint64_t)b1 * j->bpr);
+		for (; a < end; a += 64) {
+			__asm__ volatile ("dc civac, %0" : : "r"(a) : "memory");
+		}
+		__asm__ volatile ("dsb sy" : : : "memory");
+		const size_t n = (size_t)(j->px1 - j->px0) * 4;
+		const uint32_t keep = j->dim != 0 && j->dim < 256 ? 256 - j->dim : 256;
+		for (int32_t y = b0; y < b1; y++) {
+			const uint8_t *row = j->base + (uint64_t)y * j->bpr + (uint64_t)j->px0 * 4;
+			uint8_t *out = (uint8_t *)(j->draw + (uint64_t)y * j->drawBpr + (uint64_t)j->px0 * 4);
+			if (keep == 256) {
+				memcpy(out, row, n);
+			} else {
+				for (size_t k = 0; k < n; k++) {
+					out[k] = (uint8_t)((row[k] * keep) >> 8);
+				}
+			}
+		}
+		return;
+	}
 	/* source rows this band reads, out of the cache first */
 	int32_t l0 = (int32_t)(((int64_t)b0 * j->den) / j->num) - j->dy;
 	int32_t l1 = (int32_t)(((int64_t)(b1 - 1) * j->den) / j->num) - j->dy;
