@@ -192,9 +192,16 @@ static volatile SInt32 g_bon_next;
  * 0): the job queue's sequence numbers. sweetgl reads done >= seq itself
  * instead of asking with WAIT_SEQ (2900-4500 calls per 10 s while swiping).
  */
+#define MALI_SHARED_JOBS        1024
 struct MaliShared {
 	uint32_t magic, version;
 	volatile uint64_t done, submitted, failed;
+	/*
+	 * Version 2 (round 123): each job's GPU time in us at [seq % 1024],
+	 * written before `done` passes seq; sweetgl adds them up per kind of
+	 * render pass (it knows the pass, the kernel only the job).
+	 */
+	volatile uint32_t job_us[MALI_SHARED_JOBS];
 };
 #define MALI_SHARED_MAGIC       0x4d515753u     /* "SWQM" */
 static IOBufferMemoryDescriptor *g_shared_md;
@@ -1191,6 +1198,7 @@ mali_queue_worker(__unused void *arg, __unused int wres)
 		g_q_done = seq;
 		if (g_shared != NULL) {
 			g_shared->failed = g_q_failed_total + (r != kIOReturnSuccess);
+			g_shared->job_us[seq % MALI_SHARED_JOBS] = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
 			__asm__ volatile ("dmb ish" : : : "memory");    /* the job's results before its seq */
 			g_shared->done = seq;
 		}
@@ -2712,7 +2720,7 @@ sweet_mali_publish(IOService *provider)
 		MaliShared *sh = (MaliShared *)g_shared_md->getBytesNoCopy();
 		bzero(sh, 16384);
 		sh->magic = MALI_SHARED_MAGIC;
-		sh->version = 1;
+		sh->version = 2;                        /* round 123: job_us */
 		g_shared = sh;
 	}
 	IOLog("SWEET MALI: traps + shared queue page %s\n", g_shared != NULL ? "on" : "FAILED (selectors only)");

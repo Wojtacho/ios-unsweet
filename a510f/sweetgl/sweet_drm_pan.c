@@ -69,9 +69,11 @@
 #define TRAP_HELLO      3
 #define QPAGE_MAGIC     0x4d515753u
 
+#define QPAGE_JOBS      1024
 struct qpage {
 	uint32_t magic, version;
 	volatile uint64_t done, submitted, failed;
+	volatile uint32_t job_us[QPAGE_JOBS];   /* version 2 (round 123): GPU us of job seq at [seq % 1024] */
 };
 static const struct qpage *qpage;
 static int traps;
@@ -139,6 +141,116 @@ static uint32_t win_bo_new, win_bo_close, win_imports;  /* round 50: kernel buff
 uint32_t sweet_drm_win_fbfetch, sweet_drm_win_draws;    /* round 52: eagl.c counts */
 struct sweet_pass_stats sweet_pass_stats;               /* round 112: Mesa pan_job.c fills it */
 struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];      /* round 122: Mesa pan_context.c fills it */
+struct sweet_pass_cur sweet_pass_cur;                           /* round 123: Mesa pan_job.c sets it */
+
+/*
+ * Round 123: GPU time per kind of render pass. Each fragment submit keeps
+ * its pass (sweet_pass_cur) with the job's sequence number; the stats
+ * window reads the kernel's per-job GPU time from the queue page and adds
+ * it up per class (target, preload, clear, extent, draws, why it ended).
+ */
+#define PQ_N 2048
+static struct { uint64_t seq; struct sweet_pass_cur c; } pq[PQ_N];
+static uint32_t pq_head, pq_lost;
+#define PC_N 40
+static struct pclass { struct sweet_pass_cur c; uint32_t n; uint64_t us; } pcls[PC_N];
+
+static uint8_t
+ext_q(uint8_t e)
+{
+	return e < 10 ? 0 : e < 50 ? 1 : e < 90 ? 2 : 3;
+}
+
+static uint8_t
+draws_q(uint32_t d)
+{
+	return d < 4 ? 0 : d < 16 ? 1 : d < 64 ? 2 : 3;
+}
+
+/* lock held */
+static void
+pq_harvest(void)
+{
+	if (qpage == NULL || qpage->version < 2) {
+		return;
+	}
+	uint64_t done = qpage->done;
+	__asm__ volatile ("dmb ish" : : : "memory");
+	for (uint32_t i = 0; i < PQ_N; i++) {
+		if (pq[i].seq == 0 || pq[i].seq > done) {
+			continue;
+		}
+		if (done - pq[i].seq >= QPAGE_JOBS) {
+			pq_lost++;
+			pq[i].seq = 0;
+			continue;
+		}
+		uint32_t us = qpage->job_us[pq[i].seq % QPAGE_JOBS];
+		const struct sweet_pass_cur *c = &pq[i].c;
+		struct pclass *k = NULL, *small = NULL;
+		for (int j = 0; j < PC_N && k == NULL; j++) {
+			struct pclass *q = &pcls[j];
+			if (q->n == 0) {
+				k = q;
+			} else if (q->c.w == c->w && q->c.h == c->h && q->c.pre == c->pre && q->c.clr == c->clr &&
+			    ext_q(q->c.ext) == ext_q(c->ext) && draws_q(q->c.draws) == draws_q(c->draws) &&
+			    q->c.why == c->why && q->c.rw == c->rw && q->c.rh == c->rh) {
+				k = q;
+			}
+			if (q->n != 0 && (small == NULL || q->us < small->us)) {
+				small = q;
+			}
+		}
+		if (k == NULL) {
+			k = small;                      /* full: replace the cheapest class */
+			k->n = 0;
+			k->us = 0;
+		}
+		if (k->n == 0) {
+			k->c = *c;
+		}
+		k->n++;
+		k->us += us;
+		pq[i].seq = 0;
+	}
+}
+
+/* lock held */
+static void
+pq_log(void)
+{
+	pq_harvest();
+	uint64_t all = 0;
+	for (int j = 0; j < PC_N; j++) {
+		all += pcls[j].us;
+	}
+	if (all == 0) {
+		return;
+	}
+	static const char *const eq[4] = { "<10%", "10-49%", "50-89%", ">=90%" };
+	static const char *const dq[4] = { "0-3", "4-15", "16-63", "64+" };
+	sweet_drm_log("sweetgl: PASSGPU %llu ms of fragment jobs (lost %u); by pass: target pre clr extent draws why: n x avg us",
+	    (unsigned long long)(all / 1000), pq_lost);
+	pq_lost = 0;
+	for (int r = 0; r < 14; r++) {
+		int best = -1;
+		for (int j = 0; j < PC_N; j++) {
+			if (pcls[j].n != 0 && (best < 0 || pcls[j].us > pcls[best].us)) {
+				best = j;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		struct pclass *k = &pcls[best];
+		sweet_drm_log("sweetgl: PASSGPU   %ux%u pre %u clr %u ext %s draws %s (avg %u) %s%s%.0u%s%.0u: %u x %llu us = %llu ms",
+		    k->c.w, k->c.h, k->c.pre, k->c.clr, eq[ext_q(k->c.ext)], dq[draws_q(k->c.draws)], k->c.draws,
+		    k->c.why ? k->c.why : "?", k->c.rw ? " by " : "", k->c.rw, k->c.rw ? "x" : "", k->c.rh,
+		    k->n, (unsigned long long)(k->us / k->n), (unsigned long long)(k->us / 1000));
+		k->n = 0;
+	}
+	memset(pcls, 0, sizeof(pcls));
+}
 uint32_t sweet_blend_n, sweet_blend_dropped;
 struct sweet_cover sweet_cover;                         /* round 113: eagl.c -> Mesa */
 uint32_t sweet_nopreload_n;
@@ -301,6 +413,7 @@ win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 		memset(sweet_blend_rows, 0, sizeof(sweet_blend_rows));
 		sweet_blend_n = sweet_blend_dropped = 0;
 	}
+	pq_log();
 	thread_cpu_log();
 	win_bo_new = win_bo_close = win_imports = 0;
 	sweet_drm_win_draws = sweet_drm_win_fbfetch = 0;
@@ -683,6 +796,19 @@ submit_async(struct drm_panfrost_submit *s)
 		sweet_drm_log("sweetgl: job queue on, submits do not wait for the GPU");
 	}
 	last_seq = seq;
+	if ((s->requirements & 1) && sweet_pass_cur.valid) {
+		/* round 123: this fragment job's pass, for PASSGPU */
+		if (pq[pq_head].seq != 0) {
+			pq_harvest();
+			if (pq[pq_head].seq != 0) {
+				pq_lost++;
+			}
+		}
+		pq[pq_head].seq = seq;
+		pq[pq_head].c = sweet_pass_cur;
+		pq_head = (pq_head + 1) % PQ_N;
+		sweet_pass_cur.valid = 0;
+	}
 	const uint32_t *h = (const uint32_t *)(uintptr_t)s->bo_handles;
 	for (uint32_t i = 0; h != NULL && i < s->bo_handle_count; i++) {
 		struct sbo *b = sbo(h[i]);

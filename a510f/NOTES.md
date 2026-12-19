@@ -2238,3 +2238,26 @@ the GPU side together. Each round measures before the next change.
 - Mesa pan_context.c panfrost_get_blend counts draws that take a blend
   shader by format / target size / equation: "sweetgl: BLENDSH" per stats
   window, first 24 combinations logged once ("BLENDSH new").
+
+### Round 121 RESULT (xnu run 50512036752, sweetgl r120)
+
+- 0144 applied again. Swipe frames (>= 10 GPU jobs): 16.6 / 16.9 / 17.9
+  fps in the three 668 MHz phases; gaps mostly 51-67 ms (4 vsyncs), few
+  <= 34 ms. The ~10 Hz frames are page 1's live Clock icon (second hand)
+  + the Batteries widget page; they are cheap.
+- GPU per 10 s while swiping: 1080x1920 ~300 fragment jobs ~4.0 s
+  (13.5 ms each, 70%), 1194x1164 ~280 jobs ~1.25 s (4.4 ms, 22%),
+  1056x1068 0.13-0.2 s; ~60 ms of GPU per swipe frame: GPU-bound.
+- Screen passes per swipe frame ~2.5-3, nearly all preloaded; they end at
+  frame end (Gallium flush) and when CA reads the screen for backdrops
+  (161x282, 416x204, 184x184, 1056x1068 targets).
+- Profile (3rd phase, 105 samples lost): Mesa's draw path (sgl_DrawElements
+  inclusive) ~14% of backboardd CPU, u_vbuf_draw_vbo 8%, panfrost bo
+  alloc 3%; most of the rest is QuartzCore (symbols redacted).
+
+### Round 123 (kernel + sweetgl, prepared while r122 runs)
+
+- 0122: shared queue page v2: each job's GPU us at job_us[seq % 1024].
+- sweetgl: Mesa pan_job.c notes each pass (target, preload, clear,
+  extent, draws, why it ended); the fragment submit keeps it with its seq;
+  every stats window "sweetgl: PASSGPU" adds GPU time per pass kind.

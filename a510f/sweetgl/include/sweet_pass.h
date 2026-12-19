@@ -58,6 +58,22 @@ struct sweet_blend_row {
 };
 
 extern struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];
+
+/*
+ * Round 123: the render pass whose fragment job is submitted next (Mesa
+ * pan_job.c sets it just before the submit, sweet_drm_pan.c takes it with
+ * the fragment job). With the kernel's per-job GPU time (shared page v2)
+ * sweetgl adds up GPU time per kind of pass: "sweetgl: PASSGPU".
+ */
+struct sweet_pass_cur {
+	int valid;
+	uint16_t w, h, rw, rh;
+	uint8_t pre, clr, ext, draws_q;
+	uint32_t draws;
+	const char *why;
+};
+
+extern struct sweet_pass_cur sweet_pass_cur;
 extern uint32_t sweet_blend_n, sweet_blend_dropped;
 
 #endif

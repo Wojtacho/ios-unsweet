@@ -110,6 +110,25 @@ static void
 sweet_pass_note(const struct pan_fb_info *fb, const struct panfrost_batch *b)
 {
    unsigned w = fb->width, h = fb->height;
+   {
+      /* round 123: this pass, for the fragment job submitted next */
+      uint64_t e0 = 0;
+      if (fb->draw_extent.maxx >= fb->draw_extent.minx && fb->draw_extent.maxy >= fb->draw_extent.miny &&
+          fb->draw_extent.maxx < w && fb->draw_extent.maxy < h)
+         e0 = (uint64_t)(fb->draw_extent.maxx - fb->draw_extent.minx + 1) *
+              (fb->draw_extent.maxy - fb->draw_extent.miny + 1);
+      struct sweet_pass_cur *c = &sweet_pass_cur;
+      c->w = w;
+      c->h = h;
+      c->rw = sweet_why_w;
+      c->rh = sweet_why_h;
+      c->pre = fb->rt_count > 0 && fb->rts[0].preload;
+      c->clr = fb->rt_count > 0 && fb->rts[0].clear;
+      c->ext = w * h ? (uint8_t)(e0 * 100 / ((uint64_t)w * h)) : 0;
+      c->draws = b->draw_count;
+      c->why = sweet_why;
+      c->valid = 1;
+   }
    if (w * h >= 1000000) {
       struct sweet_pass_stats *st = &sweet_pass_stats;
       uint64_t ex = 0;
