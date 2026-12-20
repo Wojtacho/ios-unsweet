@@ -596,3 +596,93 @@ edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
                MAX2(fs->info.work_reg_count, 8);
 #endif"""),
 ])
+
+
+# Round 127 (speed): draws hidden by a later opaque full-target draw. Round
+# 125: every swipe frame's first screen pass starts with four opaque
+# full-screen color fills (CA's window backgrounds) that the wallpaper,
+# itself opaque and full screen, then overwrites: ~1.5 ms of fill each.
+# When a draw covers the whole target opaquely (sweet_cover_full, as round
+# 113's preload skip), the tiler jobs of the batch's earlier draws whose only
+# effect is color become NULL jobs (their dependencies still resolve), and
+# if every earlier draw was like that the pass skips its preload as well.
+edit('src/gallium/drivers/panfrost/pan_job.h', [
+    ("""   /* A510F round 113: the first draw covers the whole target opaquely */
+   bool sweet_full_cover;""",
+     """   /* A510F round 113: the first draw covers the whole target opaquely */
+   bool sweet_full_cover;
+
+   /* A510F round 127: tiler job headers of the color-only draws so far;
+    * sweet_unkillable: a draw had another effect (depth/stencil, query...) */
+   void *sweet_jobs[96];
+   unsigned sweet_njobs;
+   bool sweet_unkillable;"""),
+])
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""   const float t = 0.25f;
+   return sweet_cover.x0 <= t && sweet_cover.y0 <= t && sweet_cover.x1 >= (float)w - t &&
+          sweet_cover.y1 >= (float)h - t;
+}
+#endif
+""", """   const float t = 0.25f;
+   return sweet_cover.x0 <= t && sweet_cover.y0 <= t && sweet_cover.x1 >= (float)w - t &&
+          sweet_cover.y1 >= (float)h - t;
+}
+
+#if PAN_ARCH <= 5
+/* round 127: is color the draw's only effect? */
+static bool
+sweet_color_only(struct panfrost_context *ctx)
+{
+   const struct panfrost_zsa_state *zsa = ctx->depth_stencil;
+   if (zsa && zsa->writes_zs)
+      return false;
+   if (panfrost_occlusion_query_active(ctx) || ctx->streamout.num_targets > 0)
+      return false;
+   const struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
+   const struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
+   return !(fs && fs->info.writes_global) && !(vs && vs->info.writes_global);
+}
+
+/* round 127: the earlier color-only draws are hidden: their tiler jobs do nothing */
+static void
+sweet_kill_covered(struct panfrost_batch *batch)
+{
+   for (unsigned i = 0; i < batch->sweet_njobs; i++) {
+      uint32_t *w = (uint32_t *)batch->sweet_jobs[i];
+      w[4] = (w[4] & ~(0x7fu << 1)) | ((uint32_t)MALI_JOB_TYPE_NULL << 1);
+   }
+   sweet_dead_draws += batch->sweet_njobs;
+   batch->sweet_njobs = 0;
+   if (!batch->sweet_unkillable)
+      batch->sweet_full_cover = true;
+}
+#endif
+#endif
+"""),
+    ("""#ifdef __APPLE__
+   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = sweet_cover_full(ctx, batch, info);
+   if (sweet_draw_fs.want) {""", """#ifdef __APPLE__
+   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = sweet_cover_full(ctx, batch, info);
+#if PAN_ARCH <= 5
+   else if (vertex_count > 0 && batch->sweet_njobs > 0 && sweet_cover_full(ctx, batch, info))
+      sweet_kill_covered(batch);
+#endif
+   if (sweet_draw_fs.want) {"""),
+    ("""   if (vertex_count > 0)
+      JOBX(launch_draw)(batch, info, drawid_offset, draw, vertex_count);
+   batch->draw_count++;""", """   if (vertex_count > 0)
+      JOBX(launch_draw)(batch, info, drawid_offset, draw, vertex_count);
+#if defined(__APPLE__) && PAN_ARCH <= 5
+   if (vertex_count > 0) {
+      void *tj = batch->jm.jobs.vtc_jc.prev_job;
+      if (tj != NULL && batch->sweet_njobs < ARRAY_SIZE(batch->sweet_jobs) && sweet_color_only(ctx))
+         batch->sweet_jobs[batch->sweet_njobs++] = tj;
+      else
+         batch->sweet_unkillable = true;
+   }
+#endif
+   batch->draw_count++;"""),
+])

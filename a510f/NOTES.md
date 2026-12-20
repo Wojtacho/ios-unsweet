@@ -2369,3 +2369,32 @@ the GPU side together. Each round measures before the next change.
 - Blend-shader draws: work register count = max(fragment shader, blend
   shader) instead of max(fragment shader, 8).
 - Expect: prog 53 / prog 19 ns/px down, prog 17 cheaper; same image.
+
+### Round 126 RESULT
+
+- Swipe frames 17.2 / 17.6 / 17.2 fps (r125: 17.2 / 16.9 / 16.7): within
+  noise. Profiled prog 53 3.6 -> 4.0 ms a draw, prog 19 10.7 -> 11.5 ms:
+  the tile-buffer wait position is not what makes framebuffer-fetch
+  programs slow. Kept (no harm); same image.
+
+### Round 127 (sweetgl only, kernel r123)
+
+- Mesa (mesa-fixup.py, pan_cmdstream.c v4/v5): a batch records the tiler
+  jobs of its color-only draws (no depth/stencil writes, queries, streamout
+  or global writes); an opaque full cover (sweet_cover_full) turns all of
+  them into NULL jobs (job type 1: they still resolve dependencies) and
+  then skips the preload as before. "N hidden draws dropped" in PASS.
+- eagl.c (adapt.py): cached image of the static start of the screen frame
+  ("PFX"). A run starts at an opaque full-screen draw and follows the draws
+  on its framebuffer (across draws to other targets) while they can be
+  fingerprinted: program + link count, every uniform, sampled textures
+  (uploads by counter, GPU shadows by seed, IOSurface imports <= 16 KiB by
+  their bytes; never render or copy targets), client vertex data and
+  indices, blend/mask/viewport/scissor/cull. Where a run first differs from
+  the last frame's (>= 3 equal draws) the framebuffer is copied (blit) into
+  a 1080x1920 texture, at most twice a second. A later run whose first
+  draws have exactly those fingerprints gets an opaque full-screen draw of
+  the copy right after them, which the Mesa change above turns into the
+  only draw left of them. SWEETGL_PFX=0: off.
+- Expect: swipe frames lose the wallpaper prefix (fills, prog 15, 38, the
+  shadow layers that do not move), ~10-15 ms of GPU a frame; same image.

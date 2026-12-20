@@ -39,6 +39,7 @@ struct sweet_cover {
 };
 
 extern struct sweet_cover sweet_cover;
+extern uint32_t sweet_dead_draws;       /* round 127: draws made NULL jobs by a later opaque full cover */
 extern uint32_t sweet_nopreload_n;      /* passes that skipped the preload (sweet_drm_pan.c prints it) */
 
 /*

@@ -262,6 +262,7 @@ uint32_t sweet_blend_n, sweet_blend_dropped;
 __thread unsigned sweet_blend_wrc;                          /* round 126 */
 struct sweet_cover sweet_cover;                         /* round 113: eagl.c -> Mesa */
 uint32_t sweet_nopreload_n;
+uint32_t sweet_dead_draws;                                  /* round 127 */
 static struct rusage win_ru;
 
 static uint64_t
@@ -390,9 +391,10 @@ win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 	    sweet_drm_win_draws, sweet_drm_win_fbfetch);
 	/* round 112: render passes on big targets by the reason they ended */
 	if (sweet_pass_stats.n != 0) {
-		sweet_drm_log("sweetgl: PASS %u passes on big targets (%u not listed, %u skipped the preload); per reason: target n preload clear full avg-extent%% draws",
-		    sweet_pass_stats.n, sweet_pass_stats.dropped, sweet_nopreload_n);
+		sweet_drm_log("sweetgl: PASS %u passes on big targets (%u not listed, %u skipped the preload, %u hidden draws dropped); per reason: target n preload clear full avg-extent%% draws",
+		    sweet_pass_stats.n, sweet_pass_stats.dropped, sweet_nopreload_n, sweet_dead_draws);
 		sweet_nopreload_n = 0;
+		sweet_dead_draws = 0;
 		for (int i = 0; i < SWEET_PASS_ROWS; i++) {
 			const struct sweet_pass_row *r = &sweet_pass_stats.r[i];
 			if (r->n == 0) {
