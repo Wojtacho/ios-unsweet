@@ -5120,3 +5120,45 @@ edit('eagl.c', [
 	pfx_fb_change(0, 2);
 	pend_clear_apply();"""),
 ])
+
+
+# Round 132: r131's log: the wallpaper (and prog 17) could not be
+# fingerprinted, attribute 1 is GL_HALF_FLOAT (0x140B, ES 3), which
+# pfx_type_size did not know (only GL_HALF_FLOAT_OES); a wallpaper that is
+# a cover also ends the fills' run, so nothing ran. Packed 2_10_10_10 types
+# are 4 bytes whatever their size. The reasons were capped at 64 lines for
+# the whole boot and the boot's lock screen used them up (and the log ring
+# lost the first ones): reasons and probes are now told again every 30 s,
+# and the 10 s line counts full-screen covers and fingerprint failures
+# with the last one's reason.
+edit('eagl.c', [
+    ("""	case GL_SHORT: case GL_UNSIGNED_SHORT: case 0x8D61:     /* GL_HALF_FLOAT_OES */
+		return 2;""", """	case GL_SHORT: case GL_UNSIGNED_SHORT: case 0x8D61: case 0x140B:     /* GL_HALF_FLOAT_OES, GL_HALF_FLOAT */
+		return 2;"""),
+    ("""		size_t esz = pfx_type_size(type) * (size_t)size;
+		if (buf != 0 || ptr == NULL || esz == 0) {""", """		size_t esz = (type == 0x8D9F || type == 0x8368) ? 4 : pfx_type_size(type) * (size_t)size;   /* packed 2_10_10_10 */
+		if (buf != 0 || ptr == NULL || esz == 0) {"""),
+    ("""	unsigned runs, captures, replays, hidden, broken, told, nwhy, ndiff, adopt, nprobe;""",
+     """	unsigned runs, captures, replays, hidden, broken, told, nwhy, ndiff, adopt, nprobe;
+	unsigned ncov, nsigf, nlog;
+	int sigwhy[4], sigprog;"""),
+    ("""		if (s == 0) {
+			pfx_tell("full-screen draw starts no run (fingerprint)", prog);""", """		pfx.ncov++;
+		if (s == 0) {
+			pfx.nsigf++;
+			memcpy(pfx.sigwhy, pfx_why, sizeof(pfx.sigwhy));
+			pfx.sigprog = prog;
+			pfx_tell("full-screen draw starts no run (fingerprint)", prog);"""),
+    ("""		sweet_drm_log("sweetgl: PFX %u runs (%u cut by a draw it cannot fingerprint), %u captures, %u replays "
+		    "hiding %u draws, cache %d draws", pfx.runs, pfx.broken, pfx.captures, pfx.replays, pfx.hidden,
+		    pfx.qvalid ? pfx.qn : 0);
+		pfx.runs = pfx.broken = pfx.captures = pfx.replays = pfx.hidden = 0;""", """		sweet_drm_log("sweetgl: PFX %u runs (%u cut by a draw it cannot fingerprint), %u captures, %u replays "
+		    "hiding %u draws, cache %d draws; %u full-screen covers, %u not fingerprinted (last prog %d line %d: %d %d %d)",
+		    pfx.runs, pfx.broken, pfx.captures, pfx.replays, pfx.hidden, pfx.qvalid ? pfx.qn : 0, pfx.ncov, pfx.nsigf,
+		    pfx.sigprog, pfx.sigwhy[0], pfx.sigwhy[1], pfx.sigwhy[2], pfx.sigwhy[3]);
+		pfx.runs = pfx.broken = pfx.captures = pfx.replays = pfx.hidden = pfx.ncov = pfx.nsigf = 0;
+		if (++pfx.nlog % 3 == 0) {
+			pfx.nwhy = pfx.ndiff = 0;       /* round 132: reasons again every 30 s */
+			pfx.nprobe = pfx.nprobe > 16 ? 16 : pfx.nprobe;
+		}"""),
+])

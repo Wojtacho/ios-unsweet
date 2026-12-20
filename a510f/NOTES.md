@@ -2481,3 +2481,21 @@ the GPU side together. Each round measures before the next change.
   run/fbo/n" for the first 24 such draws: ground truth whatever happens.
 - Host simulation also with the screen on framebuffer 0 and a flush per
   frame: same captures / copies, whole-run copies now inside their frame.
+
+### Round 131 RESULT
+
+- Swipe frames 20.4 / 19.2 / 19.6 fps (swipes ran before the low-battery
+  alert; the alert at 20 % stopped the Safari part). PFX still 0 runs.
+- The probes: full-screen covers do reach the cache (fbo 1 / 2, prog 3 / 7,
+  ctx never taken). The one reason logged for the wallpaper: "(fingerprint)
+  prog 15, line 3085 (1 0 5131)": attribute 1 is GL_HALF_FLOAT (0x140B),
+  unknown to pfx_type_size. The 64 reason lines were used up during boot.
+- Phone battery 17 % after it, charging ~190 mA from the PC port in TWRP;
+  glround.sh now waits in TWRP until 40 % (MINBAT) before it boots iOS.
+
+### Round 132 (sweetgl only, kernel r123)
+
+- PFX: GL_HALF_FLOAT attributes, packed 2_10_10_10 ones; reasons and
+  probes again every 30 s; the 10 s line counts full-screen covers and the
+  ones that could not be fingerprinted, with the last reason.
+- Host simulation with a half-float attribute: 3 captures, 27 copies.
