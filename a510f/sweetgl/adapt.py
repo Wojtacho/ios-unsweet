@@ -5065,3 +5065,58 @@ pfx_diff(int slot, int i)
 		pfx_diff(pfx.slot, i);
 		pfx.match = 0;"""),
 ])
+
+
+# Round 131: r129 still had no PFX run and no "not marked as a cover" line,
+# while the profiler saw the 4 opaque fills (prog 3) as 1080x1920 boxes:
+# with the cover mark set, the only silent way out was framebuffer 0
+# ("fbo != 0" required by round 127). (1) Framebuffer 0 is allowed. (2) A
+# run ends (and may be copied) at glFlush / glFinish, before CA hands the
+# frame to the display, so a framebuffer that is swapped after the flush
+# is never copied late. (3) "PFX probe" for the first 24 draws with the
+# cover mark on a 1080x1920 viewport: framebuffer, program, context, and
+# what the cache made of it.
+edit('eagl.c', [
+    ("""	if (pfx.on <= 0) {
+		return false;
+	}
+	if (pfx.ctx != NULL && pfx.ctx != sgl_current) {""", """	if (pfx.on <= 0) {
+		return false;
+	}
+	if (pfx.nprobe < 24 && sweet_cover.valid) {
+		GLint pvp[4] = {0}, pfb = 0, pprog = 0;
+		glGetIntegerv(GL_VIEWPORT, pvp);
+		if (pvp[2] == 1080 && pvp[3] == 1920) {
+			pfx.nprobe++;
+			glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &pfb);
+			glGetIntegerv(GL_CURRENT_PROGRAM, &pprog);
+			sweet_drm_log("sweetgl: PFX probe %u: cover mark on 1080x1920: fbo %d prog %d box %.1f,%.1f-%.1f,%.1f "
+			    "ctx %p (cache's %p), run %d fbo %d n %d", pfx.nprobe, pfb, pprog, sweet_cover.x0, sweet_cover.y0,
+			    sweet_cover.x1, sweet_cover.y1, sgl_current, pfx.ctx, pfx.active, pfx.fbo, pfx.n);
+		}
+	}
+	if (pfx.ctx != NULL && pfx.ctx != sgl_current) {"""),
+    ("""	bool cover = fbo != 0 && pfx_cover(mode, prog);
+	if (!cover && !on_run) {
+		if (fbo != 0 && pfx_why[0] != 0) {""", """	bool cover = pfx_cover(mode, prog);
+	if (!cover && !on_run) {
+		if (pfx_why[0] != 0) {"""),
+    ("""	unsigned runs, captures, replays, hidden, broken, told, nwhy, ndiff, adopt;""",
+     """	unsigned runs, captures, replays, hidden, broken, told, nwhy, ndiff, adopt, nprobe;"""),
+    ("""sgl_Flush(void *rctx)
+{
+	SGL_CUR(rctx);
+	pend_clear_apply();""", """sgl_Flush(void *rctx)
+{
+	SGL_CUR(rctx);
+	pfx_fb_change(0, 2);    /* round 131: the frame goes to the display: the run ends here */
+	pend_clear_apply();"""),
+    ("""sgl_Finish(void *rctx)
+{
+	SGL_CUR(rctx);
+	pend_clear_apply();""", """sgl_Finish(void *rctx)
+{
+	SGL_CUR(rctx);
+	pfx_fb_change(0, 2);
+	pend_clear_apply();"""),
+])

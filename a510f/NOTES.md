@@ -2465,3 +2465,19 @@ the GPU side together. Each round measures before the next change.
   one copy instead of them from frame 2 on; still frames reuse it; a
   changed wallpaper uniform is never replayed (drawn normally); a second
   swipe re-captures within 3 frames.
+
+### Round 129 RESULT
+
+- Swipe frames 20.0 / 19.7 / 18.6 fps. PFX: still 0 runs, and no "full-
+  screen draw not marked as a cover" line although the profiler saw the
+  fills (prog 3) as 1080x1920 boxes: with the cover mark set, the only
+  silent way out of pfx_pre was the framebuffer-0 test.
+
+### Round 131 (sweetgl only, kernel r123; replaces r130's build, includes it)
+
+- PFX takes framebuffer 0 too; a run ends (and may be copied) at glFlush /
+  glFinish, before the frame goes to the display.
+- "PFX probe N: cover mark on 1080x1920: fbo F prog P box ... ctx (cache's)
+  run/fbo/n" for the first 24 such draws: ground truth whatever happens.
+- Host simulation also with the screen on framebuffer 0 and a flush per
+  frame: same captures / copies, whole-run copies now inside their frame.
