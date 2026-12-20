@@ -3389,6 +3389,7 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 #define PFX_NU 48
 struct pfx_pinfo {
 	uint32_t ver;
+	int why, why_a;         /* round 128: eagl.c line (and a value) of the check that refused it */
 	int8_t ok;              /* 1: a run may start with it (no discard, no framebuffer read) */
 	int8_t bad;             /* cannot be fingerprinted */
 	uint8_t na, nu;
@@ -3403,8 +3404,46 @@ static struct {
 	uint64_t cur[PFX_MAX], q[PFX_MAX], hist[PFX_HIST][PFX_MAX];
 	int hn[PFX_HIST];
 	double last_capture, next_log;
-	unsigned runs, captures, replays, hidden, broken, told;
+	unsigned runs, captures, replays, hidden, broken, told, nwhy;
+	uint32_t whyseen[64];
 } pfx = {.on = -1};
+
+/* round 128: why a draw could not start or continue a run: eagl.c line of the check, three values */
+static int pfx_why[4];
+
+static int
+pfx_no(int line, int a, int b, int c)
+{
+	pfx_why[0] = line;
+	pfx_why[1] = a;
+	pfx_why[2] = b;
+	pfx_why[3] = c;
+	return 0;
+}
+#define PFX_NO() pfx_no(__LINE__, 0, 0, 0)
+
+/* depth or stencil testing that can change what is drawn (enabled with such a buffer attached) */
+static bool
+pfx_zs_on(void)
+{
+	GLint t = GL_NONE;
+	if (glIsEnabled(GL_DEPTH_TEST)) {
+		glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+		    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &t);
+		if (t != GL_NONE) {
+			return true;
+		}
+	}
+	t = GL_NONE;
+	if (glIsEnabled(GL_STENCIL_TEST)) {
+		glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+		    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &t);
+		if (t != GL_NONE) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static uint64_t
 pfx_hash(uint64_t h, const void *p, size_t n)
@@ -3444,6 +3483,8 @@ pfx_info(GLint prog)
 	glGetProgramiv((GLuint)prog, GL_ACTIVE_ATTRIBUTES, &na);
 	glGetProgramiv((GLuint)prog, GL_ACTIVE_UNIFORMS, &nu);
 	if (na > PFX_NA || nu > PFX_NU) {
+		pi->why = __LINE__;
+		pi->why_a = na * 1000 + nu;
 		pi->bad = 1;
 		return pi;
 	}
@@ -3458,6 +3499,8 @@ pfx_info(GLint prog)
 		}
 		if (len <= 0 || len >= (GLsizei)sizeof(name) - 1 || sz != 1 ||
 		    (ty != GL_FLOAT && ty != GL_FLOAT_VEC2 && ty != GL_FLOAT_VEC3 && ty != GL_FLOAT_VEC4)) {
+			pi->why = __LINE__;
+			pi->why_a = (int)ty;
 			pi->bad = 1;
 			return pi;
 		}
@@ -3483,6 +3526,8 @@ pfx_info(GLint prog)
 		    ty == GL_BOOL_VEC2 || ty == GL_BOOL_VEC3 || ty == GL_BOOL_VEC4 || ty == GL_FLOAT_MAT2 ||
 		    ty == GL_FLOAT_MAT3 || ty == GL_FLOAT_MAT4 || ty == GL_SAMPLER_2D;
 		if (len <= 0 || len >= (GLsizei)sizeof(name) - 1 || sz < 1 || sz > 32 || !known) {
+			pi->why = __LINE__;
+			pi->why_a = (int)ty * 100 + (sz > 99 ? 99 : sz);
 			pi->bad = 1;
 			return pi;
 		}
@@ -3507,6 +3552,7 @@ pfx_info(GLint prog)
 		glGetShaderiv(sh[k], GL_SHADER_SOURCE_LENGTH, &len);
 		char *src = len > 0 ? malloc((size_t)len + 1) : NULL;
 		if (src == NULL) {
+			pi->why = __LINE__;
 			ok = 2;
 			break;
 		}
@@ -3514,11 +3560,15 @@ pfx_info(GLint prog)
 		glGetShaderSource(sh[k], len + 1, NULL, src);
 		if (strstr(src, "discard") != NULL || strstr(src, "gl_LastFragData") != NULL ||
 		    strstr(src, "sgl_fb") != NULL || strstr(src, "framebuffer_fetch") != NULL) {
+			pi->why = __LINE__;
 			ok = 2;
 		}
 		free(src);
 	}
 	pi->ok = n > 0 ? ok : 2;
+	if (n <= 0) {
+		pi->why = __LINE__;
+	}
 	return pi;
 }
 
@@ -3527,29 +3577,45 @@ static bool
 pfx_cover(GLenum mode, GLint prog)
 {
 	if (!sweet_cover.valid || (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)) {
-		return false;
+		return pfx_no(__LINE__, (int)mode, 0, 0);
 	}
 	GLint vp[4] = {0};
 	glGetIntegerv(GL_VIEWPORT, vp);
-	if (vp[0] != 0 || vp[1] != 0 || vp[2] != 1080 || vp[3] != 1920 || sweet_cover.x0 > 0.25f ||
-	    sweet_cover.y0 > 0.25f || sweet_cover.x1 < 1079.75f || sweet_cover.y1 < 1919.75f) {
-		return false;
+	if (vp[0] != 0 || vp[1] != 0 || vp[2] != 1080 || vp[3] != 1920) {
+		return pfx_no(__LINE__, vp[0] * 10000 + vp[1], vp[2], vp[3]);
 	}
-	if (glIsEnabled(GL_BLEND) || glIsEnabled(GL_DEPTH_TEST) || glIsEnabled(GL_STENCIL_TEST) ||
-	    glIsEnabled(GL_CULL_FACE) || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) || glIsEnabled(GL_SAMPLE_COVERAGE)) {
-		return false;
+	if (sweet_cover.x0 > 0.25f || sweet_cover.y0 > 0.25f || sweet_cover.x1 < 1079.75f || sweet_cover.y1 < 1919.75f) {
+		return pfx_no(__LINE__, (int)sweet_cover.x0 * 10000 + (int)sweet_cover.y0, (int)sweet_cover.x1,
+		    (int)sweet_cover.y1);
+	}
+	if (glIsEnabled(GL_BLEND)) {
+		return PFX_NO();
+	}
+	if (pfx_zs_on()) {
+		return PFX_NO();
+	}
+	if (glIsEnabled(GL_CULL_FACE) || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) || glIsEnabled(GL_SAMPLE_COVERAGE)) {
+		return pfx_no(__LINE__, glIsEnabled(GL_CULL_FACE), glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE),
+		    glIsEnabled(GL_SAMPLE_COVERAGE));
 	}
 	if (glIsEnabled(GL_SCISSOR_TEST)) {
 		GLint sc[4] = {0};
 		glGetIntegerv(GL_SCISSOR_BOX, sc);
 		if (sc[0] > 0 || sc[1] > 0 || sc[0] + sc[2] < 1080 || sc[1] + sc[3] < 1920) {
-			return false;
+			return pfx_no(__LINE__, sc[0] * 10000 + sc[1], sc[2], sc[3]);
 		}
 	}
 	GLboolean cm[4] = {0};
 	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	if (!(cm[0] && cm[1] && cm[2] && cm[3])) {
+		return pfx_no(__LINE__, cm[0] * 1000 + cm[1] * 100 + cm[2] * 10 + cm[3], 0, 0);
+	}
 	struct pfx_pinfo *pi = pfx_info(prog);
-	return cm[0] && cm[1] && cm[2] && cm[3] && pi != NULL && !pi->bad && pi->ok == 1;
+	if (pi == NULL || pi->bad || pi->ok != 1) {
+		return pfx_no(pi != NULL ? pi->why : __LINE__, pi != NULL ? pi->why_a : 0, pi != NULL ? pi->bad : -1,
+		    pi != NULL ? pi->ok : -1);
+	}
+	return true;
 }
 
 /* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
@@ -3557,7 +3623,7 @@ static bool
 pfx_tex(uint64_t *h, GLint unit)
 {
 	if (unit < 0 || unit >= UNITS) {
-		return false;
+		return pfx_no(__LINE__, unit, 0, 0);
 	}
 	GLuint t = unit_held[unit];
 	if (t == 0) {
@@ -3565,7 +3631,7 @@ pfx_tex(uint64_t *h, GLint unit)
 		return true;
 	}
 	if (t >= 8192 || t >= TEXSZ_MAX || tex_rt[t] || pf_tbad[t]) {
-		return false;
+		return pfx_no(__LINE__, (int)t, t < TEXSZ_MAX ? tex_rt[t] : -1, t < 8192 ? pf_tbad[t] : -1);
 	}
 	char kind = tex_src[t].kind;
 	uint64_t ver = 0;
@@ -3576,11 +3642,11 @@ pfx_tex(uint64_t *h, GLint unit)
 		const void *base = s != NULL ? IOSurfaceGetBaseAddress(s) : NULL;
 		size_t bytes = s != NULL ? IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s) : 0;
 		if (base == NULL || bytes == 0 || bytes > 16384) {
-			return false;
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
 		}
 		ver = pfx_hash(IOSurfaceGetSeed(s), base, bytes);
 	} else {
-		return false;
+		return pfx_no(__LINE__, (int)t, kind, 0);
 	}
 	GLint active = GL_TEXTURE0, bound = 0, par[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
@@ -3599,7 +3665,7 @@ pfx_tex(uint64_t *h, GLint unit)
 		glActiveTexture((GLenum)active);
 	}
 	if ((GLuint)bound != t) {
-		return false;
+		return pfx_no(__LINE__, (int)t, bound, unit);
 	}
 	uint32_t surf = tex_src[t].surf;
 	uint16_t w = tex_src[t].w, hh = tex_src[t].h;
@@ -3633,9 +3699,11 @@ static uint64_t
 pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count, GLint prog)
 {
 	struct pfx_pinfo *pi = pfx_info(prog);
-	if (pi == NULL || pi->bad || count <= 0 || count > 4096 ||
-	    (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)) {
-		return 0;
+	if (pi == NULL || pi->bad) {
+		return pfx_no(pi != NULL ? pi->why : __LINE__, pi != NULL ? pi->why_a : 0, 0, 0);
+	}
+	if (count <= 0 || count > 4096 || (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)) {
+		return pfx_no(__LINE__, (int)mode, count, 0);
 	}
 	uint64_t h = 1469598103934665603ull;
 	uint32_t ver = pi->ver;
@@ -3651,7 +3719,7 @@ pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
 		size_t isz = pfx_type_size((GLint)itype);
 		if (ebuf != 0 || indices == NULL || isz == 0 || itype == GL_BYTE || itype == GL_SHORT) {
-			return 0;
+			return pfx_no(__LINE__, ebuf, indices != NULL, (int)itype);
 		}
 		h = pfx_hash(h, indices, isz * (size_t)count);
 		lo = INT32_MAX;
@@ -3664,11 +3732,11 @@ pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		}
 	}
 	if (lo < 0 || hi < lo || hi - lo > 4096) {
-		return 0;
+		return pfx_no(__LINE__, lo, hi, 0);
 	}
-	if (glIsEnabled(GL_DEPTH_TEST) || glIsEnabled(GL_STENCIL_TEST) || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) ||
-	    glIsEnabled(GL_SAMPLE_COVERAGE) || glIsEnabled(GL_POLYGON_OFFSET_FILL)) {
-		return 0;
+	if (pfx_zs_on() || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) || glIsEnabled(GL_SAMPLE_COVERAGE) ||
+	    glIsEnabled(GL_POLYGON_OFFSET_FILL)) {
+		return PFX_NO();
 	}
 	for (int i = 0; i < pi->na; i++) {
 		GLuint loc = (GLuint)pi->a[i].loc;
@@ -3691,7 +3759,7 @@ pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
 		size_t esz = pfx_type_size(type) * (size_t)size;
 		if (buf != 0 || ptr == NULL || esz == 0) {
-			return 0;
+			return pfx_no(__LINE__, (int)loc, buf, type);
 		}
 		size_t st = stride ? (size_t)stride : esz;
 		PFX_H(h, size);
@@ -3712,7 +3780,7 @@ pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 				glGetUniformiv((GLuint)prog, loc + k, &unit);
 				PFX_H(h, unit);
 				if (!pfx_tex(&h, unit)) {
-					return 0;
+					return 0;               /* pfx_tex said why */
 				}
 			} else if (ty == GL_INT || ty == GL_INT_VEC2 || ty == GL_INT_VEC3 || ty == GL_INT_VEC4 ||
 			    ty == GL_BOOL || ty == GL_BOOL_VEC2 || ty == GL_BOOL_VEC3 || ty == GL_BOOL_VEC4) {
@@ -3992,6 +4060,24 @@ pfx_fb_change(int fb, int how)
 	}
 }
 
+/* once per program and check: why a full-screen draw did not start a run, or why a run was cut */
+static void
+pfx_tell(const char *what, GLint prog)
+{
+	uint32_t key = (uint32_t)prog << 16 ^ (uint32_t)pfx_why[0] ^ (what[0] == 'c' ? 0x80000000u : 0);
+	for (unsigned i = 0; i < pfx.nwhy; i++) {
+		if (pfx.whyseen[i] == key) {
+			return;
+		}
+	}
+	if (pfx.nwhy >= 64) {
+		return;
+	}
+	pfx.whyseen[pfx.nwhy++] = key;
+	sweet_drm_log("sweetgl: PFX %s: prog %d, eagl.c line %d (%d %d %d)", what, prog, pfx_why[0], pfx_why[1],
+	    pfx_why[2], pfx_why[3]);
+}
+
 /* before a draw: true when it ends the cached start of the frame (pfx_post then draws the copy) */
 static bool
 pfx_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
@@ -4011,14 +4097,19 @@ pfx_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		return false;
 	}
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	pfx_why[0] = 0;
 	bool cover = fbo != 0 && pfx_cover(mode, prog);
 	if (!cover && !on_run) {
+		if (fbo != 0 && pfx_why[0] != 0) {
+			pfx_tell("full-screen draw starts no run", prog);
+		}
 		return false;
 	}
 	uint64_t s = pfx_sig(mode, itype, indices, first, count, prog);
 	if (cover) {
 		pfx_end(true);
 		if (s == 0) {
+			pfx_tell("full-screen draw starts no run (fingerprint)", prog);
 			return false;
 		}
 		pfx.ctx = sgl_current;
@@ -4036,6 +4127,7 @@ pfx_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		}
 		pfx.match = pfx.slot >= 0;
 	} else if (s == 0) {
+		pfx_tell("cut run", prog);
 		pfx.broken++;
 		pfx_end(true);
 		return false;

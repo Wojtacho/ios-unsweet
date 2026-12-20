@@ -2398,3 +2398,26 @@ the GPU side together. Each round measures before the next change.
   only draw left of them. SWEETGL_PFX=0: off.
 - Expect: swipe frames lose the wallpaper prefix (fills, prog 15, 38, the
   shadow layers that do not move), ~10-15 ms of GPU a frame; same image.
+
+### Round 127 RESULT
+
+- Build fix first (ca84f33): the forward declaration near the top of eagl.c
+  used GLint before the GL headers.
+- Swipe frames 18.9 / 19.6 / 19.1 fps (r126 17.2 / 17.6 / 17.2): the NULL
+  jobs work (70-90 hidden draws dropped per 10 s window); same image
+  (screenshot differences are clock, battery, scroll position).
+- PFX: 0 runs: no full-screen draw was ever taken as a run start, and the
+  round did not say why.
+- Swipe-frame passes (r126 PASSGPU): first screen pass = 14 draws (fills,
+  wallpaper, noise, shadows) ~28 ms with the preload skipped, read by a
+  128x128 target; second screen pass ~50 draws ~10 ms; 1194x1164 widget
+  target ~7.6 ms. The first pass is exactly what PFX is meant to replace.
+
+### Round 128 (sweetgl only, kernel r123)
+
+- PFX says why: once per program and check, "PFX full-screen draw starts no
+  run: prog P, eagl.c line L (a b c)" / "PFX cut run: ..." (line numbers
+  of the generated eagl.c; values: viewport, cover box, caps, attribute
+  location/buffer/type, texture id/render target/flags...).
+- Depth/stencil tests count only with a depth/stencil attachment (enabled
+  without one they change nothing).
