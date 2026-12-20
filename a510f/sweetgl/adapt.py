@@ -4240,3 +4240,297 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 	}
 	sweetgl_destroy(c->ctx);"""),
 ])
+
+
+# Round 129: full-screen covers through projective matrices, and why not.
+# Round 128 (PFX reasons): the screen's full-screen draws (fills prog 3,
+# wallpaper prog 15) never reached PFX: sgl_cover_note (round 113) did not
+# mark them (round 127 dropped only 70-90 hidden draws per 10 s, not the 4
+# fills of every frame), while the profiler's bounding box (dp_bbox, which
+# divides by w) saw them as 1080x1920. sgl_cover_note now divides by w like
+# dp_bbox (a flat quad with every w > 0 is still a quad on screen; z/w
+# outside [-1, 1] is still refused) instead of refusing every matrix that
+# is not affine and every w != 1, and records which check refused a draw.
+# PFX logs that for draws dp_bbox sees covering the 1080x1920 viewport:
+# "PFX full-screen draw not marked as a cover: prog P, eagl.c line L".
+edit('eagl.c', [
+    ("""static void
+sgl_cover_note(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *e = getenv("SWEETGL_NOPRELOAD");
+		enabled = !(e != NULL && e[0] == '0');
+	}
+	sweet_cover.valid = 0;
+	if (!enabled || !((count == 4 && (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN)) ||
+	    (count == 6 && mode == GL_TRIANGLES))) {
+		return;
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog <= 0 || prog >= PROG_MAX) {
+		return;
+	}
+	if (as_posloc[prog] == 0) {
+		GLint pl = glGetAttribLocation(prog, "vertex_position"), ml = glGetUniformLocation(prog, "vertex_matrix");
+		as_posloc[prog] = pl >= 0 && ml >= 0 ? pl + 1 : -1;
+		as_matloc[prog] = ml >= 0 ? ml + 1 : -1;
+	}
+	if (as_posloc[prog] < 0) {
+		return;
+	}
+	GLint loc = as_posloc[prog] - 1, on = 0, size = 0, type = 0, stride = 0, buf = 0, ebuf = 0;
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	if (!on) {
+		return;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	if (indices != NULL) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	if (buf != 0 || ebuf != 0 || type != GL_FLOAT || size < 2 || size > 4) {
+		return;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	void *ptr = NULL;
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (ptr == NULL) {
+		return;
+	}
+	GLfloat m[16];
+	glGetUniformfv(prog, as_matloc[prog] - 1, m);
+	if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f) {
+		return;
+	}
+	size_t st = (size_t)(stride ? stride : size * 4);
+	float cx[6], cy[6];
+	float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+	for (GLsizei v = 0; v < count; v++) {
+		GLint idx = first + v;
+		if (indices != NULL) {
+			idx = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+			      itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : (GLint)((const GLuint *)indices)[v];
+		}
+		const float *e = (const float *)(const void *)((const uint8_t *)ptr + (size_t)idx * st);
+		float x = e[0], y = e[1], z = size > 2 ? e[2] : 0.0f, w = size > 3 ? e[3] : 1.0f;
+		if (w != 1.0f) {
+			return;
+		}
+		float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+		if (cz < -1.0f || cz > 1.0f) {
+			return;         /* clipped by the near/far planes */
+		}
+		cx[v] = m[0] * x + m[4] * y + m[8] * z + m[12];
+		cy[v] = m[1] * x + m[5] * y + m[9] * z + m[13];
+		minx = cx[v] < minx ? cx[v] : minx;
+		maxx = cx[v] > maxx ? cx[v] : maxx;
+		miny = cy[v] < miny ? cy[v] : miny;
+		maxy = cy[v] > maxy ? cy[v] : maxy;
+	}
+	/* every vertex on a corner: corner id bit 0 = right, bit 1 = top */
+	const float eps = 1e-4f;
+	int id[6], seen = 0;
+	for (GLsizei v = 0; v < count; v++) {
+		bool l = __builtin_fabsf(cx[v] - minx) < eps, r = __builtin_fabsf(cx[v] - maxx) < eps;
+		bool b = __builtin_fabsf(cy[v] - miny) < eps, t = __builtin_fabsf(cy[v] - maxy) < eps;
+		if ((!l && !r) || (!b && !t)) {
+			return;
+		}
+		id[v] = (r ? 1 : 0) | (t ? 2 : 0);
+		seen |= 1 << id[v];
+	}
+	if (seen != 0xf) {
+		return;
+	}
+	/* two triangles, each on 3 distinct corners, missing opposite corners (id ^ 3) */
+	int miss[2];
+	if (count == 4) {
+		int all = (1 << id[0]) | (1 << id[1]) | (1 << id[2]) | (1 << id[3]);
+		if (all != 0xf) {
+			return;
+		}
+		miss[0] = id[3];
+		miss[1] = mode == GL_TRIANGLE_STRIP ? id[0] : id[1];
+	} else {
+		for (int k = 0; k < 2; k++) {
+			int s3 = (1 << id[3 * k]) | (1 << id[3 * k + 1]) | (1 << id[3 * k + 2]);
+			if (__builtin_popcount(s3) != 3) {
+				return;
+			}
+			miss[k] = __builtin_ctz(~s3 & 0xf);
+		}
+	}
+	if ((miss[0] ^ miss[1]) != 3) {
+		return;
+	}
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] <= 0 || vp[3] <= 0) {
+		return;
+	}
+	/* clipped to the viewport (and the clip volume) */
+	if (minx < -1.0f) minx = -1.0f;
+	if (maxx > 1.0f) maxx = 1.0f;
+	if (miny < -1.0f) miny = -1.0f;
+	if (maxy > 1.0f) maxy = 1.0f;
+	sweet_cover.x0 = vp[0] + (minx + 1.0f) * 0.5f * vp[2];
+	sweet_cover.x1 = vp[0] + (maxx + 1.0f) * 0.5f * vp[2];
+	sweet_cover.y0 = vp[1] + (miny + 1.0f) * 0.5f * vp[3];
+	sweet_cover.y1 = vp[1] + (maxy + 1.0f) * 0.5f * vp[3];
+	sweet_cover.valid = 1;
+}
+""", """/* round 129: eagl.c line (and values) of the check that kept the last draw from being a cover */
+static int sgl_cover_why[4];
+#define SGL_COVER_NO(a, b, c) do { sgl_cover_why[0] = __LINE__; sgl_cover_why[1] = (a); sgl_cover_why[2] = (b); sgl_cover_why[3] = (c); return; } while (0)
+
+static void
+sgl_cover_note(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *e = getenv("SWEETGL_NOPRELOAD");
+		enabled = !(e != NULL && e[0] == '0');
+	}
+	sweet_cover.valid = 0;
+	sgl_cover_why[0] = 0;
+	if (!enabled || !((count == 4 && (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN)) ||
+	    (count == 6 && mode == GL_TRIANGLES))) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog <= 0 || prog >= PROG_MAX) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	if (as_posloc[prog] == 0) {
+		GLint pl = glGetAttribLocation(prog, "vertex_position"), ml = glGetUniformLocation(prog, "vertex_matrix");
+		as_posloc[prog] = pl >= 0 && ml >= 0 ? pl + 1 : -1;
+		as_matloc[prog] = ml >= 0 ? ml + 1 : -1;
+	}
+	if (as_posloc[prog] < 0) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	GLint loc = as_posloc[prog] - 1, on = 0, size = 0, type = 0, stride = 0, buf = 0, ebuf = 0;
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	if (!on) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	if (indices != NULL) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	if (buf != 0 || ebuf != 0 || type != GL_FLOAT || size < 2 || size > 4) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	void *ptr = NULL;
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (ptr == NULL) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	GLfloat m[16];
+	glGetUniformfv(prog, as_matloc[prog] - 1, m);
+	/* round 129: projective matrices and w too (a flat quad stays a quad on screen while every w > 0) */
+	size_t st = (size_t)(stride ? stride : size * 4);
+	float cx[6], cy[6];
+	float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+	for (GLsizei v = 0; v < count; v++) {
+		GLint idx = first + v;
+		if (indices != NULL) {
+			idx = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+			      itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : (GLint)((const GLuint *)indices)[v];
+		}
+		const float *e = (const float *)(const void *)((const uint8_t *)ptr + (size_t)idx * st);
+		float x = e[0], y = e[1], z = size > 2 ? e[2] : 0.0f, w = size > 3 ? e[3] : 1.0f;
+		float cw = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+		if (!(cw > 1e-6f)) {
+			SGL_COVER_NO((int)(cw * 1000.0f), (int)(w * 1000.0f), (int)(m[15] * 1000.0f));
+		}
+		float cz = (m[2] * x + m[6] * y + m[10] * z + m[14] * w) / cw;
+		if (cz < -1.0f || cz > 1.0f) {
+			SGL_COVER_NO((int)(cz * 1000.0f), (int)(z * 1000.0f), (int)(m[14] * 1000.0f));   /* near/far clipped */
+		}
+		cx[v] = (m[0] * x + m[4] * y + m[8] * z + m[12] * w) / cw;
+		cy[v] = (m[1] * x + m[5] * y + m[9] * z + m[13] * w) / cw;
+		minx = cx[v] < minx ? cx[v] : minx;
+		maxx = cx[v] > maxx ? cx[v] : maxx;
+		miny = cy[v] < miny ? cy[v] : miny;
+		maxy = cy[v] > maxy ? cy[v] : maxy;
+	}
+	/* every vertex on a corner: corner id bit 0 = right, bit 1 = top */
+	const float eps = 1e-4f;
+	int id[6], seen = 0;
+	for (GLsizei v = 0; v < count; v++) {
+		bool l = __builtin_fabsf(cx[v] - minx) < eps, r = __builtin_fabsf(cx[v] - maxx) < eps;
+		bool b = __builtin_fabsf(cy[v] - miny) < eps, t = __builtin_fabsf(cy[v] - maxy) < eps;
+		if ((!l && !r) || (!b && !t)) {
+			SGL_COVER_NO((int)(cx[v] * 1000.0f), (int)(cy[v] * 1000.0f), v);
+		}
+		id[v] = (r ? 1 : 0) | (t ? 2 : 0);
+		seen |= 1 << id[v];
+	}
+	if (seen != 0xf) {
+		SGL_COVER_NO(seen, count, (int)mode);
+	}
+	/* two triangles, each on 3 distinct corners, missing opposite corners (id ^ 3) */
+	int miss[2];
+	if (count == 4) {
+		int all = (1 << id[0]) | (1 << id[1]) | (1 << id[2]) | (1 << id[3]);
+		if (all != 0xf) {
+			SGL_COVER_NO(0, 0, 0);
+		}
+		miss[0] = id[3];
+		miss[1] = mode == GL_TRIANGLE_STRIP ? id[0] : id[1];
+	} else {
+		for (int k = 0; k < 2; k++) {
+			int s3 = (1 << id[3 * k]) | (1 << id[3 * k + 1]) | (1 << id[3 * k + 2]);
+			if (__builtin_popcount(s3) != 3) {
+				SGL_COVER_NO(0, 0, 0);
+			}
+			miss[k] = __builtin_ctz(~s3 & 0xf);
+		}
+	}
+	if ((miss[0] ^ miss[1]) != 3) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] <= 0 || vp[3] <= 0) {
+		SGL_COVER_NO(0, 0, 0);
+	}
+	/* clipped to the viewport (and the clip volume) */
+	if (minx < -1.0f) minx = -1.0f;
+	if (maxx > 1.0f) maxx = 1.0f;
+	if (miny < -1.0f) miny = -1.0f;
+	if (maxy > 1.0f) maxy = 1.0f;
+	sweet_cover.x0 = vp[0] + (minx + 1.0f) * 0.5f * vp[2];
+	sweet_cover.x1 = vp[0] + (maxx + 1.0f) * 0.5f * vp[2];
+	sweet_cover.y0 = vp[1] + (miny + 1.0f) * 0.5f * vp[3];
+	sweet_cover.y1 = vp[1] + (maxy + 1.0f) * 0.5f * vp[3];
+	sweet_cover.valid = 1;
+}
+"""),
+    ("""	bool on_run = pfx.active && pfx.track && fbo == pfx.fbo;
+	if (!on_run && !sweet_cover.valid) {
+		return false;
+	}""", """	bool on_run = pfx.active && pfx.track && fbo == pfx.fbo;
+	if (!on_run && !sweet_cover.valid) {
+		if (pfx.nwhy < 64 && count <= 6 &&
+		    (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN)) {
+			GLint vp[4] = {0}, box[4] = {0, 0, 0, 0};
+			glGetIntegerv(GL_VIEWPORT, vp);
+			if (vp[2] == 1080 && vp[3] == 1920 && dp_bbox(itype, indices, first, count, box) && box[0] <= 0 &&
+			    box[1] <= 0 && box[0] + box[2] >= 1080 && box[1] + box[3] >= 1920) {
+				pfx_no(sgl_cover_why[0], sgl_cover_why[1], sgl_cover_why[2], sgl_cover_why[3]);
+				glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+				pfx_tell("full-screen draw not marked as a cover", prog);
+			}
+		}
+		return false;
+	}"""),
+])

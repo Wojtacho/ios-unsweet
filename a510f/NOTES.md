@@ -2421,3 +2421,25 @@ the GPU side together. Each round measures before the next change.
   location/buffer/type, texture id/render target/flags...).
 - Depth/stencil tests count only with a depth/stencil attachment (enabled
   without one they change nothing).
+
+### Round 128 RESULT
+
+- Swipe frames 19.4 / 19.8 / 19.5 fps (r127 18.9 / 19.6 / 19.1). Same image.
+- PFX reasons: every logged refusal is right (other viewports, draws not
+  covering the screen, blending). The screen's own full-screen draws (fills
+  prog 3, wallpaper prog 15) are never logged: they are not marked as covers
+  at all (sweet_cover.valid 0), so PFX never looks at them. round 127's
+  70-90 dropped draws per 10 s are not the 4 fills of every frame either.
+  sgl_cover_note (round 113) refuses non-affine matrices, w != 1 and z
+  outside [-1, 1] without dividing by w; dp_bbox (profiler) divides by w
+  and sees those draws as 1080x1920.
+
+### Round 129 (sweetgl only, kernel r123)
+
+- sgl_cover_note divides by w (every w > 0: a flat quad is still a quad on
+  screen; z/w outside [-1, 1] still refused) and records the line of the
+  check that refused a draw; PFX logs "full-screen draw not marked as a
+  cover: prog P, eagl.c line L (values)" for draws dp_bbox sees covering
+  1080x1920.
+- Expect: the 4 fills dropped every frame (round 127 path), PFX runs on
+  the screen; if not, the log says which check.
