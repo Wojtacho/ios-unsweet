@@ -12,7 +12,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  #define MALI_POOL_LOW_BYTES  (16ull << 20)
  #define MALI_POOL_LOW_AGE_NS (1ull * NSEC_PER_SEC)
 -#define MALI_LOW_FREE    (96ull << 20)
-+#define MALI_LOW_FREE    (16ull << 20)
++#define MALI_LOW_FREE    (4ull << 20)
 +/*
 + * Round 135: "low" by the memory iOS can hand out (jetsam's available pages:
 + * free + reclaimable), not the free list. iOS keeps the free list near 46 MB

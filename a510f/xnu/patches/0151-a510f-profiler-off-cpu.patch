@@ -1,0 +1,186 @@
+diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
+--- a/osfmk/arm64/a510f_prof.c
++++ b/osfmk/arm64/a510f_prof.c
+@@ -224,6 +224,147 @@
+ 	return found;
+ }
+ 
++/*
++ * Round 136: where backboardd's CoreAnimation threads are when they are not
++ * on a CPU. Each tick the profiler thread looks at the display and render
++ * threads: running, waiting for a CPU, or blocked (with the kind of wait,
++ * block_hint), and for the last two the user call stack at kernel entry
++ * (read through the task's pmap). Swipe frames take ~50 ms while the display
++ * thread is busy ~31 ms and the GPU ~23 ms: the rest is waiting somewhere.
++ */
++extern void bsd_getthreadname(void *uth, char *buffer);
++extern pmap_paddr_t pmap_find_pa(pmap_t pmap, addr64_t va);
++#define OFF_SLOTS 384
++#define OFF_FR    8
++static struct off_slot {
++	uint32_t n;
++	uint8_t role, cls, hint;
++	uint64_t f[OFF_FR];
++} off_tab[OFF_SLOTS];
++static uint32_t off_cnt[2][3], off_lost;
++static task_t off_task;
++static const char *const off_role[2] = {"display", "render"};
++static const char *const off_cls[3] = {"running", "waiting for a CPU", "blocked"};
++
++static bool
++off_user_u64(pmap_t pm, uint64_t va, uint64_t *out)
++{
++	if ((va & 7) != 0 || va == 0) {
++		return false;
++	}
++	pmap_paddr_t pa = pmap_find_pa(pm, va);
++	if (pa == 0) {
++		return false;
++	}
++	*out = *(volatile uint64_t *)phystokv(pa);
++	return true;
++}
++
++static void
++off_tick(void)
++{
++	task_t bt = off_task;
++	if (bt == TASK_NULL) {
++		return;
++	}
++	pmap_t pm = vm_map_pmap(get_task_map(bt));
++	thread_t th;
++	task_lock(bt);
++	queue_iterate(&bt->threads, th, thread_t, task_threads) {
++		char nm[64];
++		bzero(nm, sizeof(nm));
++		void *ut = get_bsdthread_info(th);
++		if (ut == NULL) {
++			continue;
++		}
++		bsd_getthreadname(ut, nm);
++		nm[63] = 0;
++		int role = strstr(nm, "coreanimation.disp") != NULL ? 0 : strstr(nm, "coreanimation.render") != NULL ? 1 : -1;
++		if (role < 0) {
++			continue;
++		}
++		int st = th->state;
++		processor_t lp = th->last_processor;
++		int cls = (st & TH_WAIT) ? 2 : (lp != PROCESSOR_NULL && lp->active_thread == th) ? 0 : 1;
++		off_cnt[role][cls]++;
++		if (cls == 0) {
++			continue;
++		}
++		struct off_slot e;
++		bzero(&e, sizeof(e));
++		e.role = (uint8_t)role;
++		e.cls = (uint8_t)cls;
++		e.hint = cls == 2 ? (uint8_t)th->block_hint : 0;
++		arm_saved_state_t *us = th->machine.upcb;
++		if (us != NULL && is_saved_state64(us)) {
++			int nf = 0;
++			e.f[nf++] = get_saved_state_pc(us) & 0x7fffffffffffull;
++			e.f[nf++] = get_saved_state_lr(us) & 0x7fffffffffffull;
++			uint64_t fp = get_saved_state_fp(us);
++			while (nf < OFF_FR && fp != 0) {
++				uint64_t next = 0, ret = 0;
++				if (!off_user_u64(pm, fp, &next) || !off_user_u64(pm, fp + 8, &ret) || ret == 0) {
++					break;
++				}
++				e.f[nf++] = ret & 0x7fffffffffffull;
++				if (next <= fp) {
++					break;
++				}
++				fp = next;
++			}
++		}
++		int k;
++		for (k = 0; k < OFF_SLOTS && off_tab[k].n != 0; k++) {
++			if (off_tab[k].role == e.role && off_tab[k].cls == e.cls && off_tab[k].hint == e.hint &&
++			    memcmp(off_tab[k].f, e.f, sizeof(e.f)) == 0) {
++				break;
++			}
++		}
++		if (k == OFF_SLOTS) {
++			off_lost++;
++			continue;
++		}
++		if (off_tab[k].n == 0) {
++			off_tab[k] = e;
++		}
++		off_tab[k].n++;
++	}
++	task_unlock(bt);
++}
++
++static void
++off_report(uint64_t sc_base, uint64_t sc_size)
++{
++	for (int r = 0; r < 2; r++) {
++		printf("A510F OFFCPU: %s thread: running %u, waiting for a CPU %u, blocked %u ticks (%u stacks lost)\n",
++		    off_role[r], off_cnt[r][0], off_cnt[r][1], off_cnt[r][2], off_lost);
++		for (int i = 0; i < 18; i++) {
++			int b = -1;
++			for (int k = 0; k < OFF_SLOTS && off_tab[k].n != 0; k++) {
++				if (off_tab[k].role == r && off_tab[k].cls != 255 && (b < 0 || off_tab[k].n > off_tab[b].n)) {
++					b = k;
++				}
++			}
++			if (b < 0) {
++				break;
++			}
++			char line[400];
++			int o = snprintf(line, sizeof(line), "A510F OFFCPU: %s %s hint %u: %u:", off_role[r], off_cls[off_tab[b].cls],
++			    off_tab[b].hint, off_tab[b].n);
++			for (int j = 0; j < OFF_FR && off_tab[b].f[j] != 0 && o < (int)sizeof(line) - 24; j++) {
++				uint64_t pc = off_tab[b].f[j];
++				if (pc >= sc_base && pc < sc_base + sc_size) {
++					o += snprintf(line + o, sizeof(line) - (size_t)o, " c%llx", pc - sc_base);
++				} else {
++					o += snprintf(line + o, sizeof(line) - (size_t)o, " p%llx", pc);
++				}
++			}
++			printf("%s\n", line);
++			off_tab[b].cls = 255;           /* printed */
++		}
++	}
++}
++
+ static void
+ prof_report(void)
+ {
+@@ -282,6 +423,7 @@
+ 			    kind == 0 ? 'U' : 'S', pc, start, pc - start, off);
+ 		}
+ 	}
++	off_report(sc_base, sc_size);
+ 	/*
+ 	 * Round 135: every backboardd user PC (leaf, or the call site of a
+ 	 * syscall) beyond the top 80, summed per 256-byte granule, 12 a line:
+@@ -427,6 +569,7 @@
+ 	end += abs;
+ 	int ncpu = ml_get_max_cpu_number() + 1;
+ 	printf("A510F PROF: sampling %d CPUs for %d s\n", ncpu, prof_seconds);
++	off_task = prof_find_task("backboardd");
+ 	prof_on = 1;
+ 	while (mach_absolute_time() < end) {
+ 		int me = cpu_number();
+@@ -436,6 +579,7 @@
+ 			}
+ 		}
+ 		prof_ticks++;
++		off_tick();
+ 		assert_wait_timeout((event_t)&prof_ticks, THREAD_UNINT, 1000, NSEC_PER_USEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+@@ -443,6 +587,10 @@
+ 	assert_wait_timeout((event_t)&prof_ticks, THREAD_UNINT, 20, NSEC_PER_MSEC);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	prof_report();
++	if (off_task != TASK_NULL) {
++		task_deallocate(off_task);
++		off_task = TASK_NULL;
++	}
+ }
+ 
+ void a510f_prof_start(int seconds);

@@ -2576,3 +2576,18 @@ the GPU side together. Each round measures before the next change.
 - 0150: the pool's low mode by jetsam's available pages (< 448 MB) or the free list (< 16 MB); normal mode 6 s, 64 MB.
 - sweet_drm_pan.c: "sweetgl: SPIKE" for every frame with over 60 ms of fragment jobs: GPU ms by target size and the 8 costliest passes (frames end at the 1080x1920 "Gallium flush" pass). Measures what the widget spike is made of before anything is built for it.
 - 0149: "A510F PROFALL" lines, every backboardd PC per 256 bytes; twrp-write/prof_libs.py sums them per library.
+
+## Round 135 RESULT
+
+- Swipe 19.7 / 20.1 / 19.8 fps (r134 19.2 / 19.6 / 18.7). FBMEM works now: "first" 2-11 per 10 s; ~20 % of fetch pixels from memory; the rest overlap earlier draws of their batch ("overlap" ~1800 per 10 s), which memory cannot serve.
+- Pool: 730 of 2132 new buffers from the pool (r134 351 of 2371); allocation 2071 ms in the run (r134 2364). Spike frames still ~1.6 s of BO_NEW in all: their buffers are new sizes.
+- SPIKE (106 frames > 60 ms GPU): app open/close zooms render the whole home screen offscreen (1244x2210, 1206x1948 ...: 20 draws, 35-45 ms a pass); widget frames redo 1194x1163 in 4-14 passes (20-73 ms); page-1 return frame 164 ms with 82 ms BO_NEW.
+- CPU profile (PROFALL, backboardd 6414 ticks / 10 s): QuartzCore 31 %, sweetgl (Mesa + eagl) 28 % spread over Mesa's per-draw state code (draw_vbo, shader/const updates; no hot spot), syscalls 22 %, malloc 5 %. accessoryupdaterd still ran (0.37 core): its name is accessoryupdaterd, cut to 16 characters in the profile.
+- Key: swipe frames are ~50 ms while the display thread is busy ~31 ms (THREADS 45-60 %) and the GPU ~23 ms: neither is saturated. The frame waits somewhere: round 136 samples what the CoreAnimation threads block on.
+
+## Round 136
+
+- 0151: off-CPU sampler ("A510F OFFCPU"), named by twrp-write/off_sym.py LOG [llvm-nm -n of sweetgl-unpadded.dylib].
+- boot-args: accessoryupdaterd (was accessoryupdater) refused.
+- 0150: free-list backstop 4 MB.
+- sweetgl unchanged (r135 build).
