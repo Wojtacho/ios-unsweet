@@ -3833,7 +3833,7 @@ pfx_capture(int k, const char *why)
 		return;
 	}
 	double t = dp_now();
-	if (t - pfx.last_capture < 0.5) {
+	if (t - pfx.last_capture < 0.25) {
 		return;
 	}
 	pfx.last_capture = t;
@@ -4533,4 +4533,535 @@ sgl_cover_note(GLenum mode, GLenum itype, const void *indices, GLint first, GLsi
 		}
 		return false;
 	}"""),
+])
+
+
+# Round 130 (r129 audit, before its results): what can still keep PFX from
+# matching frames. (1) Vertices: hashed through the indices in draw order
+# (what each drawn vertex holds), not the raw index values / first / where
+# CA put them: a vertex ring would change those every frame. (2) IOSurface
+# textures (GPU shadows, imports) by surface and content, not by GL texture
+# name (CA may bind a surface to another name). (3) The cache moves to
+# another GL context (at most 4 times) when its own has drawn nothing for
+# 2 s and the other draws a full screen. (4) "PFX run differs from the last
+# frame's at draw i: prog P: vertices/uniforms/state/program/longer run,
+# uniform NAME" once per program and kind, so one round shows every reason.
+edit('eagl.c', [
+    ("""	struct { GLint loc; GLenum ty; GLint sz; } a[PFX_NA], u[PFX_NU];""",
+     """	struct { GLint loc; GLenum ty; GLint sz; int idx; } a[PFX_NA], u[PFX_NU];"""),
+    ("""			pi->u[pi->nu].sz = sz;""",
+     """			pi->u[pi->nu].sz = sz;
+			pi->u[pi->nu].idx = (int)i;"""),
+    ("""	unsigned runs, captures, replays, hidden, broken, told, nwhy;
+	uint32_t whyseen[64];
+} pfx = {.on = -1};""",
+     """	unsigned runs, captures, replays, hidden, broken, told, nwhy, ndiff, adopt;
+	uint32_t whyseen[64], diffseen[64];
+	int lastslot;
+	double ctx_last;
+	uint64_t cpart[PFX_MAX][3], hpart[PFX_HIST][PFX_MAX][3];
+	uint32_t cuh[PFX_MAX][16], huh[PFX_HIST][PFX_MAX][16];
+	GLint cprog[PFX_MAX], hprog[PFX_HIST][PFX_MAX];
+} pfx = {.on = -1, .lastslot = -1, .last_capture = -1e9};"""),
+    ("""/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
+static bool
+pfx_tex(uint64_t *h, GLint unit)
+{
+	if (unit < 0 || unit >= UNITS) {
+		return pfx_no(__LINE__, unit, 0, 0);
+	}
+	GLuint t = unit_held[unit];
+	if (t == 0) {
+		PFX_H(*h, t);
+		return true;
+	}
+	if (t >= 8192 || t >= TEXSZ_MAX || tex_rt[t] || pf_tbad[t]) {
+		return pfx_no(__LINE__, (int)t, t < TEXSZ_MAX ? tex_rt[t] : -1, t < 8192 ? pf_tbad[t] : -1);
+	}
+	char kind = tex_src[t].kind;
+	uint64_t ver = 0;
+	if (kind == 't' || kind == 'h') {
+		ver = pf_tver[t];
+	} else if (kind == 's') {
+		IOSurfaceRef s = pf_surf[t];
+		const void *base = s != NULL ? IOSurfaceGetBaseAddress(s) : NULL;
+		size_t bytes = s != NULL ? IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s) : 0;
+		if (base == NULL || bytes == 0 || bytes > 16384) {
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
+		}
+		ver = pfx_hash(IOSurfaceGetSeed(s), base, bytes);
+	} else {
+		return pfx_no(__LINE__, (int)t, kind, 0);
+	}
+	GLint active = GL_TEXTURE0, bound = 0, par[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	if (active != (GLint)(GL_TEXTURE0 + (GLenum)unit)) {
+		glActiveTexture(GL_TEXTURE0 + (GLenum)unit);
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	if ((GLuint)bound == t) {
+		static const GLenum pn[8] = {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
+		    GL_TEXTURE_WRAP_T, 0x8E42, 0x8E43, 0x8E44, 0x8E45};      /* GL_TEXTURE_SWIZZLE_R..A */
+		for (int i = 0; i < 8; i++) {
+			glGetTexParameteriv(GL_TEXTURE_2D, pn[i], &par[i]);
+		}
+	}
+	if (active != (GLint)(GL_TEXTURE0 + (GLenum)unit)) {
+		glActiveTexture((GLenum)active);
+	}
+	if ((GLuint)bound != t) {
+		return pfx_no(__LINE__, (int)t, bound, unit);
+	}
+	uint32_t surf = tex_src[t].surf;
+	uint16_t w = tex_src[t].w, hh = tex_src[t].h;
+	PFX_H(*h, t);
+	PFX_H(*h, kind);
+	PFX_H(*h, ver);
+	PFX_H(*h, surf);
+	PFX_H(*h, w);
+	PFX_H(*h, hh);
+	*h = pfx_hash(*h, par, sizeof(par));
+	return true;
+}
+
+""",
+     """/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
+static bool
+pfx_tex(uint64_t *h, GLint unit)
+{
+	if (unit < 0 || unit >= UNITS) {
+		return pfx_no(__LINE__, unit, 0, 0);
+	}
+	GLuint t = unit_held[unit];
+	if (t == 0) {
+		PFX_H(*h, t);
+		return true;
+	}
+	if (t >= 8192 || t >= TEXSZ_MAX || tex_rt[t] || pf_tbad[t]) {
+		return pfx_no(__LINE__, (int)t, t < TEXSZ_MAX ? tex_rt[t] : -1, t < 8192 ? pf_tbad[t] : -1);
+	}
+	char kind = tex_src[t].kind;
+	uint64_t ver = 0;
+	if (kind == 't' || kind == 'h') {
+		ver = pf_tver[t];
+	} else if (kind == 's') {
+		IOSurfaceRef s = pf_surf[t];
+		const void *base = s != NULL ? IOSurfaceGetBaseAddress(s) : NULL;
+		size_t bytes = s != NULL ? IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s) : 0;
+		if (base == NULL || bytes == 0 || bytes > 16384) {
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
+		}
+		ver = pfx_hash(IOSurfaceGetSeed(s), base, bytes);
+	} else {
+		return pfx_no(__LINE__, (int)t, kind, 0);
+	}
+	GLint active = GL_TEXTURE0, bound = 0, par[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	if (active != (GLint)(GL_TEXTURE0 + (GLenum)unit)) {
+		glActiveTexture(GL_TEXTURE0 + (GLenum)unit);
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	if ((GLuint)bound == t) {
+		static const GLenum pn[8] = {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
+		    GL_TEXTURE_WRAP_T, 0x8E42, 0x8E43, 0x8E44, 0x8E45};      /* GL_TEXTURE_SWIZZLE_R..A */
+		for (int i = 0; i < 8; i++) {
+			glGetTexParameteriv(GL_TEXTURE_2D, pn[i], &par[i]);
+		}
+	}
+	if (active != (GLint)(GL_TEXTURE0 + (GLenum)unit)) {
+		glActiveTexture((GLenum)active);
+	}
+	if ((GLuint)bound != t) {
+		return pfx_no(__LINE__, (int)t, bound, unit);
+	}
+	uint32_t surf = tex_src[t].surf;
+	uint16_t w = tex_src[t].w, hh = tex_src[t].h;
+	if (kind == 't') {
+		PFX_H(*h, t);           /* an upload's content is per texture; an IOSurface's is per surface */
+	}
+	PFX_H(*h, kind);
+	PFX_H(*h, ver);
+	PFX_H(*h, surf);
+	PFX_H(*h, w);
+	PFX_H(*h, hh);
+	*h = pfx_hash(*h, par, sizeof(par));
+	return true;
+}
+
+"""),
+    ("""/* the draw's fingerprint (0: it cannot be fingerprinted) */
+static uint64_t
+pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count, GLint prog)
+{
+	struct pfx_pinfo *pi = pfx_info(prog);
+	if (pi == NULL || pi->bad) {
+		return pfx_no(pi != NULL ? pi->why : __LINE__, pi != NULL ? pi->why_a : 0, 0, 0);
+	}
+	if (count <= 0 || count > 4096 || (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)) {
+		return pfx_no(__LINE__, (int)mode, count, 0);
+	}
+	uint64_t h = 1469598103934665603ull;
+	uint32_t ver = pi->ver;
+	PFX_H(h, mode);
+	PFX_H(h, itype);
+	PFX_H(h, first);
+	PFX_H(h, count);
+	PFX_H(h, prog);
+	PFX_H(h, ver);
+	GLint lo = first, hi = first + count - 1;
+	if (itype != 0) {
+		GLint ebuf = 0;
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+		size_t isz = pfx_type_size((GLint)itype);
+		if (ebuf != 0 || indices == NULL || isz == 0 || itype == GL_BYTE || itype == GL_SHORT) {
+			return pfx_no(__LINE__, ebuf, indices != NULL, (int)itype);
+		}
+		h = pfx_hash(h, indices, isz * (size_t)count);
+		lo = INT32_MAX;
+		hi = -1;
+		for (GLsizei v = 0; v < count; v++) {
+			GLint idx = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : (GLint)((const GLuint *)indices)[v];
+			lo = idx < lo ? idx : lo;
+			hi = idx > hi ? idx : hi;
+		}
+	}
+	if (lo < 0 || hi < lo || hi - lo > 4096) {
+		return pfx_no(__LINE__, lo, hi, 0);
+	}
+	if (pfx_zs_on() || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) || glIsEnabled(GL_SAMPLE_COVERAGE) ||
+	    glIsEnabled(GL_POLYGON_OFFSET_FILL)) {
+		return PFX_NO();
+	}
+	for (int i = 0; i < pi->na; i++) {
+		GLuint loc = (GLuint)pi->a[i].loc;
+		PFX_H(h, loc);
+		GLint on = 0;
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+		if (!on) {
+			GLfloat cv[4] = {0};
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, cv);
+			h = pfx_hash(h, cv, sizeof(cv));
+			continue;
+		}
+		GLint buf = 0, size = 0, type = 0, norm = 0, stride = 0;
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &norm);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+		void *ptr = NULL;
+		glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+		size_t esz = pfx_type_size(type) * (size_t)size;
+		if (buf != 0 || ptr == NULL || esz == 0) {
+			return pfx_no(__LINE__, (int)loc, buf, type);
+		}
+		size_t st = stride ? (size_t)stride : esz;
+		PFX_H(h, size);
+		PFX_H(h, type);
+		PFX_H(h, norm);
+		PFX_H(h, stride);
+		for (GLint v = lo; v <= hi; v++) {
+			h = pfx_hash(h, (const uint8_t *)ptr + (size_t)v * st, esz);
+		}
+	}
+	for (int i = 0; i < pi->nu; i++) {
+		GLint loc = pi->u[i].loc;
+		GLenum ty = pi->u[i].ty;
+		PFX_H(h, loc);
+		for (GLint k = 0; k < pi->u[i].sz; k++) {
+			if (ty == GL_SAMPLER_2D) {
+				GLint unit = -1;
+				glGetUniformiv((GLuint)prog, loc + k, &unit);
+				PFX_H(h, unit);
+				if (!pfx_tex(&h, unit)) {
+					return 0;               /* pfx_tex said why */
+				}
+			} else if (ty == GL_INT || ty == GL_INT_VEC2 || ty == GL_INT_VEC3 || ty == GL_INT_VEC4 ||
+			    ty == GL_BOOL || ty == GL_BOOL_VEC2 || ty == GL_BOOL_VEC3 || ty == GL_BOOL_VEC4) {
+				GLint iv[4] = {0, 0, 0, 0};
+				glGetUniformiv((GLuint)prog, loc + k, iv);
+				h = pfx_hash(h, iv, sizeof(iv));
+			} else {
+				GLfloat fv[16];
+				memset(fv, 0, sizeof(fv));
+				glGetUniformfv((GLuint)prog, loc + k, fv);
+				h = pfx_hash(h, fv, sizeof(fv));
+			}
+		}
+	}
+	GLint st[16];
+	memset(st, 0, sizeof(st));
+	st[0] = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st[1]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st[2]);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st[3]);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st[4]);
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &st[5]);
+	glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &st[6]);
+	glGetIntegerv(GL_VIEWPORT, &st[7]);
+	st[11] = glIsEnabled(GL_SCISSOR_TEST);
+	st[12] = glIsEnabled(GL_CULL_FACE);
+	glGetIntegerv(GL_CULL_FACE_MODE, &st[13]);
+	glGetIntegerv(GL_FRONT_FACE, &st[14]);
+	st[15] = glIsEnabled(GL_DITHER);
+	h = pfx_hash(h, st, sizeof(st));
+	if (st[11]) {
+		GLint sc[4] = {0};
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		h = pfx_hash(h, sc, sizeof(sc));
+	}
+	GLfloat bc[4] = {0};
+	glGetFloatv(GL_BLEND_COLOR, bc);
+	h = pfx_hash(h, bc, sizeof(bc));
+	GLboolean cm[4] = {0};
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	h = pfx_hash(h, cm, sizeof(cm));
+	return h != 0 ? h : 1;
+}
+
+""",
+     """/* the draw's fingerprint (0: it cannot be fingerprinted); round 130: its parts in pfx_part / pfx_uh */
+static uint64_t pfx_part[3];            /* vertices (read through the indices), uniforms, fixed-function state */
+static uint32_t pfx_uh[16];             /* the first 16 uniforms one by one */
+static int pfx_unu;
+
+static uint64_t
+pfx_sig(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count, GLint prog)
+{
+	struct pfx_pinfo *pi = pfx_info(prog);
+	if (pi == NULL || pi->bad) {
+		return pfx_no(pi != NULL ? pi->why : __LINE__, pi != NULL ? pi->why_a : 0, 0, 0);
+	}
+	if (count <= 0 || count > 4096 || (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)) {
+		return pfx_no(__LINE__, (int)mode, count, 0);
+	}
+	if (itype != 0) {
+		GLint ebuf = 0;
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+		if (ebuf != 0 || indices == NULL ||
+		    (itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_SHORT && itype != GL_UNSIGNED_INT)) {
+			return pfx_no(__LINE__, ebuf, indices != NULL, (int)itype);
+		}
+	} else if (first < 0) {
+		return pfx_no(__LINE__, first, 0, 0);
+	}
+	if (pfx_zs_on() || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) || glIsEnabled(GL_SAMPLE_COVERAGE) ||
+	    glIsEnabled(GL_POLYGON_OFFSET_FILL)) {
+		return PFX_NO();
+	}
+	/* vertices: what each drawn vertex holds, in draw order (not where in memory or at which index CA put it) */
+	struct { const uint8_t *p; size_t st, esz; } at[PFX_NA];
+	int nat = 0;
+	uint64_t hv = 1469598103934665603ull;
+	PFX_H(hv, mode);
+	PFX_H(hv, count);
+	for (int i = 0; i < pi->na; i++) {
+		GLuint loc = (GLuint)pi->a[i].loc;
+		PFX_H(hv, loc);
+		GLint on = 0;
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+		if (!on) {
+			GLfloat cv[4] = {0};
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, cv);
+			hv = pfx_hash(hv, cv, sizeof(cv));
+			continue;
+		}
+		GLint buf = 0, size = 0, type = 0, norm = 0, stride = 0;
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &norm);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+		void *ptr = NULL;
+		glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+		size_t esz = pfx_type_size(type) * (size_t)size;
+		if (buf != 0 || ptr == NULL || esz == 0) {
+			return pfx_no(__LINE__, (int)loc, buf, type);
+		}
+		PFX_H(hv, size);
+		PFX_H(hv, type);
+		PFX_H(hv, norm);
+		at[nat].p = ptr;
+		at[nat].st = stride ? (size_t)stride : esz;
+		at[nat].esz = esz;
+		nat++;
+	}
+	for (GLsizei v = 0; v < count; v++) {
+		size_t idx = itype == 0 ? (size_t)first + (size_t)v : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+		    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : ((const GLuint *)indices)[v];
+		for (int a = 0; a < nat; a++) {
+			hv = pfx_hash(hv, at[a].p + idx * at[a].st, at[a].esz);
+		}
+	}
+	/* uniforms, and the textures the samplers read */
+	uint64_t hu = 1469598103934665603ull;
+	memset(pfx_uh, 0, sizeof(pfx_uh));
+	pfx_unu = pi->nu < 16 ? pi->nu : 16;
+	for (int i = 0; i < pi->nu; i++) {
+		GLint loc = pi->u[i].loc;
+		GLenum ty = pi->u[i].ty;
+		uint64_t one = 1469598103934665603ull;
+		PFX_H(one, loc);
+		for (GLint k = 0; k < pi->u[i].sz; k++) {
+			if (ty == GL_SAMPLER_2D) {
+				GLint unit = -1;
+				glGetUniformiv((GLuint)prog, loc + k, &unit);
+				PFX_H(one, unit);
+				if (!pfx_tex(&one, unit)) {
+					return 0;               /* pfx_tex said why */
+				}
+			} else if (ty == GL_INT || ty == GL_INT_VEC2 || ty == GL_INT_VEC3 || ty == GL_INT_VEC4 ||
+			    ty == GL_BOOL || ty == GL_BOOL_VEC2 || ty == GL_BOOL_VEC3 || ty == GL_BOOL_VEC4) {
+				GLint iv[4] = {0, 0, 0, 0};
+				glGetUniformiv((GLuint)prog, loc + k, iv);
+				one = pfx_hash(one, iv, sizeof(iv));
+			} else {
+				GLfloat fv[16];
+				memset(fv, 0, sizeof(fv));
+				glGetUniformfv((GLuint)prog, loc + k, fv);
+				one = pfx_hash(one, fv, sizeof(fv));
+			}
+		}
+		hu = pfx_hash(hu, &one, sizeof(one));
+		if (i < 16) {
+			pfx_uh[i] = (uint32_t)(one ^ (one >> 32));
+		}
+	}
+	/* fixed-function state */
+	uint64_t hs = 1469598103934665603ull;
+	GLint st[16];
+	memset(st, 0, sizeof(st));
+	st[0] = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st[1]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st[2]);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st[3]);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st[4]);
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &st[5]);
+	glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &st[6]);
+	glGetIntegerv(GL_VIEWPORT, &st[7]);
+	st[11] = glIsEnabled(GL_SCISSOR_TEST);
+	st[12] = glIsEnabled(GL_CULL_FACE);
+	glGetIntegerv(GL_CULL_FACE_MODE, &st[13]);
+	glGetIntegerv(GL_FRONT_FACE, &st[14]);
+	st[15] = glIsEnabled(GL_DITHER);
+	hs = pfx_hash(hs, st, sizeof(st));
+	if (st[11]) {
+		GLint sc[4] = {0};
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		hs = pfx_hash(hs, sc, sizeof(sc));
+	}
+	GLfloat bc[4] = {0};
+	glGetFloatv(GL_BLEND_COLOR, bc);
+	hs = pfx_hash(hs, bc, sizeof(bc));
+	GLboolean cm[4] = {0};
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	hs = pfx_hash(hs, cm, sizeof(cm));
+	pfx_part[0] = hv;
+	pfx_part[1] = hu;
+	pfx_part[2] = hs;
+	uint64_t h = 1469598103934665603ull;
+	uint32_t ver = pi->ver;
+	PFX_H(h, prog);
+	PFX_H(h, ver);
+	h = pfx_hash(h, pfx_part, sizeof(pfx_part));
+	return h != 0 ? h : 1;
+}
+
+"""),
+    ("""	memcpy(pfx.hist[slot], pfx.cur, sizeof(uint64_t) * (size_t)pfx.n);
+	pfx.hn[slot] = pfx.n;
+}""",
+     """	memcpy(pfx.hist[slot], pfx.cur, sizeof(uint64_t) * (size_t)pfx.n);
+	memcpy(pfx.hpart[slot], pfx.cpart, sizeof(pfx.cpart[0]) * (size_t)pfx.n);
+	memcpy(pfx.huh[slot], pfx.cuh, sizeof(pfx.cuh[0]) * (size_t)pfx.n);
+	memcpy(pfx.hprog[slot], pfx.cprog, sizeof(pfx.cprog[0]) * (size_t)pfx.n);
+	pfx.hn[slot] = pfx.n;
+	pfx.lastslot = slot;
+}"""),
+    ("""/* before a draw: true when it ends the cached start of the frame""",
+     """/* round 130: once per program and kind: what differs at draw i from the last frame's run (slot) */
+static void
+pfx_diff(int slot, int i)
+{
+	if (slot < 0 || pfx.ndiff >= 64) {
+		return;
+	}
+	GLint prog = pfx.cprog[i];
+	int mask = 0, uk = -1;
+	if (i >= pfx.hn[slot]) {
+		mask = 16;
+	} else if (pfx.hprog[slot][i] != prog) {
+		mask = 8;
+	} else {
+		for (int c = 0; c < 3; c++) {
+			if (pfx.cpart[i][c] != pfx.hpart[slot][i][c]) {
+				mask |= 1 << c;
+			}
+		}
+		for (int k = 0; (mask & 2) && k < 16 && uk < 0; k++) {
+			if (pfx.cuh[i][k] != pfx.huh[slot][i][k]) {
+				uk = k;
+			}
+		}
+	}
+	uint32_t key = (uint32_t)prog << 12 ^ (uint32_t)mask << 6 ^ (uint32_t)(uk + 1);
+	for (unsigned k = 0; k < pfx.ndiff; k++) {
+		if (pfx.diffseen[k] == key) {
+			return;
+		}
+	}
+	pfx.diffseen[pfx.ndiff++] = key;
+	char name[64] = "-";
+	if (uk >= 0) {
+		struct pfx_pinfo *pi = pfx_info(prog);
+		if (pi != NULL && uk < pi->nu) {
+			GLsizei len = 0;
+			GLint sz = 0;
+			GLenum ty = 0;
+			glGetActiveUniform((GLuint)prog, (GLuint)pi->u[uk].idx, sizeof(name), &len, &sz, &ty, name);
+		}
+	}
+	sweet_drm_log("sweetgl: PFX run differs from the last frame's at draw %d: prog %d (last %d):%s%s%s%s%s%s uniform %s",
+	    i, prog, i < pfx.hn[slot] ? pfx.hprog[slot][i] : -1, mask & 1 ? " vertices" : "", mask & 2 ? " uniforms" : "",
+	    mask & 4 ? " state" : "", mask & 8 ? " program" : "", mask & 16 ? " longer run" : "",
+	    mask == 0 ? " relinked" : "", name);
+}
+
+/* before a draw: true when it ends the cached start of the frame"""),
+    ("""	if (pfx.on <= 0 || (pfx.ctx != NULL && pfx.ctx != sgl_current)) {
+		return false;
+	}
+	pfx_log();""",
+     """	if (pfx.on <= 0) {
+		return false;
+	}
+	if (pfx.ctx != NULL && pfx.ctx != sgl_current) {
+		/* round 130: the cache follows the context that draws full screens once its own has gone quiet */
+		if (!sweet_cover.valid || pfx.active || pfx.adopt >= 4 || dp_now() - pfx.ctx_last < 2.0) {
+			return false;
+		}
+		pfx.adopt++;
+		sweet_drm_log("sweetgl: PFX moves to another GL context (%u)", pfx.adopt);
+		pfx.ctx = NULL;
+		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other context's names, left there */
+		pfx.qvalid = 0;
+		pfx.lastslot = -1;
+		memset(pfx.hn, 0, sizeof(pfx.hn));
+	}
+	if (pfx.ctx != NULL) {
+		pfx.ctx_last = dp_now();
+	}
+	pfx_log();"""),
+    ("""	if (pfx.match && (i >= pfx.hn[pfx.slot] || pfx.hist[pfx.slot][i] != s)) {
+		pfx.match = 0;""",
+     """	pfx.cprog[i] = prog;
+	memcpy(pfx.cpart[i], pfx_part, sizeof(pfx_part));
+	memcpy(pfx.cuh[i], pfx_uh, sizeof(pfx_uh));
+	if (i == 0 && pfx.slot < 0) {
+		pfx_diff(pfx.lastslot, 0);
+	}
+	if (pfx.match && (i >= pfx.hn[pfx.slot] || pfx.hist[pfx.slot][i] != s)) {
+		pfx_diff(pfx.slot, i);
+		pfx.match = 0;"""),
 ])

@@ -2443,3 +2443,25 @@ the GPU side together. Each round measures before the next change.
   1080x1920.
 - Expect: the 4 fills dropped every frame (round 127 path), PFX runs on
   the screen; if not, the log says which check.
+
+### Round 130 (sweetgl only, kernel r123; pushed while r129 ran)
+
+- Audit of everything after the cover mark, so one round shows every
+  remaining reason:
+  - vertices hashed through the indices in draw order (what each drawn
+    vertex holds), not the index values / first / memory position: a
+    vertex ring would change those every frame;
+  - IOSurface textures (GPU shadows 'h', imports 's') by surface and
+    content, not by GL texture name;
+  - the cache follows another GL context (at most 4 times) when its own
+    has been quiet 2 s and the other draws a full screen;
+  - "PFX run differs from the last frame's at draw i: prog P (last Q):
+    vertices / uniforms / state / program / longer run, uniform NAME",
+    once per program and kind;
+  - captures at most 4 a second (was 2), first capture not tied to the
+    clock's start.
+- Host simulation (fake GL, scratchpad pfxt/sim2.c, not kept): swipe
+  frames with the vertex ring: capture of the 8 static draws in frame 1,
+  one copy instead of them from frame 2 on; still frames reuse it; a
+  changed wallpaper uniform is never replayed (drawn normally); a second
+  swipe re-captures within 3 frames.
