@@ -2499,3 +2499,18 @@ the GPU side together. Each round measures before the next change.
   probes again every 30 s; the 10 s line counts full-screen covers and the
   ones that could not be fingerprinted, with the last reason.
 - Host simulation with a half-float attribute: 3 captures, 27 copies.
+
+### Round 133 kernel: steady battery level (patch 0148; sweetgl stays r132)
+
+- The SM5705's own SOC jumps on this port (r131: 30 % -> 19 % in ~4 min of
+  swipes, then back up at rest; TWRP's capacity, from the same gauge, went
+  17 -> 24 % in 30 min at ~190 mA): iOS's 20 % alert came up with the
+  battery far from empty and stopped the round's Safari taps.
+- SweetBattery publishes a level that follows the charge that flows (gauge
+  current, 2900 mAh), moves toward the gauge by at most 1 % / 10 min,
+  never rises while discharging nor falls while charging; starts from the
+  gauge at boot (median of 3 reads); follows the gauge at once below 3.45 V
+  at small load. Log every minute: "SWEET BATTERY: SM5705 shown N% (level),
+  gauge N% (raw) mV mA C external charging".
+- Host test of the step function on r131's pattern: gauge 30 -> 19 % in 5 min
+  at -800 mA shows 30 -> 27 %; a real drain is followed down to 1 %.
