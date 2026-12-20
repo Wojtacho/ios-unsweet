@@ -259,6 +259,7 @@ pq_log(void)
 	memset(pcls, 0, sizeof(pcls));
 }
 uint32_t sweet_blend_n, sweet_blend_dropped;
+__thread unsigned sweet_blend_wrc;                          /* round 126 */
 struct sweet_cover sweet_cover;                         /* round 113: eagl.c -> Mesa */
 uint32_t sweet_nopreload_n;
 static struct rusage win_ru;

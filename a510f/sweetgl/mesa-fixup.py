@@ -421,3 +421,178 @@ edit('src/gallium/drivers/panfrost/pan_context.c', [
          sweet_draw_fs.blendsh = 1;
       if (r == NULL) {"""),
 ])
+
+
+# Round 126 (speed): framebuffer-fetch shaders on Midgard. Round 125: CA's
+# darkenSourceOver programs (the dock: 1080x261, ~7 ms a swipe frame; each
+# icon label ~0.4 ms) cost 16-25 ns a pixel against 2-5 for a plain
+# texture draw. Mesa put the tile buffer wait (a branch the thread sits on
+# until the earlier fragments of its pixel are written) in a block of its
+# own at the very start of the shader, so no texture fetch or varying load
+# ran before it. Now each block's work that does not depend on a
+# framebuffer read (load_output) moves in front of the first read, and the
+# wait is emitted in a block of its own just before that read.
+edit('src/panfrost/compiler/midgard/compiler.h', [
+    ("""   /* List of midgard_instructions emitted for the current block */
+   midgard_block *current_block;""",
+     """   /* List of midgard_instructions emitted for the current block */
+   midgard_block *current_block;
+
+   /* A510F round 126: a framebuffer-fetch shader still owes its tile
+    * buffer wait (emitted before the first load_output) */
+   bool tilebuf_wait_pending;"""),
+])
+edit('src/panfrost/compiler/midgard/midgard_compile.c', [
+    ("""static midgard_block *
+emit_block_init(compiler_context *ctx)
+{""",
+     """/* A510F round 126: in each block, the instructions between the first
+ * framebuffer read and the first one that cannot be reordered (output store,
+ * terminate, jump) that do not depend on a read move in front of the first
+ * read, in their order. */
+static bool
+sweet_src_not_dep(nir_src *src, void *data)
+{
+   return !BITSET_TEST((BITSET_WORD *)data, src->ssa->index);
+}
+
+static bool
+sweet_is_fb_read(nir_instr *instr)
+{
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_output;
+}
+
+static void
+sweet_fb_reads_late(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      BITSET_WORD *dep = calloc(BITSET_WORDS(impl->ssa_alloc) + 1, sizeof(BITSET_WORD));
+      if (dep == NULL)
+         continue;
+
+      nir_foreach_block(block, impl) {
+         nir_instr *first = NULL;
+         nir_foreach_instr(instr, block) {
+            if (sweet_is_fb_read(instr)) {
+               first = instr;
+               break;
+            }
+         }
+         if (first == NULL)
+            continue;
+
+         for (nir_instr *it = first, *next; it != NULL; it = next) {
+            next = nir_instr_next(it);
+            bool read = sweet_is_fb_read(it);
+            if (!read) {
+               if (it->type == nir_instr_type_jump || it->type == nir_instr_type_call)
+                  break;
+               if (it->type == nir_instr_type_intrinsic &&
+                   !(nir_intrinsic_infos[nir_instr_as_intrinsic(it)->intrinsic].flags &
+                     NIR_INTRINSIC_CAN_REORDER))
+                  break;
+            }
+            if (read || !nir_foreach_src(it, sweet_src_not_dep, dep)) {
+               nir_def *d = nir_instr_def(it);
+               if (d != NULL)
+                  BITSET_SET(dep, d->index);
+            } else {
+               nir_instr_move(nir_before_instr(first), it);
+            }
+         }
+      }
+      free(dep);
+   }
+}
+
+static midgard_block *
+emit_block_init(compiler_context *ctx)
+{"""),
+    ("""   /* Optimisation passes */
+   optimise_nir(nir, ctx->quirks, inputs->is_blend);
+""", """   /* Optimisation passes */
+   optimise_nir(nir, ctx->quirks, inputs->is_blend);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.outputs_read &&
+       !inputs->is_blend)
+      sweet_fb_reads_late(nir);
+"""),
+    ("""      if (nir->info.outputs_read && !inputs->is_blend) {
+         emit_block_init(ctx);
+
+         struct midgard_instruction wait = v_branch(false, false);
+         wait.branch.target_type = TARGET_TILEBUF_WAIT;
+
+         emit_mir_instruction(ctx, &wait);
+
+         ++ctx->instruction_count;
+      }
+""", """      /* A510F round 126: the wait goes in front of the first load_output */
+      ctx->tilebuf_wait_pending = nir->info.outputs_read && !inputs->is_blend;
+"""),
+    ("""   case nir_intrinsic_load_output: {
+      reg = nir_def_index(&instr->def);
+""", """   case nir_intrinsic_load_output: {
+      /* A510F round 126: the tile buffer wait, alone in its block (it
+       * branches to itself until the tile buffer is ready), just before
+       * the first read; reads inside control flow each get one until a
+       * read in the top-level code has had it */
+      if (ctx->tilebuf_wait_pending) {
+         if (!list_is_empty(&ctx->current_block->instructions))
+            schedule_barrier(ctx);
+
+         struct midgard_instruction wait = v_branch(false, false);
+         wait.branch.target_type = TARGET_TILEBUF_WAIT;
+         emit_mir_instruction(ctx, &wait);
+         ++ctx->instruction_count;
+         schedule_barrier(ctx);
+
+         if (instr->instr.block->cf_node.parent->type == nir_cf_node_function)
+            ctx->tilebuf_wait_pending = false;
+      }
+
+      reg = nir_def_index(&instr->def);
+"""),
+])
+
+
+# Round 126 (speed): a draw with a Midgard blend shader asked for at least 8
+# work registers ("TODO: Reduce this limit?"), which halves the threads a
+# core keeps in flight (4 registers or fewer: the most). CA's source-atop
+# draw on the 1194x1164 blur target (2 work registers) costs ~3.5-7 ms a
+# swipe frame. The count is now the larger of the fragment shader's and
+# the blend shader's own (pan_blend_cso.c records it per variant).
+edit('src/gallium/drivers/panfrost/pan_context.c', [
+    ("""   uint64_t address = shader->address;
+   pthread_mutex_unlock(&dev->blend_shaders.lock);""",
+     """   uint64_t address = shader->address;
+#ifdef __APPLE__
+   sweet_blend_wrc = MAX2(sweet_blend_wrc, shader->work_reg_count);
+#endif
+   pthread_mutex_unlock(&dev->blend_shaders.lock);"""),
+])
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""   uint64_t blend_shaders[PIPE_MAX_COLOR_BUFS] = {0};
+   panfrost_get_blend_shaders(batch, blend_shaders);
+
+   panfrost_emit_frag_shader(ctx, (struct mali_renderer_state_packed *)xfer.cpu,""",
+     """   uint64_t blend_shaders[PIPE_MAX_COLOR_BUFS] = {0};
+#ifdef __APPLE__
+   sweet_blend_wrc = 0;
+#endif
+   panfrost_get_blend_shaders(batch, blend_shaders);
+
+   panfrost_emit_frag_shader(ctx, (struct mali_renderer_state_packed *)xfer.cpu,"""),
+    ("""         if (has_blend_shader)
+            cfg.properties.work_register_count =
+               MAX2(fs->info.work_reg_count, 8);""",
+     """         if (has_blend_shader)
+#ifdef __APPLE__
+            cfg.properties.work_register_count =
+               MAX2(fs->info.work_reg_count, sweet_blend_wrc ? sweet_blend_wrc : 8);
+#else
+            cfg.properties.work_register_count =
+               MAX2(fs->info.work_reg_count, 8);
+#endif"""),
+])

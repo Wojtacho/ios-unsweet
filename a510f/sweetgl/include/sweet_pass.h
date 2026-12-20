@@ -85,5 +85,6 @@ struct sweet_draw_fs {
 };
 extern struct sweet_draw_fs sweet_draw_fs;
 extern uint32_t sweet_blend_n, sweet_blend_dropped;
+extern __thread unsigned sweet_blend_wrc;  /* round 126: work registers of the draw's blend shaders */
 
 #endif

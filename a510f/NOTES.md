@@ -2335,3 +2335,37 @@ the GPU side together. Each round measures before the next change.
   sink load_output / hoist independent texture fetches above it. Others:
   pass splits (~5 ms each), no CRC on imported screen surfaces, 4
   redundant opaque full-screen fills per frame (~2 ms).
+
+### Round 125 RESULT (sweetgl run 50521488020, kernel r123; rerun 2026-12-20)
+
+- The first run never happened: the PC's gh token had expired (artifact
+  download 401). Rerun after `gh auth login`.
+- Swipe frames 17.2 / 16.9 / 16.7 fps (diagnostic: profiler sessions on).
+- A one-draw screen pass costs ~5.5 ms preloaded and ~3.5 ms without
+  preload; a draw's own cost is DRAWGPU minus that (tools: drawjoin.py /
+  sess.py in the session scratchpad, not kept).
+- One swipe frame's first screen pass (~28 ms in r123) adds up as: four
+  opaque full-screen fills (prog 3) ~2 ms, wallpaper (prog 15) ~2.1 ms,
+  noise overlay ~0.3 ms, three big GPU-shadow layers drawn twice each
+  (prog 5 + prog 30; 1326x1160 at 1080x867 is minified, 4.8 ns/px;
+  1271x1823 and 1326x1326 ~1.7-2 ns/px) ~11 ms, the large widget from the
+  1194x1164 target ~2 ms, the dock (prog 19: darkenSourceOver by
+  framebuffer fetch + noise, 1080x261) ~7 ms = ~25 ns/px, store ~3.3 ms.
+- Framebuffer-fetch programs (labels prog 53, dock prog 19, small 96x96 /
+  33x36 ones) cost 16-25 ns/px; plain texture draws 2-5 ns/px. All CA
+  fragment shaders are tiny (7-44 instructions, 2-4 work registers, full
+  thread count, no spills), so shader length is not the problem.
+- The 1194x1164 blur target's source-atop draw (prog 17, `vec4(t0.rgb, 1.)`
+  so Sa = 1: result = S * Da) needs a blend shader on Midgard (Mesa refuses
+  DST_ALPHA as a source factor on arch < 6): ~3.5 ms in a real pass, ~7 ms
+  profiled. Blend-shader draws also forced >= 8 work registers.
+
+### Round 126 (sweetgl only, kernel r123)
+
+- Midgard compiler (mesa-fixup.py): in each block, work that does not
+  depend on a framebuffer read (load_output) moves in front of the first
+  read, and the tile buffer wait is emitted alone in a block just before
+  that read instead of at the very start of the shader.
+- Blend-shader draws: work register count = max(fragment shader, blend
+  shader) instead of max(fragment shader, 8).
+- Expect: prog 53 / prog 19 ns/px down, prog 17 cheaper; same image.
