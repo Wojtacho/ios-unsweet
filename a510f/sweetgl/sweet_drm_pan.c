@@ -169,6 +169,103 @@ draws_q(uint32_t d)
 	return d < 4 ? 0 : d < 16 ? 1 : d < 64 ? 2 : 3;
 }
 
+/*
+ * Round 135: the passes of one frame (up to the screen's flush: a 1080x1920
+ * pass ended by "Gallium flush"); a frame with over 60 ms of fragment jobs
+ * (a swipe frame has ~23) is logged by target: "sweetgl: SPIKE". The frames
+ * that brought the widgets back took 150-240 ms of GPU in ~100 jobs.
+ */
+#define SP_N 96
+static struct {
+	uint32_t n, logged;
+	uint64_t us;
+	struct { uint16_t w, h; uint32_t draws, us; const char *why; uint16_t rw, rh; } p[SP_N];
+} spk;
+
+/* lock held */
+static void
+spike_add(const struct sweet_pass_cur *c, uint32_t us)
+{
+	if (spk.n < SP_N) {
+		spk.p[spk.n].w = c->w;
+		spk.p[spk.n].h = c->h;
+		spk.p[spk.n].draws = c->draws;
+		spk.p[spk.n].us = us;
+		spk.p[spk.n].why = c->why;
+		spk.p[spk.n].rw = c->rw;
+		spk.p[spk.n].rh = c->rh;
+	}
+	spk.n++;
+	spk.us += us;
+	if (!(c->w == 1080 && c->h == 1920 && c->why != NULL && strcmp(c->why, "Gallium flush") == 0) && spk.n < 400) {
+		return;
+	}
+	if (spk.us >= 60000 && spk.logged < 120) {
+		spk.logged++;
+		/* by target size: passes, ms, draws; the biggest 10 */
+		struct { uint16_t w, h; uint32_t n, draws; uint64_t us; } g[24];
+		int ng = 0;
+		uint32_t m = spk.n < SP_N ? spk.n : SP_N;
+		for (uint32_t i = 0; i < m; i++) {
+			int k;
+			for (k = 0; k < ng; k++) {
+				if (g[k].w == spk.p[i].w && g[k].h == spk.p[i].h) {
+					break;
+				}
+			}
+			if (k == ng) {
+				if (ng == 24) {
+					continue;
+				}
+				g[ng].w = spk.p[i].w;
+				g[ng].h = spk.p[i].h;
+				g[ng].n = g[ng].draws = 0;
+				g[ng].us = 0;
+				ng++;
+			}
+			g[k].n++;
+			g[k].draws += spk.p[i].draws;
+			g[k].us += spk.p[i].us;
+		}
+		char line[640];
+		int o = snprintf(line, sizeof(line), "sweetgl: SPIKE frame: %llu ms of fragment jobs in %u passes:",
+		    (unsigned long long)(spk.us / 1000), spk.n);
+		for (int r = 0; r < 10 && o < (int)sizeof(line) - 48; r++) {
+			int b = -1;
+			for (int k = 0; k < ng; k++) {
+				if (g[k].n != 0 && (b < 0 || g[k].us > g[b].us)) {
+					b = k;
+				}
+			}
+			if (b < 0) {
+				break;
+			}
+			o += snprintf(line + o, sizeof(line) - (size_t)o, " %ux%u x%u %llu ms (%u draws);", g[b].w, g[b].h, g[b].n,
+			    (unsigned long long)(g[b].us / 1000), g[b].draws);
+			g[b].n = 0;
+		}
+		sweet_drm_log("%s", line);
+		/* and the 8 most expensive passes on their own, with why they ended */
+		for (int r = 0; r < 8; r++) {
+			int b = -1;
+			for (uint32_t i = 0; i < m; i++) {
+				if (spk.p[i].us != 0 && (b < 0 || spk.p[i].us > spk.p[b].us)) {
+					b = (int)i;
+				}
+			}
+			if (b < 0 || spk.p[b].us < 2000) {
+				break;
+			}
+			sweet_drm_log("sweetgl: SPIKE   pass %d: %ux%u %u draws %u us, ended: %s%s%.0u%s%.0u", b, spk.p[b].w, spk.p[b].h,
+			    spk.p[b].draws, spk.p[b].us, spk.p[b].why ? spk.p[b].why : "?", spk.p[b].rw ? " by " : "",
+			    spk.p[b].rw, spk.p[b].rw ? "x" : "", spk.p[b].rh);
+			spk.p[b].us = 0;
+		}
+	}
+	spk.n = 0;
+	spk.us = 0;
+}
+
 /* lock held */
 static void
 pq_harvest(void)
@@ -178,7 +275,9 @@ pq_harvest(void)
 	}
 	uint64_t done = qpage->done;
 	__asm__ volatile ("dmb ish" : : : "memory");
-	for (uint32_t i = 0; i < PQ_N; i++) {
+	/* round 135: oldest first (pq_head is the next slot written), so a frame's passes come in order */
+	for (uint32_t k = 0; k < PQ_N; k++) {
+		uint32_t i = (pq_head + k) % PQ_N;
 		if (pq[i].seq == 0 || pq[i].seq > done) {
 			continue;
 		}
@@ -189,6 +288,7 @@ pq_harvest(void)
 		}
 		uint32_t us = qpage->job_us[pq[i].seq % QPAGE_JOBS];
 		const struct sweet_pass_cur *c = &pq[i].c;
+		spike_add(c, us);
 		if (c->tag != 0) {
 			/* round 124: one profiled draw's own pass */
 			sweet_drm_log("sweetgl: DRAWGPU %u#%u: %u us (%ux%u pre %u clr %u ext %u%% draws %u)",

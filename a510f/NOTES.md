@@ -2562,3 +2562,17 @@ the GPU side together. Each round measures before the next change.
   a510fsbsql=1 (round 94 SQLite diagnostic, sweetgl in SpringBoard) off:
   the line was at 607 of 608 bytes.
 - Expect: ~8-10 ms less GPU a frame; same image.
+
+## Round 134 RESULT
+
+- Swipe 19.2 / 19.6 / 18.7 fps: no gain. FBMEM read memory for only ~4 % of the fetch pixels: "first" 1145 of 1869 fallbacks. The 4 target records were never reused; CA makes new offscreen textures (and the screen's) all the time, so after boot no live target had a record. The host test had the targets fixed, so it did not show it.
+- GPU per frame in the swipe phase ~23 ms (4992 ms of fragment jobs over 213 frames, 11.1 s): 1080x1920 ~17 ms, 1194x1163 (widget image) ~4.5 ms.
+- Spikes: swiping back to page 1 (Notes + Batteries widgets) gave a 174 ms frame: 153 ms GPU in 101 jobs plus 68 ms in BO_NEW (29 buffers). A swipe up gave four ~240 ms frames (~235 ms GPU, ~100 jobs each).
+- The kernel's buffer pool hit 0 of 121 BO_NEW per 10 s: its low-memory mode (1 s, 16 MB) was picked by the free list < 96 MB, and iOS keeps it at ~46 MB with ~1.2 GB available. ~300 ms of allocation per 10 s.
+
+## Round 135
+
+- eagl.c (adapt.py): 16 records, least recently used replaced (fm_rec_new). Host test: 40 short-lived targets, then a new screen texture: r134 code 0 px from memory afterwards, r135 back in one frame, 0 errors.
+- 0150: the pool's low mode by jetsam's available pages (< 448 MB) or the free list (< 16 MB); normal mode 6 s, 64 MB.
+- sweet_drm_pan.c: "sweetgl: SPIKE" for every frame with over 60 ms of fragment jobs: GPU ms by target size and the 8 costliest passes (frames end at the 1080x1920 "Gallium flush" pass). Measures what the widget spike is made of before anything is built for it.
+- 0149: "A510F PROFALL" lines, every backboardd PC per 256 bytes; twrp-write/prof_libs.py sums them per library.

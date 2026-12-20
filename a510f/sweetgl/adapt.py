@@ -5422,16 +5422,18 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
  * eagl.c's draws in its open batch (uid, Mesa's draw count after the last
  * one); many: the batch has draws eagl.c did not see, or too many boxes.
  */
-#define FM_RECS 4
+#define FM_RECS 16             /* round 135: was 4, never reused: 1145 of 1869 draws fell back as "first" */
 #define FM_BOX 96
 static struct fm_rec {
 	const void *rt;
+	uint64_t used;          /* round 135: least recently used goes first */
 	uint64_t uid;
 	uint32_t n;
 	int many, nbox;
 	GLint box[FM_BOX][4];   /* x0, y0, x1, y1 */
 } fm_recs[FM_RECS];
 static unsigned fm_nrec;
+static uint64_t fm_clock;
 static bool fm_off;             /* a memory-read draw went to another resource than probed: off for good */
 static GLuint fm_sampler;
 static struct {
@@ -5446,10 +5448,35 @@ fm_rec_of(const void *rt)
 {
 	for (unsigned i = 0; rt != NULL && i < fm_nrec; i++) {
 		if (fm_recs[i].rt == rt) {
+			fm_recs[i].used = ++fm_clock;
 			return &fm_recs[i];
 		}
 	}
 	return NULL;
+}
+
+/*
+ * Round 135: a record for a render target that a framebuffer-fetch draw
+ * found none for: a free one, else the least recently used (CA makes new
+ * offscreen textures all the time; a dead target's record would stay).
+ * Its first batch counts as "many" unless the draw was the batch's first.
+ */
+static void
+fm_rec_new(const void *rt)
+{
+	unsigned k = 0;
+	if (fm_nrec < FM_RECS) {
+		k = fm_nrec++;
+	} else {
+		for (unsigned i = 1; i < FM_RECS; i++) {
+			if (fm_recs[i].used < fm_recs[k].used) {
+				k = i;
+			}
+		}
+	}
+	memset(&fm_recs[k], 0, sizeof(fm_recs[0]));
+	fm_recs[k].rt = rt;
+	fm_recs[k].used = ++fm_clock;
 }
 
 /* the pixels the current draw can touch: the viewport within the scissor (the hardware scissor) */
@@ -5653,10 +5680,9 @@ fm_draw(GLenum mode, GLint first, GLsizei count, GLenum itype, const void *indic
 		fm_st.tile++;
 		fm_st.why[why]++;
 		fm_st.px_tile += (uint64_t)(area > 0 ? area : 0);
-		if (why == 3 && sweet_draw_seq != seq0 && sweet_draw_rt == rt && fm_nrec < FM_RECS) {
+		if (why == 3 && sweet_draw_seq != seq0 && sweet_draw_rt == rt) {
 			/* draws on this texture land in its resource: follow its batches from now on */
-			memset(&fm_recs[fm_nrec], 0, sizeof(fm_recs[0]));
-			fm_recs[fm_nrec++].rt = rt;
+			fm_rec_new(rt);
 		}
 		fm_note(seq0, B);
 		fm_tell();
