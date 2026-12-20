@@ -1,7 +1,7 @@
 diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
 --- a/osfmk/arm64/a510f_prof.c
 +++ b/osfmk/arm64/a510f_prof.c
-@@ -224,6 +224,147 @@
+@@ -224,6 +224,160 @@
  	return found;
  }
  
@@ -26,6 +26,19 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
 +static task_t off_task;
 +static const char *const off_role[2] = {"display", "render"};
 +static const char *const off_cls[3] = {"running", "waiting for a CPU", "blocked"};
++
++/* substring test (the kernel's string.h has no substring search) */
++static bool
++off_has(const char *s, const char *sub)
++{
++	size_t n = strlen(sub);
++	for (; *s != 0; s++) {
++		if (strncmp(s, sub, n) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
 +
 +static bool
 +off_user_u64(pmap_t pm, uint64_t va, uint64_t *out)
@@ -60,7 +73,7 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
 +		}
 +		bsd_getthreadname(ut, nm);
 +		nm[63] = 0;
-+		int role = strstr(nm, "coreanimation.disp") != NULL ? 0 : strstr(nm, "coreanimation.render") != NULL ? 1 : -1;
++		int role = off_has(nm, "coreanimation.disp") ? 0 : off_has(nm, "coreanimation.render") ? 1 : -1;
 +		if (role < 0) {
 +			continue;
 +		}
@@ -149,7 +162,7 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
  static void
  prof_report(void)
  {
-@@ -282,6 +423,7 @@
+@@ -282,6 +436,7 @@
  			    kind == 0 ? 'U' : 'S', pc, start, pc - start, off);
  		}
  	}
@@ -157,7 +170,7 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
  	/*
  	 * Round 135: every backboardd user PC (leaf, or the call site of a
  	 * syscall) beyond the top 80, summed per 256-byte granule, 12 a line:
-@@ -427,6 +569,7 @@
+@@ -427,6 +582,7 @@
  	end += abs;
  	int ncpu = ml_get_max_cpu_number() + 1;
  	printf("A510F PROF: sampling %d CPUs for %d s\n", ncpu, prof_seconds);
@@ -165,7 +178,7 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
  	prof_on = 1;
  	while (mach_absolute_time() < end) {
  		int me = cpu_number();
-@@ -436,6 +579,7 @@
+@@ -436,6 +592,7 @@
  			}
  		}
  		prof_ticks++;
@@ -173,7 +186,7 @@ diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
  		assert_wait_timeout((event_t)&prof_ticks, THREAD_UNINT, 1000, NSEC_PER_USEC);
  		thread_block(THREAD_CONTINUE_NULL);
  	}
-@@ -443,6 +587,10 @@
+@@ -443,6 +600,10 @@
  	assert_wait_timeout((event_t)&prof_ticks, THREAD_UNINT, 20, NSEC_PER_MSEC);
  	thread_block(THREAD_CONTINUE_NULL);
  	prof_report();
