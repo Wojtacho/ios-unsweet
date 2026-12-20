@@ -263,6 +263,40 @@ __thread unsigned sweet_blend_wrc;                          /* round 126 */
 struct sweet_cover sweet_cover;                         /* round 113: eagl.c -> Mesa */
 uint32_t sweet_nopreload_n;
 uint32_t sweet_dead_draws;                                  /* round 127 */
+struct sweet_live_row sweet_live[SWEET_LIVE_ROWS];          /* round 134 */
+uint64_t sweet_live_uid;
+uint32_t sweet_live_lost;
+__thread uint32_t sweet_draw_seq;
+__thread uint64_t sweet_draw_uid;
+__thread uint32_t sweet_draw_n;
+__thread const void *sweet_draw_rt;
+
+int
+sweet_live_probe(const void *rt, uint64_t uid, uint32_t draws)
+{
+	if (rt == NULL || __atomic_load_n(&sweet_live_lost, __ATOMIC_RELAXED) != 0) {
+		return -1;
+	}
+	int found = 0;
+	for (int i = 0; i < SWEET_LIVE_ROWS; i++) {
+		struct sweet_live_row *r = &sweet_live[i];
+		uint64_t u = __atomic_load_n(&r->uid, __ATOMIC_ACQUIRE);
+		if (u == 0 || r->rt != rt) {
+			continue;
+		}
+		if (u != uid) {
+			return -2;
+		}
+		if (r->draws != draws) {
+			return -3;
+		}
+		if (r->clear != 0) {
+			return -4;
+		}
+		found = 1;
+	}
+	return found;
+}
 static struct rusage win_ru;
 
 static uint64_t

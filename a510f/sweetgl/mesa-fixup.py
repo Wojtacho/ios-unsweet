@@ -686,3 +686,144 @@ sweet_kill_covered(struct panfrost_batch *batch)
 #endif
    batch->draw_count++;"""),
 ])
+
+# Round 134 (speed): open batches for eagl.c's framebuffer-fetch draws that
+# read the target's memory (include/sweet_pass.h). Round 133: the label
+# shadows (prog 42, ~0.45 ms each, ~11 a frame) and the status bar gradient
+# (prog 19, ~6.4 ms) are framebuffer-fetch "darken" draws at ~20 ns/px
+# against 2-5 ns/px for a texture read; Midgard's tile-buffer read itself is
+# the cost (round 126 moved the wait: no change). Each batch gets a uid and
+# a row in sweet_live from init to cleanup with its render target, draw
+# count and whether color 0 is cleared; each draw leaves the thread's last
+# batch, count and target in sweet_draw_*. sweet_tex_resource() gives the
+# resource of a GL texture so eagl.c can ask about the batch of the texture
+# it is about to read.
+edit('src/gallium/drivers/panfrost/pan_job.h', [
+    ("""   bool sweet_unkillable;""",
+     """   bool sweet_unkillable;
+
+   /* A510F round 134: row in sweet_live + 1 (0: none), and the batch's uid */
+   unsigned sweet_row;
+   uint64_t sweet_uid;"""),
+])
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""static int
+panfrost_batch_init(struct panfrost_context *ctx,""",
+     """#ifdef __APPLE__
+#include "sweet_pass.h"
+
+/* round 134: a row in sweet_live for this new batch */
+static void
+sweet_live_open(struct panfrost_batch *batch)
+{
+   const void *rt = batch->key.nr_cbufs > 0 ? (const void *)batch->key.cbufs[0].texture : NULL;
+   batch->sweet_uid = __atomic_add_fetch(&sweet_live_uid, 1, __ATOMIC_RELAXED);
+   batch->sweet_row = 0;
+   for (unsigned i = 0; i < SWEET_LIVE_ROWS; i++) {
+      struct sweet_live_row *r = &sweet_live[i];
+      uint64_t free_uid = 0;
+      if (__atomic_load_n(&r->uid, __ATOMIC_RELAXED) == 0 &&
+          __atomic_compare_exchange_n(&r->uid, &free_uid, batch->sweet_uid, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED)) {
+         r->rt = rt;
+         r->draws = 0;
+         r->clear = 0;
+         batch->sweet_row = i + 1;
+         return;
+      }
+   }
+   __atomic_add_fetch(&sweet_live_lost, 1, __ATOMIC_RELAXED);
+}
+
+static void
+sweet_live_close(struct panfrost_batch *batch)
+{
+   if (batch->sweet_row) {
+      struct sweet_live_row *r = &sweet_live[batch->sweet_row - 1];
+      r->rt = NULL;
+      __atomic_store_n(&r->uid, 0, __ATOMIC_RELEASE);
+      batch->sweet_row = 0;
+   }
+}
+#endif
+
+static int
+panfrost_batch_init(struct panfrost_context *ctx,"""),
+    ("""   util_copy_framebuffer_state(&batch->key, key);""",
+     """   util_copy_framebuffer_state(&batch->key, key);
+#ifdef __APPLE__
+   sweet_live_open(batch);
+#endif"""),
+    ("""   assert(batch->seqnum);
+
+   if (ctx->batch == batch)
+      ctx->batch = NULL;""",
+     """   assert(batch->seqnum);
+#ifdef __APPLE__
+   sweet_live_close(batch);
+#endif
+
+   if (ctx->batch == batch)
+      ctx->batch = NULL;"""),
+    ("""   batch->clear |= buffers;
+   batch->resolve |= buffers;""",
+     """   batch->clear |= buffers;
+   batch->resolve |= buffers;
+#ifdef __APPLE__
+   if (batch->sweet_row && (buffers & PIPE_CLEAR_COLOR0))
+      sweet_live[batch->sweet_row - 1].clear = 1;
+#endif"""),
+])
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""   batch->draw_count++;
+}
+
+static bool
+panfrost_compatible_batch_state""",
+     """   batch->draw_count++;
+#ifdef __APPLE__
+   sweet_draw_seq++;
+   sweet_draw_uid = batch->sweet_uid;
+   sweet_draw_n = batch->draw_count;
+   sweet_draw_rt = batch->key.nr_cbufs > 0 ? (const void *)batch->key.cbufs[0].texture : NULL;
+   if (batch->sweet_row)
+      sweet_live[batch->sweet_row - 1].draws = batch->draw_count;
+#endif
+}
+
+static bool
+panfrost_compatible_batch_state"""),
+    ("""   JOBX(launch_draw_indirect)(batch, &tmp_info, drawid_offset, indirect);
+   batch->draw_count++;""",
+     """   JOBX(launch_draw_indirect)(batch, &tmp_info, drawid_offset, indirect);
+   batch->draw_count++;
+#ifdef __APPLE__
+   sweet_draw_seq++;
+   sweet_draw_uid = batch->sweet_uid;
+   sweet_draw_n = batch->draw_count;
+   sweet_draw_rt = batch->key.nr_cbufs > 0 ? (const void *)batch->key.cbufs[0].texture : NULL;
+   if (batch->sweet_row)
+      sweet_live[batch->sweet_row - 1].draws = batch->draw_count;
+#endif"""),
+])
+edit('src/mesa/main/texobj.c', [
+    ("""                           "glTexturePageCommitmentEXT");
+}""",
+     """                           "glTexturePageCommitmentEXT");
+}
+
+#ifdef __APPLE__
+/* A510F round 134 (sweet_pass.h): the resource of texture tex in the current context */
+void *sweet_tex_resource(unsigned tex);
+
+void *
+sweet_tex_resource(unsigned tex)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   if (ctx == NULL || tex == 0)
+      return NULL;
+   struct gl_texture_object *t = _mesa_lookup_texture(ctx, tex);
+   return t != NULL ? (void *)t->pt : NULL;
+}
+#endif"""),
+])

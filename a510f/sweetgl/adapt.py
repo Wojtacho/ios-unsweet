@@ -5162,3 +5162,595 @@ edit('eagl.c', [
 			pfx.nprobe = pfx.nprobe > 16 ? 16 : pfx.nprobe;
 		}"""),
 ])
+
+# Round 134 (speed): framebuffer-fetch draws that read memory. Round 133
+# (DRAWPROF/DRAWGPU, a one-draw pass costs ~5.8 ms): the status bar gradient
+# (prog 19, 1080x261) costs ~6.4 ms and each icon label's shadow (prog 42,
+# ~230x117) ~0.45 ms, ~11 a frame: CA's darken blends read the destination
+# with gl_LastFragData, and a Midgard tile-buffer read costs ~20 ns/px
+# against 2-5 for a texture read (round 126 moved the wait: no change).
+# A pixel that no earlier draw of the open batch touched still holds in
+# memory what the pass preloads into the tile buffer (a tile is written back
+# only after all of its fragments ran; Mesa's own preload reads the target
+# the same way). So: each fetch program gets a variant whose
+# gl_LastFragData[0] is texture2D(target, gl_FragCoord.xy / size) (the old
+# emulation's rewrite, NEAREST sampler on unit 15), linked with the same
+# vertex shader and attribute locations, uniforms copied before each use.
+# eagl.c keeps the boxes (viewport within the scissor: the hardware scissor)
+# of its draws per open batch on each target; Mesa (mesa-fixup.py) says
+# which batch is open on the target and how many draws it has, so draws
+# eagl.c did not see send the draw to the tile buffer. A draw whose box
+# meets earlier draws is split by scissor: the overlap keeps the tile-buffer
+# read, the rest reads memory. Same image. SWEETGL_FBMEM=0: off.
+edit('eagl.c', [
+    ("""/*
+ * Texture functions CA's GL renderer has no tex_fragment_shaders entry for""",
+     """/* round 134 (adapt.py): sources of the framebuffer-fetch fragment shaders, for their memory-read variants */
+#define FM_SRC 256
+static struct { GLuint shader; char *src; } fm_src[FM_SRC];
+static int fm_nsrc;
+
+static void
+fm_keep_src(GLuint shader, const char *src)
+{
+	int i;
+	bool fetch = strstr(src, "gl_LastFragData") != NULL;
+	for (i = 0; i < fm_nsrc; i++) {
+		if (fm_src[i].shader == shader) {
+			break;
+		}
+	}
+	if (i == fm_nsrc) {
+		if (!fetch || fm_nsrc == FM_SRC) {
+			return;
+		}
+		fm_nsrc++;
+		fm_src[i].shader = shader;
+		fm_src[i].src = NULL;
+	}
+	free(fm_src[i].src);
+	fm_src[i].src = fetch ? strdup(src) : NULL;
+}
+
+static const char *
+fm_src_of(GLuint shader)
+{
+	for (int i = 0; i < fm_nsrc; i++) {
+		if (fm_src[i].shader == shader) {
+			return fm_src[i].src;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Texture functions CA's GL renderer has no tex_fragment_shaders entry for"""),
+    ("""	const GLchar *one = src;
+	glShaderSource(H(shader), 1, &one, NULL);
+	free(src);
+}""", """	fm_keep_src(H(shader), src);
+	const GLchar *one = src;
+	glShaderSource(H(shader), 1, &one, NULL);
+	free(src);
+}"""),
+    ("""/* before a draw of an fbfetch program: the framebuffer's texture on FBFETCH_UNIT, flushed */""",
+     """/*
+ * Round 134 (adapt.py): the memory-read variant of a native framebuffer-fetch
+ * program: its fragment shader with gl_LastFragData[0] read from sgl_fb (the
+ * target's texture on FBFETCH_UNIT), the same vertex shader and attribute
+ * locations; uni: CA's uniforms (and eagl.c's) to copy before a draw.
+ */
+#define FM_UNI 32
+struct fm_prog {
+	GLuint var;
+	GLint fb_loc, scale_loc;
+	int nuni;
+	struct { GLenum type; GLint from, to; } uni[FM_UNI];
+};
+static struct fm_prog *fm_progs[PROG_MAX];
+static int fm_nvar;
+
+static int
+fm_enabled(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("SWEETGL_FBMEM");
+		on = !(e != NULL && e[0] == '0');
+		sweet_drm_log("sweetgl: FBMEM framebuffer-fetch draws from memory where the batch did not touch them: %s",
+		    on ? "on" : "off");
+	}
+	return on;
+}
+
+static bool
+fm_type_ok(GLenum t)
+{
+	switch (t) {
+	case GL_FLOAT: case GL_FLOAT_VEC2: case GL_FLOAT_VEC3: case GL_FLOAT_VEC4:
+	case GL_FLOAT_MAT2: case GL_FLOAT_MAT3: case GL_FLOAT_MAT4:
+	case GL_INT: case GL_INT_VEC2: case GL_INT_VEC3: case GL_INT_VEC4:
+	case GL_BOOL: case GL_BOOL_VEC2: case GL_BOOL_VEC3: case GL_BOOL_VEC4:
+	case GL_SAMPLER_2D: case GL_SAMPLER_CUBE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void
+fm_link(GLuint prog)
+{
+	static unsigned told;
+	if (prog == 0 || prog >= PROG_MAX) {
+		return;
+	}
+	struct fm_prog *f = fm_progs[prog];
+	if (f != NULL && f->var != 0) {
+		glDeleteProgram(f->var);
+		f->var = 0;
+		fm_nvar--;
+	}
+	if (!sgl_native_fbfetch() || fbfetch_sampler[prog] != 0) {
+		return;
+	}
+	GLuint sh[8] = {0}, vs = 0;
+	GLsizei n = 0;
+	const char *fsrc = NULL;
+	int nfs = 0, nvs = 0;
+	glGetAttachedShaders(prog, 8, &n, sh);
+	for (GLsizei i = 0; i < n; i++) {
+		GLint t = 0;
+		glGetShaderiv(sh[i], GL_SHADER_TYPE, &t);
+		if (t == GL_FRAGMENT_SHADER) {
+			fsrc = fm_src_of(sh[i]);
+			nfs++;
+		} else if (t == GL_VERTEX_SHADER) {
+			vs = sh[i];
+			nvs++;
+		}
+	}
+	if (fsrc == NULL || nfs != 1 || nvs != 1 || !fm_enabled()) {
+		return;
+	}
+	char *s = fbfetch_rewrite(strdup(fsrc));
+	GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+	const GLchar *one = s;
+	glShaderSource(fs, 1, &one, NULL);
+	free(s);
+	glCompileShader(fs);
+	GLint ok = 0;
+	glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		if (told++ < 16) {
+			sweet_drm_log("sweetgl: FBMEM prog %u: no variant (fragment shader does not compile)", prog);
+		}
+		glDeleteShader(fs);
+		return;
+	}
+	GLuint v = glCreateProgram();
+	glAttachShader(v, vs);
+	glAttachShader(v, fs);
+	GLint na = 0;
+	glGetProgramiv(prog, GL_ACTIVE_ATTRIBUTES, &na);
+	for (GLint a = 0; a < na; a++) {
+		char name[96];
+		GLint size = 0;
+		GLenum type = 0;
+		name[0] = 0;
+		glGetActiveAttrib(prog, (GLuint)a, sizeof(name), NULL, &size, &type, name);
+		GLint loc = glGetAttribLocation(prog, name);
+		if (loc >= 0) {
+			glBindAttribLocation(v, (GLuint)loc, name);
+		}
+	}
+	glLinkProgram(v);
+	glDetachShader(v, vs);
+	glDetachShader(v, fs);
+	glDeleteShader(fs);
+	glGetProgramiv(v, GL_LINK_STATUS, &ok);
+	if (f == NULL) {
+		f = fm_progs[prog] = calloc(1, sizeof(*f));
+	}
+	f->nuni = 0;
+	const char *why = ok ? NULL : "link";
+	GLint nu = 0;
+	glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &nu);
+	for (GLint u = 0; u < nu && why == NULL; u++) {
+		char name[96];
+		GLint size = 0;
+		GLenum type = 0;
+		name[0] = 0;
+		glGetActiveUniform(prog, (GLuint)u, sizeof(name) - 16, NULL, &size, &type, name);
+		if (!fm_type_ok(type)) {
+			why = "uniform type";
+			break;
+		}
+		char *br = strstr(name, "[0]");
+		if (br != NULL) {
+			*br = 0;
+		}
+		for (GLint k = 0; k < size && why == NULL; k++) {
+			char nm[112];
+			if (br != NULL || size > 1) {
+				snprintf(nm, sizeof(nm), "%s[%d]", name, (int)k);
+			} else {
+				snprintf(nm, sizeof(nm), "%s", name);
+			}
+			GLint from = glGetUniformLocation(prog, nm), to = glGetUniformLocation(v, nm);
+			if (from < 0 || to < 0) {
+				continue;
+			}
+			if (f->nuni == FM_UNI) {
+				why = "too many uniforms";
+				break;
+			}
+			f->uni[f->nuni].type = type;
+			f->uni[f->nuni].from = from;
+			f->uni[f->nuni].to = to;
+			f->nuni++;
+		}
+	}
+	f->fb_loc = ok ? glGetUniformLocation(v, "sgl_fb") : -1;
+	f->scale_loc = ok ? glGetUniformLocation(v, "sgl_fb_scale") : -1;
+	if (why == NULL && (f->fb_loc < 0 || f->scale_loc < 0)) {
+		why = "no sgl_fb";
+	}
+	if (why != NULL) {
+		if (told++ < 16) {
+			sweet_drm_log("sweetgl: FBMEM prog %u: no variant (%s)", prog, why);
+		}
+		glDeleteProgram(v);
+		return;
+	}
+	f->var = v;
+	fm_nvar++;
+	if (told++ < 32) {
+		sweet_drm_log("sweetgl: FBMEM prog %u: memory-read variant %u, %d uniforms copied", prog, v, f->nuni);
+	}
+}
+
+/* before a draw of an fbfetch program: the framebuffer's texture on FBFETCH_UNIT, flushed */"""),
+    ("""		rect_link(H(program));
+		fbfetch_link(H(program));""", """		rect_link(H(program));
+		fbfetch_link(H(program));
+		fm_link(H(program));"""),
+    ("""void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
+{""", """/*
+ * Round 134 (adapt.py): per render target (Mesa's resource), the boxes of
+ * eagl.c's draws in its open batch (uid, Mesa's draw count after the last
+ * one); many: the batch has draws eagl.c did not see, or too many boxes.
+ */
+#define FM_RECS 4
+#define FM_BOX 96
+static struct fm_rec {
+	const void *rt;
+	uint64_t uid;
+	uint32_t n;
+	int many, nbox;
+	GLint box[FM_BOX][4];   /* x0, y0, x1, y1 */
+} fm_recs[FM_RECS];
+static unsigned fm_nrec;
+static bool fm_off;             /* a memory-read draw went to another resource than probed: off for good */
+static GLuint fm_sampler;
+static struct {
+	unsigned whole, split, tile, why[12], logged;
+	uint64_t px_mem, px_tile;
+} fm_st;
+static const char *const fm_why[12] = {"", "not a texture", "swizzled", "first", "untracked", "other batch",
+    "unseen draws", "cleared", "many", "overlap", "empty", "?"};
+
+static struct fm_rec *
+fm_rec_of(const void *rt)
+{
+	for (unsigned i = 0; rt != NULL && i < fm_nrec; i++) {
+		if (fm_recs[i].rt == rt) {
+			return &fm_recs[i];
+		}
+	}
+	return NULL;
+}
+
+/* the pixels the current draw can touch: the viewport within the scissor (the hardware scissor) */
+static void
+fm_draw_box(GLint b[4])
+{
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	b[0] = vp[0];
+	b[1] = vp[1];
+	b[2] = vp[0] + vp[2];
+	b[3] = vp[1] + vp[3];
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		GLint sc[4] = {0};
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		b[0] = sc[0] > b[0] ? sc[0] : b[0];
+		b[1] = sc[1] > b[1] ? sc[1] : b[1];
+		b[2] = sc[0] + sc[2] < b[2] ? sc[0] + sc[2] : b[2];
+		b[3] = sc[1] + sc[3] < b[3] ? sc[1] + sc[3] : b[3];
+	}
+	b[2] = b[2] < b[0] ? b[0] : b[2];
+	b[3] = b[3] < b[1] ? b[1] : b[3];
+}
+
+/* after a draw (seq0: Mesa's draw sequence before it): its box into its target's record */
+static void
+fm_note(uint32_t seq0, const GLint *box)
+{
+	uint32_t delta = sweet_draw_seq - seq0;
+	if (delta == 0) {
+		return;
+	}
+	struct fm_rec *r = fm_rec_of(sweet_draw_rt);
+	if (r == NULL) {
+		return;
+	}
+	if (r->uid != sweet_draw_uid) {
+		r->uid = sweet_draw_uid;
+		r->n = 0;
+		r->nbox = 0;
+		r->many = 0;
+	}
+	if (sweet_draw_n != r->n + delta) {
+		r->many = 1;
+	}
+	r->n = sweet_draw_n;
+	if (r->many) {
+		return;
+	}
+	if (r->nbox == FM_BOX) {
+		r->many = 1;
+		return;
+	}
+	GLint b[4];
+	if (box != NULL) {
+		memcpy(b, box, sizeof(b));
+	} else {
+		fm_draw_box(b);
+	}
+	memcpy(r->box[r->nbox++], b, sizeof(b));
+}
+
+static void
+fm_tell(void)
+{
+	static time_t next;
+	if ((fm_st.whole + fm_st.split + fm_st.tile) % 32 != 0) {
+		return;
+	}
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	if (ts.tv_sec < next) {
+		return;
+	}
+	next = ts.tv_sec + 10;
+	char why[256];
+	int k = 0;
+	for (int i = 1; i < 12; i++) {
+		if (fm_st.why[i] != 0 && k < (int)sizeof(why) - 32) {
+			k += snprintf(why + k, sizeof(why) - (size_t)k, " %s %u", fm_why[i], fm_st.why[i]);
+		}
+	}
+	why[k] = 0;
+	sweet_drm_log("sweetgl: FBMEM %u draws from memory + %u split, %u tile buffer (%s); kpx memory %llu, tile buffer %llu",
+	    fm_st.whole, fm_st.split, fm_st.tile, k ? why + 1 : "-", (unsigned long long)(fm_st.px_mem / 1000),
+	    (unsigned long long)(fm_st.px_tile / 1000));
+	unsigned logged = fm_st.logged;
+	memset(&fm_st, 0, sizeof(fm_st));
+	fm_st.logged = logged;
+}
+
+/* a CA draw: framebuffer-fetch programs read memory where the open batch did not touch the box */
+static void
+fm_draw(GLenum mode, GLint first, GLsizei count, GLenum itype, const void *indices, bool elems)
+{
+#define FM_DRAW() (elems ? glDrawElements(mode, count, itype, indices) : glDrawArrays(mode, first, count))
+	uint32_t seq0 = sweet_draw_seq;
+	GLint prog = 0;
+	struct fm_prog *f = NULL;
+	if (fm_nvar > 0 && !fm_off) {
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		f = prog > 0 && prog < PROG_MAX ? fm_progs[prog] : NULL;
+	}
+	if (f == NULL || f->var == 0) {
+		FM_DRAW();
+		if (fm_nrec > 0) {
+			fm_note(seq0, NULL);
+		}
+		return;
+	}
+	int why = 0;
+	GLint fb = 0, at = 0, att = 0, lvl = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	if (fb != 0) {
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+		    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &at);
+		if (at == GL_TEXTURE) {
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &att);
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			    GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &lvl);
+		}
+	}
+	const void *rt = NULL;
+	if (att <= 0 || lvl != 0) {
+		why = 1;
+	} else if (att < TEXSZ_MAX && tex_argb[att]) {
+		why = 2;
+	} else if ((rt = sweet_tex_resource((unsigned)att)) == NULL) {
+		why = 1;
+	}
+	struct fm_rec *r = why == 0 ? fm_rec_of(rt) : NULL;
+	if (why == 0 && r == NULL) {
+		why = 3;
+	}
+	GLint B[4], R[4] = {0}, P[4][4];
+	int np = 0;
+	bool any = false;
+	fm_draw_box(B);
+	long area = (long)(B[2] - B[0]) * (B[3] - B[1]), mem = area;
+	if (why == 0 && area <= 0) {
+		why = 10;
+	}
+	if (why == 0) {
+		int pr = sweet_live_probe(rt, r->uid, r->n);
+		if (pr < 0) {
+			why = pr == -1 ? 4 : pr == -2 ? 5 : pr == -3 ? 6 : pr == -4 ? 7 : 11;
+		} else if (pr == 1 && r->many) {
+			why = 8;
+		} else if (pr == 1) {
+			for (int i = 0; i < r->nbox; i++) {
+				const GLint *e = r->box[i];
+				GLint x0 = B[0] > e[0] ? B[0] : e[0], y0 = B[1] > e[1] ? B[1] : e[1];
+				GLint x1 = B[2] < e[2] ? B[2] : e[2], y1 = B[3] < e[3] ? B[3] : e[3];
+				if (x1 <= x0 || y1 <= y0) {
+					continue;
+				}
+				if (!any) {
+					R[0] = x0;
+					R[1] = y0;
+					R[2] = x1;
+					R[3] = y1;
+					any = true;
+				} else {
+					R[0] = x0 < R[0] ? x0 : R[0];
+					R[1] = y0 < R[1] ? y0 : R[1];
+					R[2] = x1 > R[2] ? x1 : R[2];
+					R[3] = y1 > R[3] ? y1 : R[3];
+				}
+			}
+		}
+	}
+	if (why == 0 && any) {
+		/* below and above the overlap, then left and right of it */
+		if (R[1] > B[1]) {
+			GLint p[4] = {B[0], B[1], B[2], R[1]};
+			memcpy(P[np++], p, sizeof(p));
+		}
+		if (R[3] < B[3]) {
+			GLint p[4] = {B[0], R[3], B[2], B[3]};
+			memcpy(P[np++], p, sizeof(p));
+		}
+		if (R[0] > B[0]) {
+			GLint p[4] = {B[0], R[1], R[0], R[3]};
+			memcpy(P[np++], p, sizeof(p));
+		}
+		if (R[2] < B[2]) {
+			GLint p[4] = {R[2], R[1], B[2], R[3]};
+			memcpy(P[np++], p, sizeof(p));
+		}
+		mem = 0;
+		for (int i = 0; i < np; i++) {
+			mem += (long)(P[i][2] - P[i][0]) * (P[i][3] - P[i][1]);
+		}
+		if (np == 0 || mem * 4 < area) {
+			why = 9;
+		}
+	}
+	if (why != 0) {
+		FM_DRAW();
+		fm_st.tile++;
+		fm_st.why[why]++;
+		fm_st.px_tile += (uint64_t)(area > 0 ? area : 0);
+		if (why == 3 && sweet_draw_seq != seq0 && sweet_draw_rt == rt && fm_nrec < FM_RECS) {
+			/* draws on this texture land in its resource: follow its batches from now on */
+			memset(&fm_recs[fm_nrec], 0, sizeof(fm_recs[0]));
+			fm_recs[fm_nrec++].rt = rt;
+		}
+		fm_note(seq0, B);
+		fm_tell();
+		return;
+	}
+	GLint active = GL_TEXTURE0, w = 0, h = 0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0 + FBFETCH_UNIT);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)att);
+	unit_held[FBFETCH_UNIT] = (GLuint)att;
+	if (fm_sampler == 0) {
+		glGenSamplers(1, &fm_sampler);
+		glSamplerParameteri(fm_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glSamplerParameteri(fm_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glSamplerParameteri(fm_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glSamplerParameteri(fm_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+	glBindSampler(FBFETCH_UNIT, fm_sampler);
+	if (att < TEXSZ_MAX && tex_w[att] > 0) {
+		w = nat_tex[att] ? NAT_W : tex_w[att];
+		h = nat_tex[att] ? NAT_H : tex_h[att];
+	} else {
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+	}
+	glActiveTexture((GLenum)active);
+	glUseProgram(f->var);
+	for (int i = 0; i < f->nuni; i++) {
+		GLfloat v[16];
+		GLint iv[4];
+		GLint from = f->uni[i].from, to = f->uni[i].to;
+		switch (f->uni[i].type) {
+		case GL_FLOAT: glGetUniformfv(prog, from, v); glUniform1fv(to, 1, v); break;
+		case GL_FLOAT_VEC2: glGetUniformfv(prog, from, v); glUniform2fv(to, 1, v); break;
+		case GL_FLOAT_VEC3: glGetUniformfv(prog, from, v); glUniform3fv(to, 1, v); break;
+		case GL_FLOAT_VEC4: glGetUniformfv(prog, from, v); glUniform4fv(to, 1, v); break;
+		case GL_FLOAT_MAT2: glGetUniformfv(prog, from, v); glUniformMatrix2fv(to, 1, GL_FALSE, v); break;
+		case GL_FLOAT_MAT3: glGetUniformfv(prog, from, v); glUniformMatrix3fv(to, 1, GL_FALSE, v); break;
+		case GL_FLOAT_MAT4: glGetUniformfv(prog, from, v); glUniformMatrix4fv(to, 1, GL_FALSE, v); break;
+		case GL_INT_VEC2: case GL_BOOL_VEC2: glGetUniformiv(prog, from, iv); glUniform2iv(to, 1, iv); break;
+		case GL_INT_VEC3: case GL_BOOL_VEC3: glGetUniformiv(prog, from, iv); glUniform3iv(to, 1, iv); break;
+		case GL_INT_VEC4: case GL_BOOL_VEC4: glGetUniformiv(prog, from, iv); glUniform4iv(to, 1, iv); break;
+		default: glGetUniformiv(prog, from, iv); glUniform1iv(to, 1, iv); break;
+		}
+	}
+	glUniform1i(f->fb_loc, FBFETCH_UNIT);
+	glUniform2f(f->scale_loc, w > 0 ? 1.0f / (GLfloat)w : 1.0f, h > 0 ? 1.0f / (GLfloat)h : 1.0f);
+	if (np == 0) {
+		FM_DRAW();
+		fm_st.whole++;
+	} else {
+		GLboolean sc_on = glIsEnabled(GL_SCISSOR_TEST);
+		GLint sc[4] = {0};
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		sweet_cover.valid = 0;          /* scissored pieces are no full covers */
+		glEnable(GL_SCISSOR_TEST);
+		for (int i = 0; i < np; i++) {
+			glScissor(P[i][0], P[i][1], P[i][2] - P[i][0], P[i][3] - P[i][1]);
+			FM_DRAW();
+		}
+		glUseProgram((GLuint)prog);
+		glScissor(R[0], R[1], R[2] - R[0], R[3] - R[1]);
+		FM_DRAW();
+		glScissor(sc[0], sc[1], sc[2], sc[3]);
+		if (!sc_on) {
+			glDisable(GL_SCISSOR_TEST);
+		}
+		fm_st.split++;
+	}
+	glUseProgram((GLuint)prog);
+	glBindSampler(FBFETCH_UNIT, 0);
+	fm_st.px_mem += (uint64_t)mem;
+	fm_st.px_tile += (uint64_t)(area - mem);
+	if (fm_st.logged < 40) {
+		fm_st.logged++;
+		sweet_drm_log("sweetgl: FBMEM prog %d fb %d tex %d %dx%d box %d,%d %dx%d: %s (batch %d boxes)%s", prog, fb, att, w, h,
+		    B[0], B[1], B[2] - B[0], B[3] - B[1], np == 0 ? "memory" : "split", r->nbox, np == 0 ? "" : " overlap kept");
+	}
+	if (sweet_draw_seq != seq0 && sweet_draw_rt != rt) {
+		fm_off = true;
+		sweet_drm_log("sweetgl: FBMEM off: a draw on texture %d went to another resource than its texture's", att);
+	}
+	fm_note(seq0, B);
+	fm_tell();
+#undef FM_DRAW
+}
+
+void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
+{"""),
+    ("""	glDrawArrays(mode, first, count);
+	sweet_cover.valid = 0;""", """	fm_draw(mode, first, count, 0, NULL, false);
+	sweet_cover.valid = 0;"""),
+    ("""	glDrawElements(mode, count, type, indices);
+	sweet_cover.valid = 0;""", """	fm_draw(mode, 0, count, type, indices, true);
+	sweet_cover.valid = 0;"""),
+])

@@ -88,4 +88,36 @@ extern struct sweet_draw_fs sweet_draw_fs;
 extern uint32_t sweet_blend_n, sweet_blend_dropped;
 extern __thread unsigned sweet_blend_wrc;  /* round 126: work registers of the draw's blend shaders */
 
+/*
+ * Round 134: open batches, for eagl.c's framebuffer-fetch draws that read
+ * the target's memory instead of the tile buffer. A pixel that no earlier
+ * draw of the open batch touched still holds in memory exactly what the
+ * pass preloads into the tile buffer (a tile is written back only after
+ * all of its fragments ran). Mesa pan_job.c gives each batch a row (uid,
+ * render target 0's resource, draws, color 0 cleared) from init to
+ * cleanup; pan_cmdstream.c counts the draws and leaves the thread's last
+ * draw's batch, count and target in sweet_draw_*.
+ */
+#define SWEET_LIVE_ROWS 128
+
+struct sweet_live_row {
+	uint64_t uid;                   /* 0: free */
+	const void *rt;                 /* pipe_resource of cbufs[0], NULL: none */
+	uint32_t draws;
+	uint32_t clear;                 /* color 0 cleared */
+};
+
+extern struct sweet_live_row sweet_live[SWEET_LIVE_ROWS];
+extern uint64_t sweet_live_uid;         /* the last uid handed out */
+extern uint32_t sweet_live_lost;        /* batches that found no free row */
+extern __thread uint32_t sweet_draw_seq;
+extern __thread uint64_t sweet_draw_uid;
+extern __thread uint32_t sweet_draw_n;
+extern __thread const void *sweet_draw_rt;
+
+/* 1: rt's only open batch is uid with exactly draws draws and no clear; 0: no open batch on rt; < 0: other */
+int sweet_live_probe(const void *rt, uint64_t uid, uint32_t draws);
+/* the resource of GL texture tex in the current context (Mesa texobj.c), NULL: none */
+void *sweet_tex_resource(unsigned tex);
+
 #endif

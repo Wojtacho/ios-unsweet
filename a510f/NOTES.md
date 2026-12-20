@@ -2514,3 +2514,51 @@ the GPU side together. Each round measures before the next change.
   gauge N% (raw) mV mA C external charging".
 - Host test of the step function on r131's pattern: gauge 30 -> 19 % in 5 min
   at -800 mA shows 30 -> 27 %; a real drain is followed down to 1 %.
+
+### Round 133 RESULT (kernel 0148 + sweetgl r132)
+
+- Swipe frames 20.0 / 20.6 / 19.2 fps. Battery log works: shown 39 -> 37 %
+  following the gauge smoothly at -300 to -1083 mA, gauge ~50 C.
+- PFX now runs: a 4-draw cache (wallpaper prog 15, noise prog 38, prog 5/30
+  at the bottom), ~86 replays per 10 s, runs cut at draw #13 (prog 7 samples
+  the 1194x1164 render target). Gain ~1-2 ms of GPU a frame, no fps change:
+  rounds 128-133 picked the wallpaper prefix from an estimate, not from
+  measured per-draw costs.
+- Where a frame goes (r133, ~35 ms GPU, ~31 ms CPU on the display thread,
+  so frames take three 16.7 ms refreshes): DRAWGPU minus the ~5.8 ms of a
+  one-draw full-screen pass gives the status bar gradient (prog 19,
+  1080x261, darkenSourceOver by framebuffer fetch) ~6.4 ms and each icon
+  label's shadow (prog 42, ~230x117, darken by framebuffer fetch) ~0.45 ms,
+  ~11 a frame: ~11 ms of the GPU frame in framebuffer-fetch draws at
+  ~20 ns/px (texture draws 2-5 ns/px). The swipe frame's box list (session
+  4): the gradient is the first draw of its pass; 8 of 12 label shadows
+  meet no earlier draw of their pass, the other 4 only the gradient (36 of
+  their 121 rows).
+- CPU (10 s profile): idle 24 % of 8 CPUs; amsengagementd 8796 CPU-ticks
+  (~1 core), trustd 4797, accessoryupdater 3300, backboardd 6080,
+  SpringBoard 5344, launchd 2114.
+
+### Round 134 (sweetgl + boot-args; kernel r133 repacked)
+
+- Framebuffer-fetch draws from memory (adapt.py, mesa-fixup.py,
+  sweet_pass.h): a pixel that no earlier draw of the open batch touched
+  still holds in memory what the pass preloads into the tile buffer (a tile
+  is written back only after all its fragments ran; Mesa's preload reads
+  the target the same way). Each native fetch program gets a variant whose
+  gl_LastFragData[0] is texture2D(target, gl_FragCoord.xy / size) (NEAREST
+  sampler on unit 15), same vertex shader and attribute locations,
+  uniforms copied before each use. Mesa gives each batch a uid and a row
+  (render target, draw count, color cleared) and says which batch is open
+  on a texture's resource; eagl.c keeps the viewport-within-scissor boxes
+  of its draws in it. A draw whose box meets earlier draws is split by
+  scissor (the overlap keeps the tile-buffer read); unseen draws, a clear,
+  another batch or too many boxes keep the whole draw on the tile buffer.
+  "FBMEM" lines every 10 s. SWEETGL_FBMEM=0: off.
+- Host test with a fake GL and Mesa batch model on session 4's swipe frame:
+  gradient and 10 label shadows from memory, 2 split; no memory read meets
+  an earlier draw of its batch; unseen draw and cleared batch stay on the
+  tile buffer; uniforms, scissor and program restored.
+- boot-args: amsengagementd and accessoryupdater refused (sweetnoexec);
+  a510fsbsql=1 (round 94 SQLite diagnostic, sweetgl in SpringBoard) off:
+  the line was at 607 of 608 bytes.
+- Expect: ~8-10 ms less GPU a frame; same image.
