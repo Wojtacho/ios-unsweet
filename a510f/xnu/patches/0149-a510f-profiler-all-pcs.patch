@@ -1,0 +1,80 @@
+diff --git a/osfmk/arm64/a510f_prof.c b/osfmk/arm64/a510f_prof.c
+--- a/osfmk/arm64/a510f_prof.c
++++ b/osfmk/arm64/a510f_prof.c
+@@ -282,6 +282,76 @@
+ 			    kind == 0 ? 'U' : 'S', pc, start, pc - start, off);
+ 		}
+ 	}
++	/*
++	 * Round 135: every backboardd user PC (leaf, or the call site of a
++	 * syscall) beyond the top 80, summed per 256-byte granule, 12 a line:
++	 * "U"/"S" cache offset >> 8, or "M"/"N" map-entry start + offset >> 8,
++	 * ":" count. Summed per library offline (where the display thread's CPU
++	 * goes: QuartzCore, sweetgl.dylib, libsystem ...).
++	 */
++	{
++		static struct { uint64_t key; uint32_t n; } gr[4096];
++		bzero(gr, sizeof(gr));
++		unsigned lost = 0;
++		for (int i = 0; i < PROF_SLOTS; i++) {
++			if (used[i] || prof_tab[i].key == 0 || prof_tab[i].n == 0 || (prof_tab[i].key & 3) == 1) {
++				continue;
++			}
++			uint64_t key = prof_tab[i].key, pc = key & ~3ull, kind = key & 3;
++			uint64_t g = (((pc >> 8) << 2) | kind) + 1;
++			uint32_t h = (uint32_t)((g * 2654435761u) % 4096);
++			int j;
++			for (j = 0; j < 64; j++, h = (h + 1) % 4096) {
++				if (gr[h].key == 0 || gr[h].key == g) {
++					break;
++				}
++			}
++			if (j == 64) {
++				lost += prof_tab[i].n;
++				continue;
++			}
++			gr[h].key = g;
++			gr[h].n += prof_tab[i].n;
++		}
++		char line[420];
++		int k = 0, nl = 0;
++		line[0] = 0;
++		for (int i = 0; i < 4096; i++) {
++			if (gr[i].key == 0) {
++				continue;
++			}
++			uint64_t g = gr[i].key - 1, pc = (g >> 2) << 8;
++			unsigned kind = (unsigned)(g & 3);
++			char ent[64];
++			if (pc >= sc_base && pc < sc_base + sc_size) {
++				snprintf(ent, sizeof(ent), " %c%llx:%u", kind == 0 ? 'U' : 'S', (pc - sc_base) >> 8, gr[i].n);
++			} else {
++				uint64_t start = 0;
++				if (map != VM_MAP_NULL) {
++					vm_map_entry_t e;
++					vm_map_lock_read(map);
++					if (vm_map_lookup_entry(map, pc, &e)) {
++						start = e->vme_start;
++					}
++					vm_map_unlock_read(map);
++				}
++				snprintf(ent, sizeof(ent), " %c%llx+%llx:%u", kind == 0 ? 'M' : 'N', start, (pc - start) >> 8, gr[i].n);
++			}
++			size_t el = strlen(ent);
++			if (nl == 12 || k + el + 1 >= sizeof(line)) {
++				printf("A510F PROFALL:%s\n", line);
++				k = 0;
++				nl = 0;
++			}
++			memcpy(line + k, ent, el + 1);
++			k += (int)el;
++			nl++;
++		}
++		if (k > 0) {
++			printf("A510F PROFALL:%s\n", line);
++		}
++		printf("A510F PROFALL: end (%u samples did not fit)\n", lost);
++	}
+ 	if (map != VM_MAP_NULL) {
+ 		vm_map_deallocate(map);
+ 	}
