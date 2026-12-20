@@ -3298,7 +3298,7 @@ sgl_cover_note("""),
 edit('eagl.c', [
     ("""#include <IOSurface/IOSurfaceRef.h>""",
      """#include <IOSurface/IOSurfaceRef.h>
-static void pfx_fb_change(GLint fb, int how);   /* round 128 (adapt.py) */"""),
+static void pfx_fb_change(int fb, int how);     /* round 127 (adapt.py) */"""),
     ("""#define UNITS 16
 static GLuint unit_2d[UNITS], unit_rect[UNITS], unit_held[UNITS];""",
      """#define UNITS 16
@@ -3985,7 +3985,7 @@ pfx_end(bool capture)
 
 /* the content of framebuffer fb (how 1) or of any (how 2) is about to change otherwise than by a draw */
 static void
-pfx_fb_change(GLint fb, int how)
+pfx_fb_change(int fb, int how)
 {
 	if (pfx.on > 0 && pfx.active && (how == 2 || fb == pfx.fbo)) {
 		pfx_end(sgl_current == pfx.ctx);
