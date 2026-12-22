@@ -2626,3 +2626,17 @@ the GPU side together. Each round measures before the next change.
 - eagl.c: a replayed run is compared on; a longer common start replaces the cache. Host test reproduces the stuck cache (zoom first: 4 draws) and grows to 7 of 7, same pixels.
 - glGetError no longer waits: CA gets the last error the worker found.
 - "SPIKE   its draws": program, box, blend and texture of the first 8 draws of offscreen passes over 8 ms.
+
+## Round 139 RESULT
+
+- **Swipe 26.6 / 26.8 / 26.7 fps** (r138 20.3 / 22.0 / 21.9, r136 20.0 / 20.0 / 19.4); average gap 37 ms (49). No crash, 0 failed jobs; home, folder and switcher screenshots as before.
+- The cache holds 10 draws in all swipe phases (~107 replays per 10 s, the masked layer's copy used each time, "0 too late"). First screen pass 18.2 -> 7.1 ms.
+- CPU: display thread 740 ms, worker 900 ms per 2 s: neither is the limit. The GPU is (swaps waited 1.0-1.3 s per 10 s).
+- Correction: the "26 ms pass of 5 draws" of the r138 notes is not a widget. Its draws (prog 51, 3, 3, 53 on 561x996 from 1242x2208) blur a half-size copy of the whole screen: folder opening and app switcher. Widget-type spikes: 26, median 86, max 118 ms, unchanged.
+- Left: half of the final passes (62-68 draws) take 18-20 ms, the others 8-9 ms: cause not known. DRAWPROF session 6 (a swipe on page 1): right after the wallpaper's 10 draws the Batteries widget's backdrop blur (120x121) reads the screen, which ends its pass (store + preload, ~5.8 ms).
+
+## Round 140
+
+- eagl.c: right after a replay the screen equals the cache, so draws into other targets that sample the screen get the cache's texture (pfx_clean, pfx_c_bind) and the screen's pass is not split there. Counted in the "PFX targets" line.
+- eagl.c: a run cut by a draw without a fingerprint (the widget's blur) never let the cache grow in round 139; the host test with a widget blur found it. Now a longer start cut at the same draw twice replaces the cache.
+- Test script: phase 4 is now page 2 <-> App Library (user report: big lag there), with a screenshot.

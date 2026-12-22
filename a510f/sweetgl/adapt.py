@@ -6532,3 +6532,145 @@ pd_note(GLenum itype, const void *indices, GLint first, GLsizei count)
 	pfx_m_unbind(pm_on);
 	pd_note(type, indices, 0, count);"""),
 ])
+
+
+# Round 140 (speed, widgets): a widget's backdrop blur (Batteries) reads the
+# screen right after the wallpaper is drawn. That read ended the screen's
+# pass: store, and preload for the icons (~5.8 ms of the ~36 ms frame). Just
+# after a replay the screen holds what the cache holds (pfx_clean: its
+# texture, until anything else is drawn there), so draws into other targets
+# that sample it get the cache's texture and the screen's pass goes on.
+edit('eagl.c', [
+    ("""static bool pfx_onrun, pfx_redir;""", """static bool pfx_onrun, pfx_redir;
+static GLuint pfx_clean;        /* round 140: the screen's texture while it equals the cache */
+static unsigned pfx_cleans;"""),
+    ("""	GLuint t = pf_fb_tex(fb);
+	if (t == 0 || t >= 8192 || pf_rt[t]) {
+		return t;
+	}""", """	GLuint t = pf_fb_tex(fb);
+	if (t == pfx_clean) {
+		pfx_clean = 0;
+	}
+	if (t == 0 || t >= 8192 || pf_rt[t]) {
+		return t;
+	}"""),
+    # pf_drawn comes before the declarations of round 137's cache state
+    ("""/* something is about to be drawn into the bound draw framebuffer fb */""", """static GLuint pfx_clean;
+/* something is about to be drawn into the bound draw framebuffer fb */"""),
+    ("""static void
+pfx_recs_off(GLuint tex)
+{""", """static void
+pfx_recs_off(GLuint tex)
+{
+	if (tex == 0 || tex == pfx_clean) {
+		pfx_clean = 0;
+	}"""),
+    ("""	pfx_blit();
+	pfx.replays++;""", """	pfx_blit();
+	{
+		GLuint t = pf_fb_tex(pfx.fbo);
+		pfx_clean = pfx.qvalid && t > 0 && t < TEXSZ_MAX && !tex_argb[t] ? t : 0;
+	}
+	pfx.replays++;"""),
+    ("""static void
+pfx_m_unbind(bool on)
+{""", """static const GLenum pfx_pn[8] = {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
+    0x8E42, 0x8E43, 0x8E44, 0x8E45};
+
+/* round 140: this draw's units that hold the screen's texture get the cache's: a bit per unit */
+static unsigned
+pfx_c_bind(void)
+{
+	if (pfx_clean == 0 || pfx.on <= 0 || pfx.ctx != sgl_current) {
+		return 0;
+	}
+	unsigned units = 0;
+	for (int u = 0; u < 8; u++) {
+		units |= unit_held[u] == pfx_clean ? 1u << u : 0;
+	}
+	GLint fb = 0, active = GL_TEXTURE0, par[8];
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	if (units == 0 || fb == pfx.fbo) {
+		return 0;
+	}
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	for (int u = 0; u < 8; u++) {
+		if (!(units >> u & 1)) {
+			continue;
+		}
+		glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+		for (int i = 0; i < 8; i++) {
+			glGetTexParameteriv(GL_TEXTURE_2D, pfx_pn[i], &par[i]);
+		}
+		if (par[0] != GL_NEAREST && par[0] != GL_LINEAR) {
+			units &= ~(1u << u);    /* mipmaps: the cache has none */
+			continue;
+		}
+		glBindTexture(GL_TEXTURE_2D, pfx.tex);
+		for (int i = 0; i < 8; i++) {
+			glTexParameteri(GL_TEXTURE_2D, pfx_pn[i], par[i]);
+		}
+	}
+	glActiveTexture((GLenum)active);
+	pfx_cleans += units != 0;
+	return units;
+}
+
+static void
+pfx_c_unbind(unsigned units)
+{
+	if (units == 0) {
+		return;
+	}
+	static const GLint own[8] = {GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_RED, GL_GREEN, GL_BLUE,
+	    GL_ALPHA};
+	GLint active = GL_TEXTURE0;
+	bool reset = false;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	for (int u = 0; u < 8; u++) {
+		if (!(units >> u & 1)) {
+			continue;
+		}
+		glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+		for (int i = 0; !reset && i < 8; i++) {
+			glTexParameteri(GL_TEXTURE_2D, pfx_pn[i], own[i]);
+		}
+		reset = true;
+		glBindTexture(GL_TEXTURE_2D, unit_held[u]);
+	}
+	glActiveTexture((GLenum)active);
+}
+
+static void
+pfx_m_unbind(bool on)
+{"""),
+    ("""	fm_draw(mode, first, count, 0, NULL, false);
+	pfx_m_unbind(pm_on);""", """	unsigned pc_on = pfx_c_bind();
+	fm_draw(mode, first, count, 0, NULL, false);
+	pfx_c_unbind(pc_on);
+	pfx_m_unbind(pm_on);"""),
+    ("""	fm_draw(mode, 0, count, type, indices, true);
+	pfx_m_unbind(pm_on);""", """	unsigned pc_on = pfx_c_bind();
+	fm_draw(mode, 0, count, type, indices, true);
+	pfx_c_unbind(pc_on);
+	pfx_m_unbind(pm_on);"""),
+    # a run cut at the same draw as the last one (the widget's blur is a
+    # texture without a fingerprint): its longer start replaces the cache too.
+    # Not at the end of a frame: a resting screen would be kept with its icons.
+    ("""		pfx.broken++;
+		pfx_end(true);""", """		pfx.broken++;
+		if (pfx.active && pfx.track && pfx.match && pfx.replayed && pfx.n > pfx.qn && pfx.n == pfx.hn[pfx.slot]) {
+			pfx.grown++;
+			pfx_capture(pfx.n, "longer start of a cut run seen twice");
+		}
+		pfx_end(true);"""),
+    ("""	pfx.last_capture = t;
+	pfx_m_capture(k);""", """	pfx.last_capture = t;
+	pfx_clean = 0;          /* the cache changes */
+	pfx_m_capture(k);"""),
+    ("""		    "%u too late; %u surfaces drawn into; %u batches dropped by clears (%u waiting)", pfx_ms.recs,""",
+     """		    "%u too late; %u surfaces drawn into; %u batches dropped by clears (%u waiting); screen read from the cache %u "
+		    "times", pfx_ms.recs,"""),
+    ("""		    sweet_clear_dropped, sweet_lazy_dropped);""", """		    sweet_clear_dropped, sweet_lazy_dropped, pfx_cleans);
+		pfx_cleans = 0;"""),
+])
