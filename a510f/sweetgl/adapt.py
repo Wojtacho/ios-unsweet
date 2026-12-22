@@ -6887,3 +6887,98 @@ edit('eagl.c', [
     ("""vp[3] != 1920 || dp.session >= 8 || t < dp.next) {""", """vp[3] != 1920 || dp.session >= 11 || t < dp.next) {"""),
     ("""		dp.next = t + 6.0;""", """		dp.next = t + (dp.session > 8 ? 2.3 : 6.0);"""),
 ])
+
+
+# Round 143 (measuring): 5-10 screen passes per 2 s of swiping take ~32 ms
+# (67 draws, preloaded) where the others take 8-12: frames whose wallpaper is
+# not taken from the cache. PFX says each reason only once per program, so
+# every such frame now tells its first screen draws, their boxes and scissor.
+edit('eagl.c', [
+    ("""/* the content of framebuffer fb (how 1) or of any (how 2) is about to change otherwise than by a draw */""",
+     """/* round 143: the frame's first draws on the screen, told when nothing of it came from the cache */
+#define PN_N 7
+static struct {
+	int n, draws, runs, replays, best, other;
+	struct { GLint prog, count, blend, sc[5], box[4], cover; } d[PN_N];
+	unsigned told;
+	double last;
+} pn;
+
+static void
+pn_draw(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] != 1080 || vp[3] != 1920) {
+		return;
+	}
+	pn.draws++;
+	pn.other += pfx.ctx != NULL && pfx.ctx != sgl_current;
+	if (pn.n >= PN_N || pn.told >= 60) {
+		return;
+	}
+	int k = pn.n++;
+	memset(&pn.d[k], 0, sizeof(pn.d[k]));
+	glGetIntegerv(GL_CURRENT_PROGRAM, &pn.d[k].prog);
+	pn.d[k].count = count;
+	pn.d[k].blend = glIsEnabled(GL_BLEND);
+	pn.d[k].sc[4] = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, pn.d[k].sc);
+	pn.d[k].cover = sweet_cover.valid;
+	(void)dp_bbox(itype, indices, first, count, pn.d[k].box);
+}
+
+static void
+pn_end(void)
+{
+	if (pn.draws >= 30 && pn.replays == 0 && pn.told < 60) {
+		double t = dp_now();
+		if (t > 183.0 && t - pn.last > 0.12) {        /* the measured phases start at ~184 s */
+			char l[700] = "";
+			pn.last = t;
+			pn.told++;
+			for (int i = 0; i < pn.n; i++) {
+				size_t o = strlen(l);
+				snprintf(l + o, sizeof(l) - o, " | p%d n%d b%d c%d %d,%d %dx%d", pn.d[i].prog, pn.d[i].count, pn.d[i].blend,
+				    pn.d[i].cover, pn.d[i].box[0], pn.d[i].box[1], pn.d[i].box[2], pn.d[i].box[3]);
+				if (pn.d[i].sc[4]) {
+					o = strlen(l);
+					snprintf(l + o, sizeof(l) - o, " sc %d,%d %dx%d", pn.d[i].sc[0], pn.d[i].sc[1], pn.d[i].sc[2],
+					    pn.d[i].sc[3]);
+				}
+			}
+			sweet_drm_log("sweetgl: PFX MISSED frame at %.1f s: %d screen draws, %d runs, %d draws of a kept start, %d in "
+			    "another context%s", t, pn.draws, pn.runs, pn.best, pn.other, l);
+		}
+	}
+	pn.n = pn.draws = pn.runs = pn.replays = pn.best = pn.other = 0;
+}
+
+/* the content of framebuffer fb (how 1) or of any (how 2) is about to change otherwise than by a draw */"""),
+    ("""	if (pfx.on > 0 && pfx.active && (how == 2 || fb == pfx.fbo)) {""", """	if (how == 2) {
+		pn_end();
+	}
+	if (pfx.on > 0 && pfx.active && (how == 2 || fb == pfx.fbo)) {"""),
+    ("""	pfx_sm.n = 0;
+	if (pfx.on <= 0) {
+		return false;
+	}""", """	pfx_sm.n = 0;
+	if (pfx.on <= 0) {
+		return false;
+	}
+	pn_draw(itype, indices, first, count);"""),
+    ("""		pfx_run++;""", """		pfx_run++;
+		pn.runs++;"""),
+    ("""	pfx.cur[pfx.n++] = s;""", """	pfx.cur[pfx.n++] = s;
+	for (int x = 0; x < PFX_ENTS; x++) {
+		const uint64_t *q = x == pfx_ei ? pfx.q : pfx_e[x].q;
+		if ((x == pfx_ei ? pfx.qvalid : pfx_e[x].qvalid) && pfx.n > pn.best && pfx.n <= (x == pfx_ei ? pfx.qn : pfx_e[x].qn) &&
+		    q[pfx.n - 1] == s) {
+			pn.best = pfx.n;
+		}
+	}"""),
+    ("""	pfx.replays++;
+	pfx.hidden""", """	pfx.replays++;
+	pn.replays++;
+	pfx.hidden"""),
+])

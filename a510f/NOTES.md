@@ -2662,3 +2662,14 @@ the GPU side together. Each round measures before the next change.
 
 - eagl.c: a followed target sampled with the same content in a second run is copied when the copy has not been used for 0.25 s (pfx_m_miss). Host test "layer back": r141 used the copy in 0 of 6 frames, now 6 of 6, no pixel differences.
 - DRAWPROF sessions 9-11 from 236 s: App Library, in an extra section of the test script after the measured phases.
+
+## Round 142 RESULT
+
+- **Swipe 28.7 / 29.5 / 27.0 fps** (r141 27.5 / 28.6 / 26.8), best so far; average gap 33-34 ms in phases 1 and 2. App Library 20.2. No crash, 0 failed jobs, home and App Library screenshots fine. (The phone fell and the USB cable was bent before this run; cable test passed: ci-tools/cabletest.sh.)
+- The layer's copy is used in every replayed frame again (111 / 110 / 110 times per 10 s).
+- Left in swipes: 5-10 screen passes per 2 s take ~32 ms (67 draws, preloaded, no hidden draws dropped), the others 8-12. Fits an uncached wallpaper (~24 ms). Suspected: partial repaints (a 60 ms spike had the masked layer 1068 high instead of 1164). Not proven: PFX tells each reason once per program.
+- App Library (DRAWPROF 9-11), share of GPU time: screen up to the backdrop's read 23 %, screen after it 21 %, folder box masks (progs 93/104, 471x471 used of a 1194x1164 target that is cleared and stored in full, 253 x 1.86 ms) 8 %, backdrop downsampling from 1242x2208 (progs 54/3, 107 x 4.3 ms) 8 %.
+
+## Round 143 (measuring)
+
+- eagl.c: "PFX MISSED frame": every frame of 30+ screen draws without a replay tells its first 7 screen draws with box and scissor, runs, longest match with a kept start, other GL context (from 183 s, at most 60).
