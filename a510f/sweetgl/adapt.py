@@ -6796,3 +6796,94 @@ pfx_place(void)
 		}
 		sweet_clear_dropped"""),
 ])
+
+
+# Round 142 (speed): the copy of the masked wallpaper layer was only taken
+# together with a cached start. A folder's layer replaced it, and with three
+# starts kept (round 141) nothing took it again: every swipe frame drew the
+# layer (~7 ms). Now a followed target that is sampled with the same content
+# in a second run is copied, when the copy has not been used for a while.
+edit('eagl.c', [
+    ("""static void
+pfx_m_capture(int k)
+{
+	struct pfx_rec *r = NULL;""", """static void pfx_m_copy(struct pfx_rec *r);
+static unsigned pfx_run;        /* round 142: runs, never reset */
+static double pfx_m_hit = -1e9; /* when the copy was last right for a draw */
+
+/* round 142: target r is sampled by the run's draw and is not what the copy holds */
+static void
+pfx_m_miss(struct pfx_rec *r)
+{
+	static struct { uint64_t h64; unsigned run; } miss[4];
+	static unsigned next;
+	static double last = -1e9;
+	for (int i = 0; i < 4; i++) {
+		if (miss[i].h64 != r->h64 || miss[i].run == 0) {
+			continue;
+		}
+		if (miss[i].run == pfx_run) {
+			return;
+		}
+		bool again = pfx_run - miss[i].run <= 8;
+		miss[i].run = pfx_run;
+		double t = dp_now();
+		if (again && t - pfx_m_hit > 0.25 && t - last > 0.25) {
+			last = t;
+			pfx_m_copy(r);
+		}
+		return;
+	}
+	miss[next].h64 = r->h64;
+	miss[next].run = pfx_run;
+	next = (next + 1) % 4;
+}
+
+static void
+pfx_m_capture(int k)
+{
+	struct pfx_rec *r = NULL;"""),
+    ("""	if (r == NULL || pfx_m.off || (pfx_m.valid && pfx_m.h64 == r->h64)) {
+		return;
+	}""", """	if (r != NULL) {
+		pfx_m_copy(r);
+	}
+}
+
+static void
+pfx_m_copy(struct pfx_rec *r)
+{
+	if (pfx_m.off || (pfx_m.valid && pfx_m.h64 == r->h64)) {
+		return;
+	}"""),
+    ("""	if (s != 0 && pfx_sm.n == 1 && pfx_m.valid) {
+		struct pfx_rec *r = &pfx_rec[pfx_sm.rec];
+		pfx_redir = r->on && r->h64 == pfx_m.h64 && r->w == pfx_m.w && r->h == pfx_m.h;
+	}""", """	if (s != 0 && pfx_sm.n == 1) {
+		struct pfx_rec *r = &pfx_rec[pfx_sm.rec];
+		pfx_redir = pfx_m.valid && r->on && r->h64 == pfx_m.h64 && r->w == pfx_m.w && r->h == pfx_m.h;
+		if (pfx_redir) {
+			pfx_m_hit = pfx_now();
+		} else if (r->on && on_run && !cover) {
+			pfx_m_miss(r);
+		}
+	}"""),
+    ("""		pfx.runs++;""", """		pfx.runs++;
+		pfx_run++;"""),
+])
+
+# Round 142: three more DRAWPROF sessions from 236 s on, when the test script
+# swipes to App Library a second time (after the measured phases).
+edit('eagl.c', [
+    ("""	if (dp.left <= 0 && dp.session >= 8) {
+		return false;           /* round 137: no clock read (a system call) */
+	}""", """	if (dp.left <= 0 && dp.session >= 8) {
+		static unsigned k;
+		if (dp.session >= 11 || ++k % 64 != 0) {
+			return false;           /* round 137: no clock read (a system call) */
+		}
+		dp.next = dp.next < 236.0 ? 236.0 : dp.next;
+	}"""),
+    ("""vp[3] != 1920 || dp.session >= 8 || t < dp.next) {""", """vp[3] != 1920 || dp.session >= 11 || t < dp.next) {"""),
+    ("""		dp.next = t + 6.0;""", """		dp.next = t + (dp.session > 8 ? 2.3 : 6.0);"""),
+])

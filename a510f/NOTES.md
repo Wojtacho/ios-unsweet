@@ -2650,3 +2650,15 @@ the GPU side together. Each round measures before the next change.
 ## Round 141
 
 - eagl.c: three cached starts (at most +17 MB); a new one replaces the least used, never the one replayed in this run. Host test "rest, then swipe": round 140's code replayed 0 of 6 frames in 2 of 3 rounds, now 6 of 6, no pixel differences. Log: "PFX starts kept".
+
+## Round 141 RESULT
+
+- Swipe 27.5 / 28.6 / 26.8 fps (r140 28.1 / 29.0 / 26.1), App Library 20.1: no gain. No crash, 0 failed jobs, App Library and page 2 screenshots fine.
+- The three starts work: 0 captures in phases 2 and 3 (r140: 4 and 4), 98-106 replays per 10 s, all from the 10-draw start.
+- But the masked layer (1194x1164, 7.3 ms) was drawn in every swipe frame: its only copy had been replaced by a folder's layer (1244x2210) and was only ever taken together with a start ("0 times instead of the target" in phases 1-3). r140's recaptures had renewed it by accident.
+- App Library is GPU-bound: 1909 of 2001 ms busy in its busiest window, 734 fragment jobs; worker 1176 ms, display thread 501 ms of CPU.
+
+## Round 142
+
+- eagl.c: a followed target sampled with the same content in a second run is copied when the copy has not been used for 0.25 s (pfx_m_miss). Host test "layer back": r141 used the copy in 0 of 6 frames, now 6 of 6, no pixel differences.
+- DRAWPROF sessions 9-11 from 236 s: App Library, in an extra section of the test script after the measured phases.
