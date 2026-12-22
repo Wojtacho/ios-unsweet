@@ -36,6 +36,7 @@ extern struct sweet_pass_stats sweet_pass_stats;
 struct sweet_cover {
 	int valid;
 	float x0, y0, x1, y1;
+	int region;                     /* round 145: fills its scissor box, and all earlier draws of the batch are inside it */
 };
 
 extern struct sweet_cover sweet_cover;

@@ -2674,9 +2674,20 @@ the GPU side together. Each round measures before the next change.
 
 - eagl.c: "PFX MISSED frame": every frame of 30+ screen draws without a replay tells its first 7 screen draws with box and scissor, runs, longest match with a kept start, other GL context (from 183 s, at most 60).
 
+- Result: the phases do not compare with r142: one swipe at the start of phase 1 did not register, so every way back went to the Today View (13.9 / 13.9 / 14.8 fps there: 150 draws a frame, GPU ~60 ms) and "App Library" was page 1 <-> 2 (24.9 fps). From round144.txt on, the script goes to page 1 with Home before each phase and takes a screenshot after each.
+- 35 of the 60 told frames are partial repaints: 0 runs, CA's scissor at the changed area (83,83 919x947 on page 2, 0,0 1057x1920 while swiping), the wallpaper's draws otherwise the same; "prog 16 starts no run" at the scissor test. The rest were Today View frames.
+
 ## Round 144
 
 - Finding (r142 log): the masked layer came from its copy 111 times per 10 s, but only 30 of its own batches were dropped. CA next draws a 48x48 corner (widget blur) into the same pooled 1194x1164 texture without a clear, so Mesa had to render the hidden layer (~7.6 ms) under it: ~81 times per 10 s, ~600 ms of GPU. Also: targets cleared in full for one small draw (1.6-1.9 ms; ~90 per swipe phase, 253 in the App Library phase = ~2.6 ms a frame).
 - eagl.c "LZ" (adapt.py), sweet_kill_writer (mesa-fixup.py): when the first draw after either is small, the batch is dropped / the clear not made, and only the area around the draw is put back (from the copy, or the clear colour). The rest follows when a draw samples outside that area (texture coordinates are computed from CA's texmatN / coord_arg / offset; other shaders: everything), at copies, read backs, uploads, and once draws cover half the target. "sweetgl: LZ" every 10 s. SWEETGL_LZ=0: off.
 - Host test (NVIDIA, llvmpipe): 16 scenarios, dropped batches filled with magenta: no pixel differences.
 - Expect: ~5 ms less GPU per swipe frame, ~3 ms per App Library frame.
+
+## Round 145
+
+- eagl.c "PC" (adapt.py): clipped frames use the wallpaper cache. Kept starts remember each draw without its scissor (program, uniforms, textures, state; vertices; a rectangle's corners). A run that starts with an opaque draw over all of CA's scissor box is compared with them: same draw, or the same rectangle cut to the box (attributes checked at its corners, 4e-6 relative); kept draws outside the box may be missing; the masked layer is compared without its scissors. The box is then filled from the cache.
+- Mesa (sweet_cover.region): that draw drops the batch's earlier draws when eagl.c saw them all inside the box. The preload stays (needed around the box).
+- "sweetgl: PC" every 10 s; a draw that does not match is told once per program and reason. SWEETGL_PC=0: off.
+- Host test (NVIDIA, llvmpipe): 8 boxes, 4 kinds of frame (as is, moved layer, a draw outside the box): inside equal to a full frame without the cache, outside untouched.
+- Expect: ~31 -> ~15 ms GPU on the ~17 % of swipe frames that are clipped.

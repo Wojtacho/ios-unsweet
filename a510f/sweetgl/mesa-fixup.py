@@ -1002,3 +1002,29 @@ sweet_kill_writer(unsigned tex, int lazy)
 
 /* A510F round 137 (sweet_pass.h): the open batch that renders into texture tex may wait */"""),
 ])
+
+# Round 145 (speed): an opaque draw that fills its scissor box, with every
+# earlier draw of the batch inside that box (eagl.c knows their real bounds:
+# sweet_cover.region), hides them as a full-target one does. The scissors
+# Mesa has seen are up to 2 px wider than the draws (eagl.c's own ones).
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""   unsigned w = batch->key.width, h = batch->key.height;
+   if (rast->base.scissor &&""", """   unsigned w = batch->key.width, h = batch->key.height;
+   if (sweet_cover.region) {
+      const struct pipe_scissor_state *ss = &ctx->scissor;
+      const struct panfrost_compiled_shader *rfs = ctx->prog[MESA_SHADER_FRAGMENT];
+      return rast->base.scissor && (ctx->sample_mask & 1) && rfs && !rfs->info.fs.can_discard &&
+             !rfs->info.fs.writes_coverage && !rfs->info.fs.outputs_read &&
+             batch->minx + 4 >= ss->minx && batch->miny + 4 >= ss->miny &&
+             batch->maxx <= ss->maxx + 4u && batch->maxy <= ss->maxy + 4u;
+   }
+   if (rast->base.scissor &&"""),
+    ("""   if (!batch->sweet_unkillable)
+      batch->sweet_full_cover = true;""", """   if (!batch->sweet_unkillable && !sweet_cover.region)
+      batch->sweet_full_cover = true;"""),
+    ("""   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = sweet_cover_full(ctx, batch, info);
+#if PAN_ARCH <= 5""", """   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = !sweet_cover.region && sweet_cover_full(ctx, batch, info);
+#if PAN_ARCH <= 5"""),
+])

@@ -7786,3 +7786,575 @@ pf_draw_note(GLenum itype, const void *indices, GLint first, GLsizei count)
 	}
 	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);"""),
 ])
+
+
+# Round 145 (speed): the wallpaper cache for clipped frames (PC). r143: the
+# swipe frames that missed the cache (~17 %, ~31 ms instead of ~12) are
+# partial repaints: CA draws the same wallpaper with its scissor at the
+# changed area (83,83 919x947: "starts no run", scissor), leaves out what is
+# outside it, and cuts some rectangles to it itself (scissor off). The kept
+# starts now also remember each draw without its scissor (pc_nd: program,
+# uniforms, textures, state; vertices; for a rectangle its corners). A run
+# that starts with an opaque draw over the whole scissor box is compared with
+# them: the same draw, or the same rectangle cut to the box with the same
+# attributes at every point; kept draws outside the box may be missing. At
+# the end of a start the box is filled from the cache, and Mesa drops the
+# draws under it (sweet_cover.region: eagl.c checks that all draws of the
+# frame so far are inside the box). "sweetgl: PC" every 10 s.
+# SWEETGL_PC=0: off.
+edit('eagl.c', [
+    ("""	minx = minx < -1.0f ? -1.0f : minx > 1.0f ? 1.0f : minx;
+	maxx = maxx < -1.0f ? -1.0f : maxx > 1.0f ? 1.0f : maxx;""", """	dp_f[0] = vp[0] + (minx + 1.0f) * 0.5f * vp[2];
+	dp_f[1] = vp[1] + (miny + 1.0f) * 0.5f * vp[3];
+	dp_f[2] = vp[0] + (maxx + 1.0f) * 0.5f * vp[2];
+	dp_f[3] = vp[1] + (maxy + 1.0f) * 0.5f * vp[3];
+	minx = minx < -1.0f ? -1.0f : minx > 1.0f ? 1.0f : minx;
+	maxx = maxx < -1.0f ? -1.0f : maxx > 1.0f ? 1.0f : maxx;"""),
+    ("""/* the draw's window bounding box from client-memory positions (false: unknown) */""",
+     """static float dp_f[4];           /* round 145: the same as x0 y0 x1 y1, not rounded or clipped */
+/* the draw's window bounding box from client-memory positions (false: unknown) */"""),
+    # the kept starts' draws without their scissor
+    ("""/* round 137: the time, read once in 32 draws and after each flush */""", """/* round 145: a draw without its scissor */
+#define PC_NF 14
+struct pc_nd {
+	uint64_t hb, hv;        /* all but vertices and scissor (0: do not compare), vertices */
+	uint32_t hu, hs;        /* parts of hb, told when it differs */
+	GLint prog;
+	float box[4];           /* on the screen, x0 y0 x1 y1 */
+	int quad, nf;           /* an upright rectangle: its corners' position x, y and nf other values */
+	float q[4][2 + PC_NF];
+};
+static struct pc_nd pc_cur, pc_run[PFX_MAX], pc_e[PFX_ENTS][PFX_MAX];
+static uint64_t pc_tx;          /* a sampled texture as pfx_tex saw it, a followed target by its draws without scissor */
+static bool pc_bad;             /* the draw samples a target whose draws had a scissor of CA's */
+static struct {
+	int on, clip, n, alive[PFX_ENTS], pos[PFX_ENTS];
+	GLint sc[4];
+	bool seen, out;         /* the frame's draws on the screen so far: some; one of unknown or full extent */
+	float u[4];
+	bool region;
+} pc = {.on = -1};
+static struct { unsigned runs, nostart, replays, cut, outside; double mpx; } pc_ms;
+
+/* round 137: the time, read once in 32 draws and after each flush */"""),
+    ("""	uint64_t h64;
+	int used;               /* the run's draw that sampled it, -1: none */""", """	uint64_t h64, h64n;     /* h64n (round 145): scissors left out */
+	bool nbad;
+	int used;               /* the run's draw that sampled it, -1: none */"""),
+    ("""static struct { GLuint tex, fb; int w, h, valid, off; uint64_t h64; GLint par[8]; } pfx_m;""",
+     """static struct { GLuint tex, fb; int w, h, valid, off; uint64_t h64, h64n; GLint par[8]; } pfx_m;"""),
+    ("""	pfx_m.h64 = r->h64;
+	pfx_m.valid = 1;""", """	pfx_m.h64 = r->h64;
+	pfx_m.h64n = r->nbad ? 0 : r->h64n;
+	pfx_m.valid = 1;"""),
+    # textures
+    ("""	GLuint t = unit_held[unit];
+	if (t == 0) {
+		PFX_H(*h, t);
+		return true;
+	}""", """	GLuint t = unit_held[unit];
+	pc_tx = 1469598103934665603ull;
+	if (t == 0) {
+		PFX_H(*h, t);
+		return true;
+	}"""),
+    ("""	if (kind == 't') {
+		PFX_H(*h, t);           /* an upload's content is per texture; an IOSurface's is per surface */
+	}""", """	if (kind == 't') {
+		PFX_H(*h, t);           /* an upload's content is per texture; an IOSurface's is per surface */
+		PFX_H(pc_tx, t);
+	}
+	PFX_H(pc_tx, kind);
+	if (kind == 'r') {
+		PFX_H(pc_tx, rec->h64n);
+		pc_bad |= rec->nbad;
+	} else {
+		PFX_H(pc_tx, ver);
+	}
+	PFX_H(pc_tx, surf);
+	PFX_H(pc_tx, w);
+	PFX_H(pc_tx, hh);
+	pc_tx = pfx_hash(pc_tx, par, sizeof(par));"""),
+    # the fingerprint's parts
+    ("""	struct { const uint8_t *p; size_t st, esz; } at[PFX_NA];
+	int nat = 0;
+	uint64_t hv = 1469598103934665603ull;""", """	struct { const uint8_t *p; size_t st, esz; GLint loc, size, type; } at[PFX_NA];
+	int nat = 0;
+	uint64_t hv = 1469598103934665603ull, hf = hv, hn = hv;
+	pc_cur.hb = 0;
+	pc_bad = false;"""),
+    ("""		if (!on) {
+			GLfloat cv[4] = {0};
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, cv);
+			hv = pfx_hash(hv, cv, sizeof(cv));
+			continue;
+		}""", """		if (!on) {
+			GLfloat cv[4] = {0};
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, cv);
+			hv = pfx_hash(hv, cv, sizeof(cv));
+			hf = pfx_hash(hf, cv, sizeof(cv));
+			continue;
+		}"""),
+    ("""		at[nat].p = ptr;
+		at[nat].st = stride ? (size_t)stride : esz;
+		at[nat].esz = esz;
+		nat++;""", """		at[nat].p = ptr;
+		at[nat].st = stride ? (size_t)stride : esz;
+		at[nat].esz = esz;
+		at[nat].loc = (GLint)loc;
+		at[nat].size = size;
+		at[nat].type = type;
+		PFX_H(hf, loc);
+		PFX_H(hf, size);
+		PFX_H(hf, type);
+		PFX_H(hf, norm);
+		nat++;"""),
+    ("""	/* uniforms, and the textures the samplers read */
+	uint64_t hu = 1469598103934665603ull;""", """	/* round 145: an upright rectangle's corners */
+	pc_cur.quad = 0;
+	pc_cur.nf = 0;
+	if (sweet_cover.valid && (count == 4 || count == 6) && prog < PROG_MAX && as_posloc[prog] > 0) {
+		int pa = -1, id[6];
+		float px[6], py[6], x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+		size_t ix[6];
+		for (int a = 0; a < nat; a++) {
+			pa = at[a].loc == as_posloc[prog] - 1 && at[a].type == GL_FLOAT && at[a].size >= 2 ? a : pa;
+		}
+		for (GLsizei v = 0; pa >= 0 && v < count; v++) {
+			ix[v] = itype == 0 ? (size_t)first + (size_t)v : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[v] :
+			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[v] : ((const GLuint *)indices)[v];
+			const float *e = (const float *)(const void *)(at[pa].p + ix[v] * at[pa].st);
+			px[v] = e[0];
+			py[v] = e[1];
+			x0 = px[v] < x0 ? px[v] : x0;
+			x1 = px[v] > x1 ? px[v] : x1;
+			y0 = py[v] < y0 ? py[v] : y0;
+			y1 = py[v] > y1 ? py[v] : y1;
+		}
+		bool ok = pa >= 0 && x1 > x0 && y1 > y0;
+		int have = 0;
+		for (GLsizei v = 0; ok && v < count; v++) {
+			ok = (px[v] == x0 || px[v] == x1) && (py[v] == y0 || py[v] == y1);
+			id[v] = (px[v] == x1 ? 1 : 0) | (py[v] == y1 ? 2 : 0);
+			float *q = pc_cur.q[id[v]];
+			float f[2 + PC_NF] = {px[v], py[v]};
+			int n = 2;
+			for (int a = 0; ok && a < nat; a++) {
+				const uint8_t *p = at[a].p + ix[v] * at[a].st;
+				if (at[a].type != GL_FLOAT) {
+					ok = memcmp(p, at[a].p + ix[0] * at[a].st, at[a].esz) == 0;     /* one colour */
+					if (v == 0) {
+						hf = pfx_hash(hf, p, at[a].esz);
+					}
+					continue;
+				}
+				for (int c = a == pa ? 2 : 0; ok && c < at[a].size; c++) {
+					ok = n < 2 + PC_NF;
+					if (ok) {
+						memcpy(&f[n++], p + c * 4, 4);
+					}
+				}
+			}
+			ok = ok && (!(have >> id[v] & 1) || memcmp(q, f, sizeof(float) * (size_t)n) == 0);
+			memcpy(q, f, sizeof(float) * (size_t)n);
+			have |= 1 << id[v];
+			pc_cur.nf = n - 2;
+		}
+		pc_cur.quad = ok && have == 0xf;
+	}
+	/* uniforms, and the textures the samplers read */
+	uint64_t hu = 1469598103934665603ull;"""),
+    ("""				if (!pfx_tex(&one, unit)) {
+					return 0;               /* pfx_tex said why */
+				}""", """				if (!pfx_tex(&one, unit)) {
+					return 0;               /* pfx_tex said why */
+				}
+				PFX_H(hn, loc);
+				PFX_H(hn, unit);
+				PFX_H(hn, pc_tx);"""),
+    ("""		hu = pfx_hash(hu, &one, sizeof(one));
+		if (i < 16) {""", """		hu = pfx_hash(hu, &one, sizeof(one));
+		if (ty != GL_SAMPLER_2D) {
+			PFX_H(hn, one);
+		}
+		if (i < 16) {"""),
+    ("""	hs = pfx_hash(hs, st, sizeof(st));
+	if (st[11]) {""", """	hs = pfx_hash(hs, st, sizeof(st));
+	GLint sn[16];
+	memcpy(sn, st, sizeof(sn));
+	sn[11] = 0;
+	uint64_t h2 = pfx_hash(1469598103934665603ull, sn, sizeof(sn));
+	if (st[11]) {"""),
+    ("""	hs = pfx_hash(hs, cm, sizeof(cm));
+	pfx_part[0] = hv;""", """	hs = pfx_hash(hs, cm, sizeof(cm));
+	h2 = pfx_hash(h2, bc, sizeof(bc));
+	h2 = pfx_hash(h2, cm, sizeof(cm));
+	pc_cur.prog = prog;
+	pc_cur.hv = hv;
+	pc_cur.hu = (uint32_t)(hn ^ hn >> 32);
+	pc_cur.hs = (uint32_t)(h2 ^ h2 >> 32);
+	if (!pc_bad) {
+		uint64_t b = 1469598103934665603ull;
+		uint32_t pv = pi->ver;
+		PFX_H(b, prog);
+		PFX_H(b, pv);
+		PFX_H(b, mode);
+		PFX_H(b, count);
+		PFX_H(b, hf);
+		PFX_H(b, hn);
+		PFX_H(b, h2);
+		pc_cur.hb = b != 0 ? b : 1;
+	}
+	pfx_part[0] = hv;"""),
+    # followed targets
+    ("""		if (sc[0] > 0 || sc[1] > 0 || sc[0] + sc[2] < (GLint)tex_w[t] || sc[1] + sc[3] < (GLint)tex_h[t]) {
+			return;
+		}
+	}
+	if (!(cm[0]""", """		if (!pc.clip && (sc[0] > 0 || sc[1] > 0 || sc[0] + sc[2] < (GLint)tex_w[t] || sc[1] + sc[3] < (GLint)tex_h[t])) {
+			return;
+		}
+	}
+	if (!(cm[0]"""),
+    ("""		r->h64 = pfx_hash(r->h64, cc, sizeof(GLfloat) * 4);
+		return;""", """		r->h64 = pfx_hash(r->h64, cc, sizeof(GLfloat) * 4);
+		r->h64n = r->h64;
+		return;"""),
+    ("""	PFX_H(r->h64, s);
+	r->n++;""", """	PFX_H(r->h64, s);
+	PFX_H(r->h64n, pc_cur.hb);
+	PFX_H(r->h64n, pc_cur.hv);
+	r->nbad |= pc_cur.hb == 0 || (!pc.clip && pc_scissored(NULL, r->w, r->h));
+	r->n++;"""),
+    ("""/* a draw into another framebuffer inside the run: true when it goes into a followed target */""",
+     """/* CA has set a scissor (not eagl.c for this draw) that cuts a w x h target: into sc */
+static bool
+pc_scissored(GLint *sc, int w, int h)
+{
+	GLint b[4] = {0};
+	if (as_bbox_ok || !glIsEnabled(GL_SCISSOR_TEST)) {
+		return false;
+	}
+	glGetIntegerv(GL_SCISSOR_BOX, b);
+	if (sc != NULL) {
+		memcpy(sc, b, sizeof(b));
+	}
+	return b[0] > 0 || b[1] > 0 || b[0] + b[2] < w || b[1] + b[3] < h;
+}
+
+/* a draw into another framebuffer inside the run: true when it goes into a followed target */"""),
+    # the cached start keeps its draws
+    ("""	memcpy(pfx.q, pfx.cur, sizeof(uint64_t) * (size_t)k);
+	pfx.qn = k;""", """	memcpy(pfx.q, pfx.cur, sizeof(uint64_t) * (size_t)k);
+	memcpy(pc_e[pfx_ei], pc_run, sizeof(pc_run[0]) * (size_t)k);
+	pfx.qn = k;"""),
+    ("""	pfx.cur[pfx.n++] = s;""", """	pc_box(itype, indices, first, count);
+	pc_run[pfx.n] = pc_cur;
+	if (pc_scissored(NULL, 1080, 1920)) {
+		pc_run[pfx.n].hb = 0;
+	}
+	pfx.cur[pfx.n++] = s;"""),
+    # replay into the box
+    ("""	sweet_cover.valid = sc == NULL;
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	sweet_cover.valid = 0;""", """	sweet_cover.valid = sc == NULL || pc.region;
+	sweet_cover.region = sc != NULL && pc.region;
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	sweet_cover.valid = 0;
+	sweet_cover.region = 0;"""),
+    ("""	if (!replay || pfx.on <= 0 || !pfx.qvalid) {
+		return;
+	}
+	pfx_blit();""", """	if (!replay || pfx.on <= 0 || !pfx.qvalid) {
+		return;
+	}
+	if (pc.clip) {
+		pc.region = true;
+		pfx_quad(pfx.tex, 1080, 1920, pc.sc);
+		pc.region = false;
+		pc_ms.replays++;
+		pc_ms.mpx += (double)pc.sc[2] * pc.sc[3] * 1e-6;
+		pn.replays++;
+		return;
+	}
+	pfx_blit();"""),
+    ("""/* before a draw: true when it ends the cached start of the frame (pfx_post then draws the copy) */""",
+     """/* pc_cur's box on the screen (all of it when it cannot be told) */
+static void
+pc_box(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint b[4];
+	pc_cur.box[0] = pc_cur.box[1] = -1e6f;
+	pc_cur.box[2] = pc_cur.box[3] = 1e6f;
+	if (dp_bbox(itype, indices, first, count, b)) {
+		memcpy(pc_cur.box, dp_f, sizeof(dp_f));
+	}
+}
+
+/* what the frame has drawn on the screen so far, until that is all of it */
+static void
+pc_see(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint vp[4] = {0}, b[4], sc[4];
+	if (pc.out) {
+		return;
+	}
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] != 1080 || vp[3] != 1920) {
+		return;
+	}
+	if (!dp_bbox(itype, indices, first, count, b)) {
+		dp_f[0] = dp_f[1] = 0.0f;
+		dp_f[2] = 1080.0f;
+		dp_f[3] = 1920.0f;
+	}
+	if (pc_scissored(sc, 1080, 1920)) {
+		dp_f[0] = dp_f[0] > sc[0] ? dp_f[0] : (float)sc[0];
+		dp_f[1] = dp_f[1] > sc[1] ? dp_f[1] : (float)sc[1];
+		dp_f[2] = dp_f[2] < sc[0] + sc[2] ? dp_f[2] : (float)(sc[0] + sc[2]);
+		dp_f[3] = dp_f[3] < sc[1] + sc[3] ? dp_f[3] : (float)(sc[1] + sc[3]);
+	}
+	if (dp_f[2] <= dp_f[0] || dp_f[3] <= dp_f[1]) {
+		return;
+	}
+	for (int i = 0; i < 4; i++) {
+		pc.u[i] = !pc.seen || (i < 2 ? dp_f[i] < pc.u[i] : dp_f[i] > pc.u[i]) ? dp_f[i] : pc.u[i];
+	}
+	pc.seen = true;
+	pc.out = pc.u[0] < 0.5f && pc.u[1] < 0.5f && pc.u[2] > 1079.5f && pc.u[3] > 1919.5f;
+}
+
+/* an opaque draw over all of CA's scissor box, which cuts the screen: box in sc */
+static bool
+pc_cover(GLenum mode, GLint prog, GLint *sc)
+{
+	if (pc.on < 0) {
+		const char *e = getenv("SWEETGL_PC");
+		pc.on = !(e != NULL && e[0] == '0');
+	}
+	GLint vp[4] = {0};
+	GLboolean cm[4] = {0};
+	if (pc.on <= 0 || !sweet_cover.valid || (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) ||
+	    !pc_scissored(sc, 1080, 1920)) {
+		return false;
+	}
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[0] != 0 || vp[1] != 0 || vp[2] != 1080 || vp[3] != 1920 || sc[0] < 0 || sc[1] < 0 || sc[0] + sc[2] > 1080 ||
+	    sc[1] + sc[3] > 1920 || (long)sc[2] * sc[3] < 200000 || sweet_cover.x0 > sc[0] + 0.25f ||
+	    sweet_cover.y0 > sc[1] + 0.25f || sweet_cover.x1 < sc[0] + sc[2] - 0.25f || sweet_cover.y1 < sc[1] + sc[3] - 0.25f) {
+		return false;
+	}
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	struct pfx_pinfo *pi = pfx_info(prog);
+	return !glIsEnabled(GL_BLEND) && !pfx_zs_on() && !glIsEnabled(GL_CULL_FACE) && !glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) &&
+	    !glIsEnabled(GL_SAMPLE_COVERAGE) && cm[0] && cm[1] && cm[2] && cm[3] && pi != NULL && !pi->bad && pi->ok == 1;
+}
+
+static int
+pc_qn(int e)
+{
+	return e == pfx_ei ? (pfx.qvalid ? pfx.qn : 0) : pfx_e[e].qvalid ? pfx_e[e].qn : 0;
+}
+
+/* start e's next draw from j on that shows in the box, its length: none */
+static int
+pc_next(int e, int j)
+{
+	while (j < pc_qn(e) && (pc_e[e][j].box[2] <= pc.sc[0] + 0.01f || pc_e[e][j].box[3] <= pc.sc[1] + 0.01f ||
+	    pc_e[e][j].box[0] >= pc.sc[0] + pc.sc[2] - 0.01f || pc_e[e][j].box[1] >= pc.sc[1] + pc.sc[3] - 0.01f)) {
+		j++;
+	}
+	return j;
+}
+
+/* is pc_cur the kept draw f inside the box? 0: yes, else what differs */
+static int
+pc_differs(const struct pc_nd *f, bool scissored)
+{
+	const struct pc_nd *p = &pc_cur;
+	if (f->hb == 0 || p->hb == 0 || f->hb != p->hb) {
+		return f->prog != p->prog ? 1 : f->hu != p->hu ? 2 : f->hs != p->hs ? 3 : 4;
+	}
+	const float s[4] = {(float)pc.sc[0], (float)pc.sc[1], (float)(pc.sc[0] + pc.sc[2]), (float)(pc.sc[1] + pc.sc[3])};
+	bool in = p->box[0] >= s[0] - 0.49f && p->box[1] >= s[1] - 0.49f && p->box[2] <= s[2] + 0.49f && p->box[3] <= s[3] + 0.49f;
+	if (!scissored && !in) {
+		return 5;               /* it draws outside the box as well */
+	}
+	if (f->hv == p->hv) {
+		return 0;
+	}
+	if (!f->quad || !p->quad || f->nf != p->nf) {
+		return 6;
+	}
+	/* each side is the kept draw's own, or at the box's edge (CA's own edge lies up to a pixel inside its scissor) */
+	for (int i = 0; i < 4; i++) {
+		float d = i < 2 ? p->box[i] - s[i] : s[i] - p->box[i];
+		bool cut = i < 2 ? f->box[i] < p->box[i] : f->box[i] > p->box[i];
+		if (__builtin_fabsf(p->box[i] - f->box[i]) > 0.02f && !(cut && d > -0.49f && d < 1.01f)) {
+			return 7;
+		}
+	}
+	const float x0 = f->q[0][0], y0 = f->q[0][1], x1 = f->q[3][0], y1 = f->q[3][1];
+	for (int c = 0; c < 4; c++) {
+		float u = (p->q[c][0] - x0) / (x1 - x0), v = (p->q[c][1] - y0) / (y1 - y0);
+		if (!(u > -0.001f && u < 1.001f && v > -0.001f && v < 1.001f)) {
+			return 8;
+		}
+		for (int i = 2; i < 2 + f->nf; i++) {
+			float lo = f->q[0][i] + (f->q[1][i] - f->q[0][i]) * u, hi = f->q[2][i] + (f->q[3][i] - f->q[2][i]) * u;
+			float want = lo + (hi - lo) * v, m = 0.0f;
+			for (int k = 0; k < 4; k++) {
+				m = __builtin_fabsf(f->q[k][i]) > m ? __builtin_fabsf(f->q[k][i]) : m;
+			}
+			if (!(__builtin_fabsf(want - p->q[c][i]) <= 4e-6f * m + 1e-7f)) {
+				return 9;
+			}
+		}
+	}
+	return 0;
+}
+
+static void
+pc_tell(int why, int i, int e, int j)
+{
+	static uint32_t seen[48];
+	static unsigned n;
+	uint32_t key = (uint32_t)pc_cur.prog << 8 | (uint32_t)why;
+	for (unsigned k = 0; k < n; k++) {
+		if (seen[k] == key) {
+			return;
+		}
+	}
+	if (n == 48) {
+		return;
+	}
+	seen[n++] = key;
+	static const char *const w[10] = {"", "program", "uniforms or textures", "state", "layout or count", "outside the box",
+	    "vertices", "rectangle's sides", "rectangle's place", "rectangle's values"};
+	const struct pc_nd *f = &pc_e[e][j < PFX_MAX ? j : 0];
+	sweet_drm_log("sweetgl: PC box %d,%d %dx%d: draw %d prog %d (%.1f,%.1f-%.1f,%.1f) is not start %d's draw %d of %d prog %d "
+	    "(%.1f,%.1f-%.1f,%.1f): %s", pc.sc[0], pc.sc[1], pc.sc[2], pc.sc[3], i, pc_cur.prog, pc_cur.box[0], pc_cur.box[1],
+	    pc_cur.box[2], pc_cur.box[3], e, j, pc_qn(e), f->prog, f->box[0], f->box[1], f->box[2], f->box[3], w[why]);
+}
+
+/* the clipped run's draw is in pc_cur: true when a kept start ends with it */
+static bool
+pc_step(bool scissored)
+{
+	int best = -1, left = 0, i = pc.n++;
+	for (int e = 0; e < PFX_ENTS; e++) {
+		if (!pc.alive[e]) {
+			continue;
+		}
+		int j = pc_next(e, pc.pos[e]), why = j < pc_qn(e) ? pc_differs(&pc_e[e][j], scissored) : 4;
+		if (why != 0) {
+			pc.alive[e] = 0;
+			if (i > 0) {
+				pc_tell(why, i, e, j);
+			}
+			continue;
+		}
+		pc.pos[e] = pc_next(e, j + 1);
+		if (pc.pos[e] < pc_qn(e)) {
+			left++;
+			continue;
+		}
+		pc.alive[e] = 0;
+		if (best < 0 || pc_qn(e) > pc_qn(best)) {
+			best = e;
+		}
+	}
+	if (left == 0) {
+		pfx.track = 0;          /* nothing more to find in this run */
+	}
+	if (best < 0) {
+		return false;
+	}
+	if (pc.u[0] < pc.sc[0] - 0.49f || pc.u[1] < pc.sc[1] - 0.49f || pc.u[2] > pc.sc[0] + pc.sc[2] + 0.49f ||
+	    pc.u[3] > pc.sc[1] + pc.sc[3] + 0.49f) {
+		pc_ms.outside++;        /* earlier draws show outside the box: Mesa could not drop them */
+		return false;
+	}
+	pfx_to(best);
+	pfx_e[best].hits++;
+	return true;
+}
+
+/* before a draw: true when it ends the cached start of the frame (pfx_post then draws the copy) */"""),
+    ("""	pfx_log();
+	GLint fbo = 0, prog = 0;""", """	pfx_log();
+	pc_see(itype, indices, first, count);
+	GLint fbo = 0, prog = 0, psc[4] = {0};"""),
+    ("""	bool cover = pfx_cover(mode, prog);
+	if (!cover && !on_run) {""", """	bool cover = pfx_cover(mode, prog);
+	if (!cover && !(on_run && pc.clip) && pc_cover(mode, prog, psc)) {
+		/* round 145: a clipped frame's run */
+		pfx_end(true);
+		if (pfx_sig(mode, itype, indices, first, count, prog) == 0) {
+			return false;
+		}
+		pc_ms.runs++;
+		memcpy(pc.sc, psc, sizeof(pc.sc));
+		pc.n = 0;
+		bool any = false;
+		for (int e = 0; e < PFX_ENTS; e++) {
+			pc.pos[e] = 0;
+			pc.alive[e] = pc_qn(e) > 0;
+			any |= pc.alive[e] && pc_e[e][0].hb == pc_cur.hb && pc_cur.hb != 0;
+		}
+		if (!any) {
+			pc_ms.nostart++;
+			return false;
+		}
+		pfx.active = 1;
+		pfx.track = 1;
+		pfx.nosave = 1;
+		pfx.replayed = pfx.match = 0;
+		pfx.fbo = fbo;
+		pfx.n = 0;
+		pfx.slot = -1;
+		pc.clip = 1;
+		pc_box(itype, indices, first, count);
+		return pc_step(true);
+	}
+	if (!cover && !on_run) {"""),
+    ("""		pfx_redir = pfx_m.valid && r->on && r->h64 == pfx_m.h64 && r->w == pfx_m.w && r->h == pfx_m.h;""",
+     """		pfx_redir = pfx_m.valid && r->on && r->w == pfx_m.w && r->h == pfx_m.h &&
+		    (r->h64 == pfx_m.h64 || (on_run && pc.clip && !r->nbad && r->h64n == pfx_m.h64n));"""),
+    ("""		} else if (r->on && on_run && !cover) {""", """		} else if (r->on && on_run && !cover && !pc.clip) {"""),
+    ("""	if (cover) {
+		pfx_end(true);
+		pfx.ncov++;""", """	if (on_run && pc.clip && !cover) {
+		GLint sc[4] = {0};
+		bool cut = pc_scissored(sc, 1080, 1920);
+		if (s == 0 || (cut && memcmp(sc, pc.sc, sizeof(sc)) != 0)) {
+			pc_ms.cut++;
+			pfx_tell(s == 0 ? "cut clipped run" : "clipped run: another box", prog);
+			pfx_end(false);
+			return false;
+		}
+		pfx.n++;
+		pc_box(itype, indices, first, count);
+		return pc_step(cut);
+	}
+	if (cover) {
+		pfx_end(true);
+		pc.clip = 0;
+		pfx.ncov++;"""),
+    ("""	pfx.active = 0;
+	if (pfx.nosave || pfx.n < PFX_MIN) {""", """	pfx.active = 0;
+	pc.clip = 0;
+	if (pfx.nosave || pfx.n < PFX_MIN) {"""),
+    ("""	if (how == 2) {
+		pn_end();
+	}""", """	if (how == 2) {
+		pn_end();
+		pc.seen = pc.out = false;
+	}"""),
+    ("""		memset(&lz_ms, 0, sizeof(lz_ms));
+		sweet_clear_dropped""", """		sweet_drm_log("sweetgl: PC %u clipped runs (%u start otherwise), %u filled from the cache %.2f Mpx, %u cut, %u with draws "
+		    "outside", pc_ms.runs, pc_ms.nostart, pc_ms.replays, pc_ms.mpx, pc_ms.cut, pc_ms.outside);
+		memset(&pc_ms, 0, sizeof(pc_ms));
+		memset(&lz_ms, 0, sizeof(lz_ms));
+		sweet_clear_dropped"""),
+])
