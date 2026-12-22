@@ -6674,3 +6674,125 @@ pfx_m_unbind(bool on)
     ("""		    sweet_clear_dropped, sweet_lazy_dropped);""", """		    sweet_clear_dropped, sweet_lazy_dropped, pfx_cleans);
 		pfx_cleans = 0;"""),
 ])
+
+
+# Round 141 (speed): three cached starts instead of one. When a page came to
+# rest, the cache grew over its icons (12 and 27 draws) and the 10 draws every
+# swipe needs were gone: the next swipe and each way to App Library drew the
+# wallpaper in full again and copied it (65-72 ms frames). A new start now
+# replaces the one that is used least, never the one this frame was drawn from.
+edit('eagl.c', [
+    ("""/* round 137: the time, read once in 32 draws and after each flush */""", """/* round 141: the cached starts; the current one's texture, framebuffer and draws are in pfx, hits always here */
+#define PFX_ENTS 3
+static GLuint pfx_clean;
+static struct pfx_ent {
+	GLuint tex, cfb;
+	int qn, qvalid;
+	unsigned hits;
+	uint64_t q[PFX_MAX];
+} pfx_e[PFX_ENTS];
+static int pfx_ei;
+
+static void
+pfx_to(int k)
+{
+	if (k == pfx_ei) {
+		return;
+	}
+	struct pfx_ent *a = &pfx_e[pfx_ei], *b = &pfx_e[k];
+	a->tex = pfx.tex;
+	a->cfb = pfx.cfb;
+	a->qn = pfx.qn;
+	a->qvalid = pfx.qvalid;
+	memcpy(a->q, pfx.q, sizeof(a->q));
+	pfx.tex = b->tex;
+	pfx.cfb = b->cfb;
+	pfx.qn = b->qn;
+	pfx.qvalid = b->qvalid;
+	memcpy(pfx.q, b->q, sizeof(b->q));
+	pfx_ei = k;
+	pfx_clean = 0;
+}
+
+/* the cached start that is exactly the run's first n draws, -1: none */
+static int
+pfx_find(int n)
+{
+	size_t l = sizeof(uint64_t) * (size_t)n;
+	if (pfx.qvalid && pfx.qn == n && memcmp(pfx.q, pfx.cur, l) == 0) {
+		return pfx_ei;
+	}
+	for (int i = 0; i < PFX_ENTS; i++) {
+		if (i != pfx_ei && pfx_e[i].qvalid && pfx_e[i].qn == n && memcmp(pfx_e[i].q, pfx.cur, l) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* where a new start goes: a free place, else the least used one (not the one replayed in this run) */
+static void
+pfx_place(void)
+{
+	int v = -1;
+	for (int i = 0; i < PFX_ENTS; i++) {
+		if (i == pfx_ei && pfx.replayed) {
+			continue;
+		}
+		if (!(i == pfx_ei ? pfx.qvalid : pfx_e[i].qvalid)) {
+			v = i;
+			break;
+		}
+		if (v < 0 || pfx_e[i].hits < pfx_e[v].hits) {
+			v = i;
+		}
+	}
+	for (int i = 0; i < PFX_ENTS; i++) {
+		pfx_e[i].hits /= 2;     /* an old wallpaper's start does not stay for good */
+	}
+	pfx_e[v].hits = 0;
+	pfx_to(v);
+}
+
+/* round 137: the time, read once in 32 draws and after each flush */"""),
+    ("""	if (pfx.qvalid && pfx.qn == k && memcmp(pfx.q, pfx.cur, sizeof(uint64_t) * (size_t)k) == 0) {
+		return;
+	}""", """	if (pfx_find(k) >= 0) {
+		return;
+	}"""),
+    ("""	pfx_clean = 0;          /* the cache changes */
+	pfx_m_capture(k);""", """	pfx_m_capture(k);
+	pfx_place();
+	pfx_clean = 0;          /* the cache changes */"""),
+    ("""	if (pfx.qvalid && pfx.n == pfx.qn && memcmp(pfx.cur, pfx.q, sizeof(uint64_t) * (size_t)pfx.n) == 0) {
+		pfx.replayed = 1;""", """	int e = pfx_find(pfx.n);
+	if (e >= 0) {
+		if (pfx.replayed && pfx_e[pfx_ei].hits > 0) {
+			pfx_e[pfx_ei].hits--;   /* a longer start hides the one replayed before it */
+		}
+		pfx_to(e);
+		pfx_e[e].hits++;
+		pfx.replayed = 1;"""),
+    ("""		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other context's names, left there */""",
+     """		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other context's names, left there */
+		memset(pfx_e, 0, sizeof(pfx_e));
+		pfx_ei = 0;"""),
+    ("""		pfx.ctx = NULL;
+		pfx.tex = pfx.cfb = pfx.prog = 0;
+""", """		pfx.ctx = NULL;
+		pfx.tex = pfx.cfb = pfx.prog = 0;
+		memset(pfx_e, 0, sizeof(pfx_e));
+		pfx_ei = 0;
+"""),
+    ("""		pfx_cleans = 0;
+		sweet_clear_dropped""", """		pfx_cleans = 0;
+		{
+			int qn[PFX_ENTS];
+			for (int i = 0; i < PFX_ENTS; i++) {
+				qn[i] = i == pfx_ei ? (pfx.qvalid ? pfx.qn : 0) : pfx_e[i].qvalid ? pfx_e[i].qn : 0;
+			}
+			sweet_drm_log("sweetgl: PFX starts kept: %d %d %d draws, used %u %u %u times", qn[0], qn[1], qn[2],
+			    pfx_e[0].hits, pfx_e[1].hits, pfx_e[2].hits);
+		}
+		sweet_clear_dropped"""),
+])

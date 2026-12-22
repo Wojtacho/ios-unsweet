@@ -2640,3 +2640,13 @@ the GPU side together. Each round measures before the next change.
 - eagl.c: right after a replay the screen equals the cache, so draws into other targets that sample the screen get the cache's texture (pfx_clean, pfx_c_bind) and the screen's pass is not split there. Counted in the "PFX targets" line.
 - eagl.c: a run cut by a draw without a fingerprint (the widget's blur) never let the cache grow in round 139; the host test with a widget blur found it. Now a longer start cut at the same draw twice replaces the cache.
 - Test script: phase 4 is now page 2 <-> App Library (user report: big lag there), with a screenshot.
+
+## Round 140 RESULT
+
+- Swipe 28.1 / 29.0 / 26.1 fps (r139 26.6 / 26.8 / 26.7; phase 3 also runs the CPU sampler). No crash, 0 failed jobs; home, folder and App Library screenshots fine. The screen was read from the cache 435-487 times per 10 s; ~340 screen passes per phase instead of ~410.
+- **App Library (phase 4, first measurement): 20.0 fps**, 25 of 172 gaps over 67 ms, spikes of 65-72 ms GPU. The ones looked at are frames that rebuild the cache ("ended: Blit").
+- Cause: one cached start only. At rest it grew over the icons (12 draws on page 1, 27 on page 2; partly round 140's own cut-run rule), so the next swipe had no cache: full wallpaper (~20 ms), masked layer (~7.5 ms) and copies again. Phase 3: 104 replays for ~115 frames.
+
+## Round 141
+
+- eagl.c: three cached starts (at most +17 MB); a new one replaces the least used, never the one replayed in this run. Host test "rest, then swipe": round 140's code replayed 0 of 6 frames in 2 of 3 rounds, now 6 of 6, no pixel differences. Log: "PFX starts kept".
