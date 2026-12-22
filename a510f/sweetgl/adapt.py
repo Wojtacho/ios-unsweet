@@ -5780,3 +5780,555 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 	sweet_cover.valid = 0;""", """	fm_draw(mode, 0, count, type, indices, true);
 	sweet_cover.valid = 0;"""),
 ])
+
+
+# Round 137 (speed): the whole wallpaper from the cache (PFX). Round 136's
+# numbers: swipe frames (~49 ms) cost ~40 ms of GPU, and ~28 ms of it is the
+# wallpaper, the same in every frame: the first screen pass (gradient, noise,
+# four big shape layers, status bar gradient: ~20.5 ms) and a masked shape
+# layer drawn into a 1194x1163 target first (~7.4 ms). PFX had 0 replays:
+#  - tex_rt[] (round 65) marks a texture NAME as a render target for good;
+#    GL reuses names, so a shape layer on such a name cut every run at its
+#    third draw. pf_rt[] says "drawn into since its last upload / binding".
+#  - the masked layer is a render target. An offscreen target cleared inside
+#    a run is now followed (pfx_rec): its content's fingerprint is that of
+#    the clear and of every draw into it, so the screen draw that samples it
+#    can be fingerprinted. With the screen's copy the target is copied too
+#    (pfx_m); a later run whose target has the same fingerprint samples that
+#    copy, and Mesa keeps the target's own batch pending (sweet_lazy_writer,
+#    mesa-fixup.py): it renders if anything else reads the texture, and the
+#    next full clear drops it.
+#  - IOSurface imports over 16 KiB: surface seed (what the GPU shadows go by)
+#    plus 64 samples; never a surface the GPU draws into.
+# Clock reads are system calls on this phone (~3 a draw): one in 32 draws.
+edit('eagl.c', [
+    ("""static void pfx_fb_change(int fb, int how);     /* round 127 (adapt.py) */""",
+     """static void pfx_fb_change(int fb, int how);     /* round 127 (adapt.py) */
+static void pfx_recs_off(unsigned tex);         /* round 137 (adapt.py): 0: all */"""),
+    ("""static uint32_t pf_pver[4096];""",
+     """static uint32_t pf_pver[4096];
+static uint8_t pf_rt[8192];     /* round 137: drawn into since its last upload or binding */"""),
+    ("""			pf_tver[textures[i]]++;
+			pf_tbad[textures[i]] = 0;""", """			pf_tver[textures[i]]++;
+			pf_tbad[textures[i]] = 0;
+			pf_rt[textures[i]] = 0;
+			pfx_recs_off(textures[i]);"""),
+    ("""	pf_tver[tex]++;
+	if (kind != 't') {""", """	pf_tver[tex]++;
+	pf_rt[tex] = 0;
+	pfx_recs_off((GLuint)tex);
+	if (kind != 't') {"""),
+    ("""		if (prog_texfn_kind(prog) == 1 && r->fbo == pend_clear.fb) {
+			pend_clear.on = 0;""", """		if (prog_texfn_kind(prog) == 1 && r->fbo == pend_clear.fb) {
+			pend_clear.on = 0;
+			pfx_recs_off(0);        /* round 137: the target keeps what it held */"""),
+    # clock reads
+    ("""	double t = dp_now();
+	if (dp.left <= 0) {""", """	if (dp.left <= 0 && dp.session >= 8) {
+		return false;           /* round 137: no clock read (a system call) */
+	}
+	double t = dp_now();
+	if (dp.left <= 0) {"""),
+    ("""/* round 128: why a draw could not start or continue a run: eagl.c line of the check, three values */""",
+     """/* round 137: the time, read once in 32 draws and after each flush */
+static unsigned pfx_tick;
+static double
+pfx_now(void)
+{
+	static double t;
+	if (pfx_tick++ % 32 == 0) {
+		t = dp_now();
+	}
+	return t;
+}
+
+/* round 137: which texture a framebuffer draws into (color 0), from the attach calls */
+static struct { void *ctx; GLuint tex[512]; } pf_fbs[4];
+
+static GLuint *
+pf_fb_slot(GLint fb)
+{
+	if (fb <= 0 || fb >= 512) {
+		return NULL;
+	}
+	for (int i = 0; i < 4; i++) {
+		if (pf_fbs[i].ctx == sgl_current || pf_fbs[i].ctx == NULL) {
+			pf_fbs[i].ctx = sgl_current;
+			return &pf_fbs[i].tex[fb];
+		}
+	}
+	return NULL;
+}
+
+/* fb is the bound draw framebuffer */
+static GLuint
+pf_fb_tex(GLint fb)
+{
+	GLuint *s = pf_fb_slot(fb);
+	if (s != NULL && *s != 0) {
+		return *s;
+	}
+	GLint at = 0, nm = 0;
+	if (fb <= 0) {
+		return 0;
+	}
+	glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+	    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &at);
+	if (at == GL_TEXTURE) {
+		glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+		    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &nm);
+	}
+	if (s != NULL && nm > 0) {
+		*s = (GLuint)nm;
+	}
+	return nm > 0 ? (GLuint)nm : 0;
+}
+
+/* surfaces the GPU draws into: their seed says nothing about their pixels */
+static uint32_t pf_srt[64];
+static unsigned pf_nsrt;
+
+static bool
+pf_surf_drawn(uint32_t id)
+{
+	for (unsigned i = 0; i < pf_nsrt && i < 64; i++) {
+		if (pf_srt[i] == id) {
+			return true;
+		}
+	}
+	return pf_nsrt > 64;
+}
+
+/* something is about to be drawn into the bound draw framebuffer fb */
+static GLuint
+pf_drawn(GLint fb)
+{
+	GLuint t = pf_fb_tex(fb);
+	if (t == 0 || t >= 8192 || pf_rt[t]) {
+		return t;
+	}
+	pf_rt[t] = 1;
+	if (tex_src[t].kind != 't' && tex_src[t].surf != 0 && !pf_surf_drawn(tex_src[t].surf)) {
+		if (pf_nsrt < 64) {
+			pf_srt[pf_nsrt] = tex_src[t].surf;
+		}
+		pf_nsrt++;              /* over 64: no surface is trusted any more */
+	}
+	return t;
+}
+
+/* round 137: offscreen targets cleared inside the run, with the fingerprint of what they hold */
+#define PFX_RECS 4
+static struct pfx_rec {
+	int on, w, h, n;
+	GLint fb;
+	GLuint tex;
+	uint32_t tver;
+	uint64_t h64;
+	int used;               /* the run's draw that sampled it, -1: none */
+} pfx_rec[PFX_RECS];
+/* our copy of one of them */
+static struct { GLuint tex, fb; int w, h, valid, off; uint64_t h64; GLint par[8]; } pfx_m;
+/* the current draw's one such texture */
+static struct { int n, rec, unit; GLint par[8]; } pfx_sm;
+static bool pfx_onrun, pfx_redir;
+static struct { unsigned recs, lazy, late, copies; } pfx_ms;
+
+static void
+pfx_recs_off(GLuint tex)
+{
+	for (int i = 0; i < PFX_RECS; i++) {
+		if (tex == 0 || pfx_rec[i].tex == tex) {
+			pfx_rec[i].on = 0;
+		}
+	}
+}
+
+static struct pfx_rec *
+pfx_rec_of(GLuint tex)
+{
+	for (int i = 0; i < PFX_RECS; i++) {
+		if (pfx_rec[i].on && pfx_rec[i].tex == tex && tex < 8192 && pfx_rec[i].tver == pf_tver[tex]) {
+			return &pfx_rec[i];
+		}
+	}
+	return NULL;
+}
+
+/* round 128: why a draw could not start or continue a run: eagl.c line of the check, three values */"""),
+    ("""	if (t >= 8192 || t >= TEXSZ_MAX || tex_rt[t] || pf_tbad[t]) {
+		return pfx_no(__LINE__, (int)t, t < TEXSZ_MAX ? tex_rt[t] : -1, t < 8192 ? pf_tbad[t] : -1);
+	}
+	char kind = tex_src[t].kind;
+	uint64_t ver = 0;
+	if (kind == 't' || kind == 'h') {""", """	struct pfx_rec *rec = t < 8192 && pf_rt[t] ? pfx_rec_of(t) : NULL;
+	if (t >= 8192 || t >= TEXSZ_MAX || (rec == NULL && (pf_rt[t] || pf_tbad[t]))) {
+		return pfx_no(__LINE__, (int)t, t < 8192 ? pf_rt[t] : -1, t < 8192 ? pf_tbad[t] : -1);
+	}
+	char kind = rec != NULL ? 'r' : tex_src[t].kind;
+	uint64_t ver = 0;
+	if (kind == 'r') {
+		ver = rec->h64;
+	} else if (kind == 't' || kind == 'h') {"""),
+    ("""		if (base == NULL || bytes == 0 || bytes > 16384) {
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
+		}
+		ver = pfx_hash(IOSurfaceGetSeed(s), base, bytes);""",
+     """		if (base == NULL || bytes == 0 || (bytes > 16384 && pf_surf_drawn(IOSurfaceGetID(s)))) {
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
+		}
+		if (bytes <= 16384) {
+			ver = pfx_hash(IOSurfaceGetSeed(s), base, bytes);
+		} else {
+			ver = pfx_hash(1469598103934665603ull, &(uint32_t){IOSurfaceGetSeed(s)}, 4);
+			for (size_t i = 0; i < 64; i++) {
+				ver = pfx_hash(ver, (const uint8_t *)base + (((bytes - 16) / 63 * i) & ~(size_t)15), 16);
+			}
+		}"""),
+    ("""	uint32_t surf = tex_src[t].surf;
+	uint16_t w = tex_src[t].w, hh = tex_src[t].h;
+	if (kind == 't') {""", """	uint32_t surf = tex_src[t].surf;
+	uint16_t w = tex_src[t].w, hh = tex_src[t].h;
+	if (kind == 'r') {
+		if (par[0] != GL_NEAREST && par[0] != GL_LINEAR) {
+			return pfx_no(__LINE__, (int)t, par[0], 0);     /* mipmaps: not followed */
+		}
+		surf = 0;
+		w = (uint16_t)rec->w;
+		hh = (uint16_t)rec->h;
+		if (pfx_onrun) {
+			rec->used = pfx.n;
+			pfx_sm.n++;
+			pfx_sm.rec = (int)(rec - pfx_rec);
+			pfx_sm.unit = unit;
+			memcpy(pfx_sm.par, par, sizeof(par));
+		}
+	}
+	if (kind == 't') {"""),
+    # the target's copy, taken with the screen's
+    ("""/* copy the run's framebuffer, as its first k draws left it (now), into the cache */
+static void
+pfx_capture(int k, const char *why)
+{""", """/* round 137: the bound draw framebuffer fb gets a clear: a target of the run starts over */
+static void
+pfx_clear_note(GLint fb, GLbitfield mask, const GLfloat cc[4])
+{
+	GLuint t = (mask & GL_COLOR_BUFFER_BIT) ? pf_drawn(fb) : 0;
+	if (t == 0) {
+		return;
+	}
+	pfx_recs_off(t);
+	if (pfx.on <= 0 || !pfx.active || !pfx.track || pfx.ctx != sgl_current || fb == pfx.fbo || t >= 8192 ||
+	    t >= TEXSZ_MAX || nat_tex[t] || tex_w[t] <= 0 || tex_h[t] <= 0) {
+		return;
+	}
+	GLint sc[4] = {0};
+	GLboolean cm[4] = {0};
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		if (sc[0] > 0 || sc[1] > 0 || sc[0] + sc[2] < (GLint)tex_w[t] || sc[1] + sc[3] < (GLint)tex_h[t]) {
+			return;
+		}
+	}
+	if (!(cm[0] && cm[1] && cm[2] && cm[3])) {
+		return;
+	}
+	for (int i = 0; i < PFX_RECS; i++) {
+		struct pfx_rec *r = &pfx_rec[i];
+		if (r->on) {
+			continue;
+		}
+		*r = (struct pfx_rec){.on = 1, .w = (int)tex_w[t], .h = (int)tex_h[t], .fb = fb, .tex = t,
+		    .tver = pf_tver[t], .h64 = 1469598103934665603ull, .used = -1};
+		PFX_H(r->h64, r->w);
+		PFX_H(r->h64, r->h);
+		r->h64 = pfx_hash(r->h64, cc, sizeof(GLfloat) * 4);
+		return;
+	}
+}
+
+/* a draw into another framebuffer inside the run: true when it goes into a followed target */
+static bool
+pfx_rec_draw(GLint fb, GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLuint t = pf_fb_tex(fb);
+	struct pfx_rec *r = t != 0 ? pfx_rec_of(t) : NULL;
+	if (r == NULL) {
+		return false;
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	uint64_t s = r->n < 64 && r->fb == fb ? pfx_sig(mode, itype, indices, first, count, prog) : 0;
+	if (s == 0) {
+		r->on = 0;
+		return true;
+	}
+	PFX_H(r->h64, s);
+	r->n++;
+	pfx_ms.recs++;
+	return true;
+}
+
+/* keep a copy of the target the first k draws of the run sampled */
+static void
+pfx_m_capture(int k)
+{
+	struct pfx_rec *r = NULL;
+	for (int i = 0; i < PFX_RECS; i++) {
+		struct pfx_rec *c = &pfx_rec[i];
+		if (c->on && c->used >= 0 && c->used < k && pfx_rec_of(c->tex) == c && (r == NULL || c->w * c->h > r->w * r->h)) {
+			r = c;
+		}
+	}
+	if (r == NULL || pfx_m.off || (pfx_m.valid && pfx_m.h64 == r->h64)) {
+		return;
+	}
+	GLint rfb = 0, dfb = 0, active = GL_TEXTURE0, bound = 0, bits[4] = {0};
+	GLboolean cm[4] = {1, 1, 1, 1};
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	(void)glGetError();
+	glBindTexture(GL_TEXTURE_2D, r->tex);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_RED_SIZE, &bits[0]);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_ALPHA_SIZE, &bits[1]);
+	pfx_m.valid = 0;
+	if (bits[0] == 8 && bits[1] == 8) {
+		if (pfx_m.tex == 0) {
+			glGenTextures(1, &pfx_m.tex);
+			glGenFramebuffers(1, &pfx_m.fb);
+		}
+		glBindTexture(GL_TEXTURE_2D, pfx_m.tex);
+		if (pfx_m.w != r->w || pfx_m.h != r->h) {
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r->w, r->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			pfx_m.w = r->w;
+			pfx_m.h = r->h;
+		}
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		memset(pfx_m.par, 0, sizeof(pfx_m.par));
+		bool sc_on = glIsEnabled(GL_SCISSOR_TEST);
+		glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+		if (sc_on) {
+			glDisable(GL_SCISSOR_TEST);
+		}
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, pfx_m.fb);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pfx_m.tex, 0);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)r->fb);
+		glBlitFramebuffer(0, 0, r->w, r->h, 0, 0, r->w, r->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		glColorMask(cm[0], cm[1], cm[2], cm[3]);
+		if (sc_on) {
+			glEnable(GL_SCISSOR_TEST);
+		}
+	}
+	GLenum e = glGetError();
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glActiveTexture((GLenum)active);
+	if (bits[0] != 8 || bits[1] != 8 || e != GL_NO_ERROR) {
+		pfx_m.off = e != GL_NO_ERROR;
+		sweet_drm_log("sweetgl: PFX no copy of target tex %u %dx%d (%d/%d bits, error %#x)", r->tex, r->w, r->h, bits[0],
+		    bits[1], e);
+		return;
+	}
+	pfx_m.h64 = r->h64;
+	pfx_m.valid = 1;
+	pfx_ms.copies++;
+	static unsigned told;
+	if (told++ < 12) {
+		sweet_drm_log("sweetgl: PFX copied target tex %u %dx%d (%d draws), sampled by draw %d of the run", r->tex, r->w,
+		    r->h, r->n, r->used);
+	}
+}
+
+/* sample our copy for this draw; the target's own batch stays pending in Mesa */
+static bool
+pfx_m_bind(void)
+{
+	if (!pfx_redir) {
+		return false;
+	}
+	pfx_redir = false;
+	struct pfx_rec *r = &pfx_rec[pfx_sm.rec];
+	/* only a plain texture: nobody but GL sees that its pixels are late */
+	if (tex_src[r->tex].kind == 's' || tex_src[r->tex].kind == 'h' || !sweet_lazy_writer(r->tex)) {
+		pfx_ms.late++;          /* already rendered: nothing to save */
+		return false;
+	}
+	static const GLenum pn[8] = {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
+	    GL_TEXTURE_WRAP_T, 0x8E42, 0x8E43, 0x8E44, 0x8E45};
+	GLint active = GL_TEXTURE0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0 + (GLenum)pfx_sm.unit);
+	glBindTexture(GL_TEXTURE_2D, pfx_m.tex);
+	if (memcmp(pfx_m.par, pfx_sm.par, sizeof(pfx_m.par)) != 0) {
+		for (int i = 0; i < 8; i++) {
+			glTexParameteri(GL_TEXTURE_2D, pn[i], pfx_sm.par[i]);
+		}
+		memcpy(pfx_m.par, pfx_sm.par, sizeof(pfx_m.par));
+	}
+	glActiveTexture((GLenum)active);
+	pfx_ms.lazy++;
+	return true;
+}
+
+static void
+pfx_m_unbind(bool on)
+{
+	if (!on) {
+		return;
+	}
+	GLint active = GL_TEXTURE0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0 + (GLenum)pfx_sm.unit);
+	glBindTexture(GL_TEXTURE_2D, unit_held[pfx_sm.unit]);
+	glActiveTexture((GLenum)active);
+}
+
+/* copy the run's framebuffer, as its first k draws left it (now), into the cache */
+static void
+pfx_capture(int k, const char *why)
+{"""),
+    ("""	pfx.last_capture = t;
+	GLint rfb = 0,""", """	pfx.last_capture = t;
+	pfx_m_capture(k);
+	GLint rfb = 0,"""),
+    ("""	double t = dp_now();
+	if (t < pfx.next_log) {""", """	double t = pfx_now();
+	if (t < pfx.next_log) {"""),
+    ("""		pfx.runs = pfx.broken = pfx.captures = pfx.replays = pfx.hidden = pfx.ncov = pfx.nsigf = 0;""",
+     """		sweet_drm_log("sweetgl: PFX targets: %u draws followed, copy %s %dx%d (%u taken), %u times instead of the target, "
+		    "%u too late; %u surfaces drawn into; %u batches dropped by clears (%u waiting)", pfx_ms.recs,
+		    pfx_m.valid ? "valid" : "none", pfx_m.w, pfx_m.h, pfx_ms.copies, pfx_ms.lazy, pfx_ms.late, pf_nsrt,
+		    sweet_clear_dropped, sweet_lazy_dropped);
+		sweet_clear_dropped = sweet_lazy_dropped = 0;
+		memset(&pfx_ms, 0, sizeof(pfx_ms));
+		pfx.runs = pfx.broken = pfx.captures = pfx.replays = pfx.hidden = pfx.ncov = pfx.nsigf = 0;"""),
+    ("""	pfx.active = 0;
+	if (pfx.replayed || pfx.n < PFX_MIN) {
+		return;
+	}
+	if (capture && pfx.match && pfx.track && pfx.n == pfx.hn[pfx.slot]) {
+		pfx_capture(pfx.n, "whole run");
+	}""", """	pfx.active = 0;
+	if (pfx.replayed || pfx.n < PFX_MIN) {
+		pfx_recs_off(0);
+		return;
+	}
+	if (capture && pfx.match && pfx.track && pfx.n == pfx.hn[pfx.slot]) {
+		pfx_capture(pfx.n, "whole run");
+	}
+	pfx_recs_off(0);"""),
+    ("""	if (pfx.on <= 0) {
+		return false;
+	}
+	if (pfx.nprobe < 24""", """	pfx_redir = false;
+	pfx_onrun = false;
+	pfx_sm.n = 0;
+	if (pfx.on <= 0) {
+		return false;
+	}
+	if (pfx.nprobe < 24"""),
+    ("""pfx.adopt >= 4 || dp_now() - pfx.ctx_last < 2.0) {""", """pfx.adopt >= 4 || pfx_now() - pfx.ctx_last < 2.0) {"""),
+    ("""		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other context's names, left there */""",
+     """		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other context's names, left there */
+		pfx_m.tex = pfx_m.fb = 0;
+		pfx_m.w = pfx_m.h = pfx_m.valid = 0;
+		pfx_recs_off(0);"""),
+    ("""		pfx.ctx_last = dp_now();""", """		pfx.ctx_last = pfx_now();"""),
+    ("""	bool on_run = pfx.active && pfx.track && fbo == pfx.fbo;
+	if (!on_run && !sweet_cover.valid) {""", """	bool on_run = pfx.active && pfx.track && fbo == pfx.fbo;
+	if (!on_run && pfx.active && pfx.track && pfx_rec_draw(fbo, mode, itype, indices, first, count)) {
+		return false;
+	}
+	if (!on_run && !sweet_cover.valid) {"""),
+    ("""	uint64_t s = pfx_sig(mode, itype, indices, first, count, prog);
+	if (cover) {""", """	pfx_onrun = on_run && !cover;
+	uint64_t s = pfx_sig(mode, itype, indices, first, count, prog);
+	pfx_onrun = false;
+	if (s != 0 && pfx_sm.n == 1 && pfx_m.valid) {
+		struct pfx_rec *r = &pfx_rec[pfx_sm.rec];
+		pfx_redir = r->on && r->h64 == pfx_m.h64 && r->w == pfx_m.w && r->h == pfx_m.h;
+	}
+	if (cover) {"""),
+    ("""		pfx.tex = pfx.cfb = pfx.prog = 0;
+		pfx.active = pfx.qvalid = 0;""", """		pfx.tex = pfx.cfb = pfx.prog = 0;
+		pfx_m.tex = pfx_m.fb = 0;
+		pfx_m.w = pfx_m.h = pfx_m.valid = 0;
+		pfx_recs_off(0);
+		pfx.active = pfx.qvalid = 0;"""),
+    # what is drawn into, and the draw itself
+    ("""	bool as_set = sgl_auto_scissor(0, NULL, first, count);""",
+     """	pf_draw_note();
+	bool as_set = sgl_auto_scissor(0, NULL, first, count);"""),
+    ("""	bool as_set = sgl_auto_scissor(type, indices, 0, count);""",
+     """	pf_draw_note();
+	bool as_set = sgl_auto_scissor(type, indices, 0, count);"""),
+    ("""	fm_draw(mode, first, count, 0, NULL, false);
+	sweet_cover.valid = 0;""", """	bool pm_on = pfx_m_bind();
+	fm_draw(mode, first, count, 0, NULL, false);
+	pfx_m_unbind(pm_on);
+	sweet_cover.valid = 0;"""),
+    ("""	fm_draw(mode, 0, count, type, indices, true);
+	sweet_cover.valid = 0;""", """	bool pm_on = pfx_m_bind();
+	fm_draw(mode, 0, count, type, indices, true);
+	pfx_m_unbind(pm_on);
+	sweet_cover.valid = 0;"""),
+    ("""		sgl_skip_draw = false;
+		SGL_POST(65);""", """		sgl_skip_draw = false;
+		pfx_recs_off(0);
+		SGL_POST(65);"""),
+    ("""		sgl_skip_draw = false;
+		SGL_POST(67);""", """		sgl_skip_draw = false;
+		pfx_recs_off(0);
+		SGL_POST(67);"""),
+    ("""void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
+{""", """/* round 137: the draw's target is no longer an upload */
+static void
+pf_draw_note(void)
+{
+	GLint fb = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	pf_drawn(fb);
+}
+
+void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
+{"""),
+    ("""	if (texture < TEXSZ_MAX) {
+		tex_rt[texture] = 1;
+	}
+	nat_apply(rctx);        /* the bound""", """	if (texture < TEXSZ_MAX) {
+		tex_rt[texture] = 1;
+	}
+	if (attachment == GL_COLOR_ATTACHMENT0) {
+		GLint afb = fb;
+		if (target == GL_READ_FRAMEBUFFER) {
+			glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &afb);
+		}
+		GLuint *s = pf_fb_slot(afb);
+		if (s != NULL) {
+			*s = texture;
+		}
+		for (int i = 0; i < PFX_RECS; i++) {
+			if (pfx_rec[i].fb == afb) {
+				pfx_rec[i].on = 0;
+			}
+		}
+	}
+	nat_apply(rctx);        /* the bound"""),
+    ("""	WTRACE("Clear fb %d mask %#x color""", """	pfx_clear_note(fb, mask, cc);
+	WTRACE("Clear fb %d mask %#x color"""),
+    ("""		pfx_fb_change(df, 1);
+		pend_clear_before_copy(nm, "blit");""", """		pfx_fb_change(df, 1);
+		pfx_recs_off(pf_drawn(df));
+		pend_clear_before_copy(nm, "blit");"""),
+    ("""	pfx_fb_change(0, 2);    /* round 131: the frame goes to the display: the run ends here */""",
+     """	pfx_fb_change(0, 2);    /* round 131: the frame goes to the display: the run ends here */
+	pfx_tick = 0;"""),
+])

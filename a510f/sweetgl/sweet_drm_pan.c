@@ -144,6 +144,7 @@ struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];      /* round 122: Me
 struct sweet_pass_cur sweet_pass_cur;                           /* round 123: Mesa pan_job.c sets it */
 uint32_t sweet_draw_tag;                                        /* round 124: eagl.c's draw profiler */
 struct sweet_draw_fs sweet_draw_fs;                             /* round 125: its fragment shader */
+uint32_t sweet_clear_dropped, sweet_lazy_dropped;                /* round 137: batches a full clear dropped */
 
 /*
  * Round 123: GPU time per kind of render pass. Each fragment submit keeps

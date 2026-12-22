@@ -827,3 +827,128 @@ sweet_tex_resource(unsigned tex)
 }
 #endif"""),
 ])
+
+# Round 137 (speed): a batch that nobody may need. eagl.c draws the home
+# screen's masked wallpaper layer (1194x1163, ~7.4 ms) from its own copy when
+# the target would hold the same pixels again; the target's batch then stays
+# open ("lazy"): the frame's flush skips it, anything that reads or writes
+# the target still submits it first (the usual dependencies), and a full
+# clear or the end of the target drops it. A full color clear now drops every batch
+# whose draws only had color as their effect (round 127's list) instead of
+# drawing a quad over them. include/sweet_pass.h.
+edit('src/gallium/drivers/panfrost/pan_job.h', [
+    ("""   unsigned sweet_row;
+   uint64_t sweet_uid;""", """   unsigned sweet_row;
+   uint64_t sweet_uid;
+
+   /* A510F round 137: a frame flush leaves this batch open */
+   bool sweet_lazy;"""),
+    ("""struct panfrost_batch *panfrost_get_batch_for_fbo(struct panfrost_context *ctx);""",
+     """struct panfrost_batch *panfrost_get_batch_for_fbo(struct panfrost_context *ctx);
+
+/* A510F round 137: drop a batch that a full clear is about to overwrite (true: dropped) */
+bool sweet_drop_cleared(struct panfrost_context *ctx, struct panfrost_batch *batch,
+                        unsigned buffers, uint32_t color_mask);"""),
+])
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""void
+panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+{""", """#ifdef __APPLE__
+static bool
+sweet_only_color0(const struct panfrost_batch *batch)
+{
+   return !batch->sweet_unkillable && batch->compute_count == 0 && batch->key.nr_cbufs == 1 &&
+          batch->key.cbufs[0].texture != NULL && batch->key.zsbuf.texture == NULL;
+}
+
+bool
+sweet_drop_cleared(struct panfrost_context *ctx, struct panfrost_batch *batch,
+                   unsigned buffers, uint32_t color_mask)
+{
+   if (!(buffers & PIPE_CLEAR_COLOR0) || (color_mask & 0xf) != 0xf || !sweet_only_color0(batch))
+      return false;
+   if (batch->sweet_lazy)
+      sweet_lazy_dropped++;
+   sweet_clear_dropped++;
+   panfrost_batch_cleanup(ctx, batch);
+   return true;
+}
+
+/* the open batch that renders into prsrc may wait until something needs it (false: there is none) */
+bool sweet_lazy_batch(struct pipe_context *pipe, struct pipe_resource *prsrc);
+
+bool
+sweet_lazy_batch(struct pipe_context *pipe, struct pipe_resource *prsrc)
+{
+   struct panfrost_context *ctx = pan_context(pipe);
+   struct hash_entry *ent = _mesa_hash_table_search(ctx->writers, pan_resource(prsrc));
+   struct panfrost_batch *batch = ent ? ent->data : NULL;
+   if (!batch || !batch->seqnum || !sweet_only_color0(batch) || batch->key.cbufs[0].texture != prsrc)
+      return false;
+   batch->sweet_lazy = true;
+   return true;
+}
+#endif
+
+void
+panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+{"""),
+    ("""   SWEET_WHY(sweet_all);
+   panfrost_batch_submit(ctx, batch);
+
+   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+      if (ctx->batches.slots[i].seqnum) {""", """#ifdef __APPLE__
+   const bool sweet_frame = strcmp(reason, "Gallium flush") == 0;
+#else
+   const bool sweet_frame = false;
+#endif
+   SWEET_WHY(sweet_all);
+   if (!(sweet_frame && batch->sweet_lazy))
+      panfrost_batch_submit(ctx, batch);
+
+   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+      if (sweet_frame && ctx->batches.slots[i].sweet_lazy) {
+#ifdef __APPLE__
+         /* its texture is gone (only the batch holds it): nobody can ask for it */
+         if (p_atomic_read(&ctx->batches.slots[i].key.cbufs[0].texture->reference.count) == 1) {
+            sweet_lazy_dropped++;
+            panfrost_batch_cleanup(ctx, &ctx->batches.slots[i]);
+         }
+#endif
+         continue;
+      }
+      if (ctx->batches.slots[i].seqnum) {"""),
+])
+edit('src/gallium/drivers/panfrost/pan_context.c', [
+    ("""   /* At the start of the batch, we can clear for free */
+   if (batch->draw_count == 0) {""", """#ifdef __APPLE__
+   if (batch->draw_count > 0 && !scissor_state &&
+       sweet_drop_cleared(ctx, batch, buffers, color_clear_mask)) {
+      batch = panfrost_get_batch_for_fbo(ctx);
+      if (!batch)
+         return;
+   }
+#endif
+
+   /* At the start of the batch, we can clear for free */
+   if (batch->draw_count == 0) {"""),
+])
+edit('src/mesa/main/texobj.c', [
+    ("""   struct gl_texture_object *t = _mesa_lookup_texture(ctx, tex);
+   return t != NULL ? (void *)t->pt : NULL;
+}""", """   struct gl_texture_object *t = _mesa_lookup_texture(ctx, tex);
+   return t != NULL ? (void *)t->pt : NULL;
+}
+
+/* A510F round 137 (sweet_pass.h): the open batch that renders into texture tex may wait */
+bool sweet_lazy_batch(struct pipe_context *pipe, struct pipe_resource *prsrc);
+int sweet_lazy_writer(unsigned tex);
+
+int
+sweet_lazy_writer(unsigned tex)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   void *rsrc = sweet_tex_resource(tex);
+   return rsrc != NULL && sweet_lazy_batch(ctx->pipe, rsrc);
+}"""),
+])

@@ -2591,3 +2591,17 @@ the GPU side together. Each round measures before the next change.
 - boot-args: accessoryupdaterd (was accessoryupdater) refused.
 - 0150: free-list backstop 4 MB.
 - sweetgl unchanged (r135 build).
+
+## Round 136 RESULT
+
+- Swipe 20.0 / 20.0 / 19.4 fps (same build as r135). The off-CPU sampler found no lock or fence wait worth fixing: the display thread's only long wait inside a frame is the framebuffer swap call, ~7 ms.
+- Correction to r134/r135: "GPU ~23 ms, display thread ~31 ms, neither saturated" divided by all frames of the phase, including the cheap ~10 Hz clock-hand frames (~0 GPU). Per swipe frame (~49 ms): GPU ~40-42 ms, display thread ~40 ms of CPU + ~7 ms swap wait. Both are nearly saturated; 30 fps needs both under 33 ms.
+- ~28 ms of the GPU time is the wallpaper, the same in every frame (first screen pass ~20.5 ms, masked 1194x1163 layer ~7.4 ms). PFX made 0 replays in swipes: a reused texture name marked as render target for good, the masked layer being a real render target, and surface imports over 16 KiB.
+- Clock reads are system calls here: ~183 of 6157 ticks, ~2 ms per swipe frame, partly our own per-draw ones.
+
+## Round 137
+
+- eagl.c (adapt.py): PFX covers the wallpaper with its masked layer. pf_rt[] (drawn into since the last upload) replaces the permanent mark; offscreen targets cleared inside a run are followed by fingerprint (pfx_rec) and copied with the screen (pfx_m); big surface imports go by seed + 64 samples unless the GPU ever drew into the surface; one clock read per 32 draws.
+- Mesa (mesa-fixup.py): sweet_lazy_writer keeps the replaced target's batch open over frame flushes; a reader still submits it; a full clear or the texture's end drops it. Full clears drop pending color-only batches in general instead of drawing a quad.
+- Host test (real GLES, NVIDIA and llvmpipe): synthetic swipe frames, cache on vs off, 0 differing bytes above 1/255; the replaced target is filled with magenta to prove nobody reads it; no stale replay after the layer moves or its surface is repainted.
+- Expect: GPU ~40 -> ~20 ms per swipe frame. fps then stays limited by the display thread (~47 ms with the swap): round 138.

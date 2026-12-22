@@ -120,4 +120,13 @@ int sweet_live_probe(const void *rt, uint64_t uid, uint32_t draws);
 /* the resource of GL texture tex in the current context (Mesa texobj.c), NULL: none */
 void *sweet_tex_resource(unsigned tex);
 
+/*
+ * Round 137: the open batch that renders into texture tex stays open over
+ * frame flushes until something reads or writes the texture (1), or there is
+ * no such batch (0). Counters: batches dropped by a full clear, and how many
+ * of them were waiting like this.
+ */
+int sweet_lazy_writer(unsigned tex);
+extern uint32_t sweet_clear_dropped, sweet_lazy_dropped;
+
 #endif
