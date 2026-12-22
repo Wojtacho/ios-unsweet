@@ -77,18 +77,19 @@ e = [x for x in cc if x["file"].endswith("state_tracker/st_manager.c")][0]
 print("\n".join(shlex.quote(a) for a in shlex.split(e["command"]) if a.startswith("-D")))
 ' "$B/compile_commands.json" > "$O/mesa-defines.rsp"
 python3 -I "$O/src/gen-dispatch.py" "$O/src/ios-dispatch.txt" "$M/include" "$O/bridge.nm" "$O/src/dispatch.c"
+python3 -I "$H/gen-worker.py" "$O/src/ios-dispatch.txt" "$M/include" "$O/src/eagl.h" "$O/src/dispatch.c" "$O/src/worker.c"
 
 XCC="$CC -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0"
 INC="-I$H/include -I$H -I$O/src -I$M/include -I$M/src -I$M/src/mesa -I$M/src/mapi
 	-I$M/src/gallium/include -I$M/src/gallium/auxiliary -I$M/src/gallium/drivers
 	-I$M/src/gallium/winsys -I$B/src -I$B/src/mesa -I$B/src/mapi"
-for f in "$O/src/sweetgl" "$O/src/eagl" "$O/src/layerdump" "$O/src/dispatch" "$H/sweet_drm_pan"; do
+for f in "$O/src/sweetgl" "$O/src/eagl" "$O/src/layerdump" "$O/src/dispatch" "$O/src/worker" "$H/sweet_drm_pan"; do
 	$XCC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o"
 done
 printf '_sweetgl_init\n_sweetgl_create\n_sweetgl_make_current\n_sweetgl_destroy\n_sweetgl_selftest\n' > "$O/exports.txt"
 $CXX -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -dynamiclib -dead_strip -Wl,-not_for_dyld_shared_cache \
 	-install_name /usr/lib/sweetgl.dylib -exported_symbols_list "$O/exports.txt" \
-	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_drm_pan.o" "$O/eagl.o" "$O/layerdump.o" "$O/dispatch.o" \
+	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_drm_pan.o" "$O/eagl.o" "$O/layerdump.o" "$O/dispatch.o" "$O/worker.o" \
 	$LIBS \
 	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES \
 	-framework CoreGraphics -lobjc -lc++

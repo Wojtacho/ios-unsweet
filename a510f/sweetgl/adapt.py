@@ -6332,3 +6332,113 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
      """	pfx_fb_change(0, 2);    /* round 131: the frame goes to the display: the run ends here */
 	pfx_tick = 0;"""),
 ])
+
+
+# Round 138 (speed): CA's GL calls run on a worker thread (worker.h,
+# gen-worker.py). The display thread spent ~40 ms of CPU per swipe frame,
+# ~18 ms of it in here. CA gets sgw_fill's table; the EAGL methods that
+# touch GL go to the worker too, so contexts are only ever current there.
+edit('eagl.c', [
+    ("""#include "sweetgl.h"
+""", """#include "sweetgl.h"
+#include "sgw.h"
+"""),
+    ("""static id
+m_init(id self, SEL cmd, NSUInteger api, id props)
+{
+	struct sweetgl_ctx *ctx = api >= 2 && sweetgl_init() ? sweetgl_create((int)api, NULL) : NULL;""",
+     """/* round 138: these run on the worker */
+static void
+gw_create(void *p)
+{
+	struct { int api; struct sweetgl_ctx *ctx; } *a = p;
+	a->ctx = sweetgl_init() ? sweetgl_create(a->api, NULL) : NULL;
+}
+
+static void
+gw_destroy(void *p)
+{
+	struct sgl_context *c = p;
+	pfx_ctx_gone(c);
+	if (sgl_current == c) {
+		sgl_bind(NULL);
+	}
+	sweetgl_destroy(c->ctx);
+}
+
+static void
+gw_unbind(void *p)
+{
+	(void)p;
+	if (sgl_current) {
+		sgl_bind(NULL);
+	}
+}
+
+struct gw_surf {
+	struct sgl_context *c;
+	IOSurfaceRef s;
+	GLenum target, format, type;
+	uint32_t plane;
+	const char *why;
+	bool attach, ok;
+};
+
+static void
+gw_surface(void *p)
+{
+	struct gw_surf *a = p;
+	SGL_CUR(a->c);
+	if (a->attach) {
+		pfx_fb_change(0, 2);
+	}
+	a->ok = bind_surface(a->s, SGL_TGT(a->target), a->format, a->type, a->plane, a->why);
+}
+
+static id
+m_init(id self, SEL cmd, NSUInteger api, id props)
+{
+	struct { int api; struct sweetgl_ctx *ctx; } mk = {(int)api, NULL};
+	if (api >= 2) {
+		sgw_call(gw_create, &mk);
+	}
+	struct sweetgl_ctx *ctx = mk.ctx;"""),
+    ("""		memcpy(c->disp, sgl_dispatch, sizeof(c->disp));""", """		sgw_fill(c->disp);"""),
+    ("""	pfx_ctx_gone(c);
+	if (sgl_current == c) {
+		sgl_bind(NULL);
+	}
+	sweetgl_destroy(c->ctx);
+	free(c);
+	/* EAGLContext's""", """	sgw_call(gw_destroy, c);
+	sgw_ctx_gone(c);
+	free(c);
+	/* EAGLContext's"""),
+    ("""	SGL_CUR(c);
+	return bind_surface(s, SGL_TGT((GLenum)target), (GLenum)format, (GLenum)type, plane, "texImageIOSurface");""",
+     """	struct gw_surf a = {c, s, (GLenum)target, (GLenum)format, (GLenum)type, plane, "texImageIOSurface", false, false};
+	sgw_call(gw_surface, &a);
+	return a.ok;"""),
+    ("""	SGL_CUR(c);
+	pfx_fb_change(0, 2);
+	return bind_surface(s, SGL_TGT((GLenum)target), 0, 0, 0, "attachImage");""",
+     """	struct gw_surf a = {c, s, (GLenum)target, 0, 0, 0, "attachImage", true, false};
+	sgw_call(gw_surface, &a);
+	return a.ok;"""),
+    ("""	if (c) {
+		sgl_bind(c);
+		current_eagl = eagl;
+		return YES;
+	}
+	if (sgl_current) {
+		sgl_bind(NULL);
+	}
+	current_eagl = nil;""", """	if (c) {
+		current_eagl = eagl;    /* its calls make it current on the worker */
+		return YES;
+	}
+	if (current_eagl) {
+		sgw_call(gw_unbind, NULL);
+	}
+	current_eagl = nil;"""),
+])

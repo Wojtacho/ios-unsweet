@@ -2605,3 +2605,11 @@ the GPU side together. Each round measures before the next change.
 - Mesa (mesa-fixup.py): sweet_lazy_writer keeps the replaced target's batch open over frame flushes; a reader still submits it; a full clear or the texture's end drops it. Full clears drop pending color-only batches in general instead of drawing a quad.
 - Host test (real GLES, NVIDIA and llvmpipe): synthetic swipe frames, cache on vs off, 0 differing bytes above 1/255; the replaced target is filled with magenta to prove nobody reads it; no stale replay after the layer moves or its surface is repainted.
 - Expect: GPU ~40 -> ~20 ms per swipe frame. fps then stays limited by the display thread (~47 ms with the swap): round 138.
+
+## Round 138
+
+- worker.h, gen-worker.py (new), eagl.c (adapt.py): CA's GL calls run on one worker thread ("sweetgl.worker", priority 60). CA gets a second dispatch table: 108 slots queued, 29 queued with a copy of their array, 11 by hand (draws copy their client vertices and indices, glGenTextures/Framebuffers hand out names from a stock), 144 wait for their result. EAGL's texImageIOSurface, attachImage, create and dealloc run there too, so a context is only ever current on the worker. glFlush waits for the queue: the swap comes after the frame's jobs are submitted.
+- Why: ~18 of the display thread's ~40 ms per swipe frame are in Mesa, eagl.c and their ioctls.
+- Host test (real GLES, NVIDIA and llvmpipe): random frames through both tables, every client buffer overwritten right after its call, a second thread calling in: identical pixels, no GL errors, no ASan/UBSan/TSan reports.
+- "sweetgl: WORKER" every 10 s: time flushes waited, calls, draws, and which calls still make CA wait. SWEETGL_WORKER=0: off.
+- Expect: display thread ~40 -> ~25 ms per swipe frame.
