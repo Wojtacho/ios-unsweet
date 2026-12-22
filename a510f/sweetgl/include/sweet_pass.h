@@ -140,4 +140,10 @@ void *sweet_tex_resource(unsigned tex);
 int sweet_lazy_writer(unsigned tex);
 extern uint32_t sweet_clear_dropped, sweet_lazy_dropped;
 
+/*
+ * Round 144: drop the open batch that renders into texture tex (1), or
+ * there is none that may be dropped (0). lazy: only one that waits as above.
+ */
+int sweet_kill_writer(unsigned tex, int lazy);
+
 #endif

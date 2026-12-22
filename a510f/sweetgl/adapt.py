@@ -6982,3 +6982,807 @@ pn_end(void)
 	pn.replays++;
 	pfx.hidden"""),
 ])
+
+
+# Round 144 (speed): targets whose old content nobody needs (LZ). r142: the
+# masked wallpaper layer came from its copy in 111 frames per 10 s, but Mesa
+# dropped its own batch only 30 times. CA draws a 48x48 corner (a widget's
+# blur) into the same pooled 1194x1164 texture next, without a clear, so the
+# layer (~7.6 ms) had to be rendered under it. And a target that CA clears in
+# full and then draws one small thing into was cleared, and stored, in full
+# (1.6-1.9 ms: ~90 times per swipe phase, 253 in the App Library one).
+# Now, when the first draw after either is small, the batch is dropped (the
+# clear is not made) and only the area around the draw is put back, from the
+# copy or as the clear colour. The rest follows when something may read it:
+# a draw that samples outside that area (its texture coordinates are looked
+# at), a copy, a read back, an upload, or once draws cover half the target.
+edit('eagl.c', [
+    ("""static void pfx_recs_off(unsigned tex);         /* round 137 (adapt.py): 0: all */""",
+     """static void pfx_recs_off(unsigned tex);         /* round 137 (adapt.py): 0: all */
+static bool lz_clear(unsigned mask, const float cc[4], bool sc_on, const int sc[4]);    /* round 144 (above the GL headers: plain types) */
+static void lz_touch(unsigned tex);       /* its whole content is about to be read or changed (0: any texture's) */
+static void lz_touch_read_fb(void);"""),
+    # held clears and direct ones
+    ("""	glClear(pend_clear.mask);
+	glClearColor(cc[0], cc[1], cc[2], cc[3]);""", """	if (!lz_clear(pend_clear.mask, pend_clear.cc, pend_clear.sc_on, pend_clear.sc)) {
+		glClear(pend_clear.mask);
+	}
+	glClearColor(cc[0], cc[1], cc[2], cc[3]);"""),
+    ("""	glClear(mask);
+	SGL_POST(10);
+}""", """	if (!lz_clear(mask, cc, glIsEnabled(GL_SCISSOR_TEST), sc)) {
+		glClear(mask);
+	}
+	SGL_POST(10);
+}"""),
+    # the copy changes: what still depends on it is completed first
+    ("""	if (pfx_m.off || (pfx_m.valid && pfx_m.h64 == r->h64)) {
+		return;
+	}""", """	if (pfx_m.off || (pfx_m.valid && pfx_m.h64 == r->h64)) {
+		return;
+	}
+	lz_touch(0);"""),
+    ("""	pfx_ms.lazy++;
+	return true;
+}""", """	pfx_ms.lazy++;
+	lz_waits(r->tex, r->w, r->h);
+	return true;
+}"""),
+    ("""/* sample our copy for this draw; the target's own batch stays pending in Mesa */""",
+     """static void lz_waits(GLuint tex, int w, int h);
+
+/* sample our copy for this draw; the target's own batch stays pending in Mesa */"""),
+    # the cache's full-screen draw, for any texture and a part of the target
+    ("""/* one opaque full-screen draw of the cache (every state it touches is put back) */
+static void
+pfx_blit(void)
+{""", """/* one opaque draw of tex over a w x h target, inside the scissor box sc if any (every state it touches is put back) */
+static void
+pfx_quad(GLuint tex, int w, int h, const GLint *sc)
+{"""),
+    ("""	    a_stride = 0, a_buf = 0, vp[4] = {0};
+	void *a_ptr = NULL;""", """	    a_stride = 0, a_buf = 0, vp[4] = {0}, osc[4] = {0};
+	void *a_ptr = NULL;"""),
+    ("""	glUseProgram(pfx.prog);
+	glBindTexture(GL_TEXTURE_2D, pfx.tex);""", """	if (sc != NULL) {
+		glGetIntegerv(GL_SCISSOR_BOX, osc);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(sc[0], sc[1], sc[2], sc[3]);
+	}
+	glUseProgram(pfx.prog);
+	glBindTexture(GL_TEXTURE_2D, tex);"""),
+    ("""	glViewport(0, 0, 1080, 1920);
+	sweet_cover.x0 = 0.0f;
+	sweet_cover.y0 = 0.0f;
+	sweet_cover.x1 = 1080.0f;
+	sweet_cover.y1 = 1920.0f;
+	sweet_cover.valid = 1;
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	sweet_cover.valid = 0;""", """	glViewport(0, 0, w, h);
+	sweet_cover.x0 = 0.0f;
+	sweet_cover.y0 = 0.0f;
+	sweet_cover.x1 = (float)w;
+	sweet_cover.y1 = (float)h;
+	sweet_cover.valid = sc == NULL;
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	sweet_cover.valid = 0;
+	if (sc != NULL) {
+		glScissor(osc[0], osc[1], osc[2], osc[3]);
+		glDisable(GL_SCISSOR_TEST);
+	}"""),
+    ("""	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glActiveTexture((GLenum)active);
+	glUseProgram((GLuint)prog);
+}
+
+static void
+pfx_log(void)
+{""", """	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glActiveTexture((GLenum)active);
+	glUseProgram((GLuint)prog);
+}
+
+static void
+pfx_blit(void)
+{
+	pfx_quad(pfx.tex, 1080, 1920, NULL);
+}
+
+/* ---- round 144: targets whose old content nobody needs ---- */
+#define LZ_N 8
+#define LZ_MINPX 400000
+static struct lz {
+	GLuint tex;
+	uint32_t tver;
+	int st;                 /* 0 free, 1 nothing done yet (its batch waits in Mesa, or its clear is held here), 2 only the box is right */
+	int base;               /* what the rest holds: 0 the masked layer's copy, 1 the clear colour */
+	int w, h, x0, y0, x1, y1;
+	uint64_t h64;
+	GLfloat cc[4];
+	unsigned key, stamp;
+} lz[LZ_N];
+static int lz_used, lz_on = -1;
+static unsigned lz_stamp;
+/* first draws after which a target was then drawn in full: not split up again for a while */
+static struct { unsigned key; int bad; } lz_hist[32];
+static struct { unsigned layers, clears, big, grew, fills, inside, outside, touched, asked; double mpx, saved; } lz_ms;
+static GLuint lz_fb;
+static void *lz_fb_ctx;
+
+static void
+lz_free(struct lz *e)
+{
+	e->st = 0;
+	lz_used--;
+}
+
+static struct lz *
+lz_of(GLuint tex)
+{
+	for (int i = 0; lz_used > 0 && i < LZ_N; i++) {
+		if (lz[i].st != 0 && lz[i].tex == tex) {
+			if (lz[i].tver == pf_tver[tex]) {
+				return &lz[i];
+			}
+			lz_free(&lz[i]);        /* deleted or given new storage */
+		}
+	}
+	return NULL;
+}
+
+/* the box of e's target as if its old content had been there all along (the target is the bound draw framebuffer) */
+static void
+lz_fill(struct lz *e, int x0, int y0, int x1, int y1)
+{
+	if (x1 <= x0 || y1 <= y0) {
+		return;
+	}
+	const GLint box[4] = {x0, y0, x1 - x0, y1 - y0};
+	lz_ms.fills++;
+	lz_ms.mpx += (double)box[2] * box[3] * 1e-6;
+	if (e->base == 0) {
+		if (!pfx_m.valid || pfx_m.h64 != e->h64) {
+			static unsigned told;
+			if (told++ < 8) {
+				sweet_drm_log("sweetgl: LZ tex %u: its layer's copy is gone", e->tex);
+			}
+			return;
+		}
+		static const GLint own[8] = {GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_RED, GL_GREEN, GL_BLUE,
+		    GL_ALPHA};
+		GLint active = GL_TEXTURE0, bound = 0;
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+		glActiveTexture(GL_TEXTURE0);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		glBindTexture(GL_TEXTURE_2D, pfx_m.tex);
+		for (int i = 0; i < 8; i++) {
+			glTexParameteri(GL_TEXTURE_2D, pfx_pn[i], own[i]);
+		}
+		memset(pfx_m.par, 0, sizeof(pfx_m.par));        /* pfx_m_bind sets its own again */
+		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+		glActiveTexture((GLenum)active);
+		pfx_quad(pfx_m.tex, e->w, e->h, box);
+		return;
+	}
+	GLfloat cc[4] = {0};
+	GLint sc[4] = {0};
+	GLboolean cm[4] = {1, 1, 1, 1}, on = glIsEnabled(GL_SCISSOR_TEST);
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	glClearColor(e->cc[0], e->cc[1], e->cc[2], e->cc[3]);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	if (box[0] <= 0 && box[1] <= 0 && x1 >= e->w && y1 >= e->h) {
+		glDisable(GL_SCISSOR_TEST);     /* all of it: a real clear */
+	} else {
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(box[0], box[1], box[2], box[3]);
+	}
+	glClear(GL_COLOR_BUFFER_BIT);
+	glClearColor(cc[0], cc[1], cc[2], cc[3]);
+	glColorMask(cm[0], cm[1], cm[2], cm[3]);
+	glScissor(sc[0], sc[1], sc[2], sc[3]);
+	if (on) {
+		glEnable(GL_SCISSOR_TEST);
+	} else {
+		glDisable(GL_SCISSOR_TEST);
+	}
+}
+
+/* the box becomes right too: what it adds to e's, as up to four strips */
+static void
+lz_grow(struct lz *e, int x0, int y0, int x1, int y1)
+{
+	if (e->x1 <= e->x0) {
+		lz_fill(e, x0, y0, x1, y1);
+	} else {
+		x0 = x0 < e->x0 ? x0 : e->x0;
+		y0 = y0 < e->y0 ? y0 : e->y0;
+		x1 = x1 > e->x1 ? x1 : e->x1;
+		y1 = y1 > e->y1 ? y1 : e->y1;
+		lz_fill(e, x0, y0, x1, e->y0);
+		lz_fill(e, x0, e->y1, x1, y1);
+		lz_fill(e, x0, e->y0, e->x0, e->y1);
+		lz_fill(e, e->x1, e->y0, x1, e->y1);
+	}
+	e->x0 = x0;
+	e->y0 = y0;
+	e->x1 = x1;
+	e->y1 = y1;
+}
+
+/* all of e's target becomes right, whatever framebuffer is bound now */
+static void
+lz_whole(struct lz *e)
+{
+	if (e->st == 1 && e->base == 0) {
+		lz_free(e);             /* its batch still has everything */
+		return;
+	}
+	GLint dfb = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+	if (lz_fb == 0 || lz_fb_ctx != sgl_current) {
+		glGenFramebuffers(1, &lz_fb);
+		lz_fb_ctx = sgl_current;
+	}
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, lz_fb);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->tex, 0);
+	lz_grow(e, 0, 0, e->w, e->h);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
+	lz_free(e);
+}
+
+static void
+lz_touch(GLuint tex)
+{
+	if (lz_used == 0 || sgl_current != pfx.ctx) {
+		return;
+	}
+	if (tex != 0) {
+		struct lz *e = tex < 8192 ? lz_of(tex) : NULL;
+		if (e != NULL) {
+			lz_ms.touched++;
+			lz_whole(e);
+		}
+		return;
+	}
+	for (int i = 0; i < LZ_N; i++) {
+		if (lz[i].st != 0 && lz_of(lz[i].tex) == &lz[i]) {
+			lz_ms.touched++;
+			lz_whole(&lz[i]);
+		}
+	}
+}
+
+/* a copy or read back from the bound read framebuffer comes */
+static void
+lz_touch_read_fb(void)
+{
+	if (lz_used == 0 || sgl_current != pfx.ctx) {
+		return;
+	}
+	GLint fb = 0;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &fb);
+	GLuint *s = pf_fb_slot(fb);
+	lz_touch(s != NULL ? *s : 0);   /* not known: all */
+}
+
+static struct lz *
+lz_new(GLuint tex, int w, int h, int base)
+{
+	struct lz *e = lz_of(tex), *old = NULL;
+	for (int i = 0; i < LZ_N && e == NULL; i++) {
+		if (lz[i].st == 0) {
+			e = &lz[i];
+			lz_used++;
+		} else if (old == NULL || lz[i].stamp < old->stamp) {
+			old = &lz[i];
+		}
+	}
+	if (e == NULL) {
+		e = old;
+		if (lz_of(e->tex) == e) {
+			lz_whole(e);
+		}
+		lz_used++;
+	}
+	*e = (struct lz){.tex = tex, .tver = pf_tver[tex], .st = 1, .base = base, .w = w, .h = h, .stamp = ++lz_stamp};
+	return e;
+}
+
+static bool
+lz_enabled(void)
+{
+	if (lz_on < 0) {
+		const char *e = getenv("SWEETGL_LZ");
+		lz_on = !(e != NULL && e[0] == '0');
+	}
+	return lz_on > 0 && pfx.on > 0 && pfx.ctx != NULL && pfx.ctx == sgl_current;
+}
+
+/* the layer in tex came from its copy, its own batch waits in Mesa */
+static void
+lz_waits(GLuint tex, int w, int h)
+{
+	if (lz_enabled() && tex < 8192 && w * h >= LZ_MINPX) {
+		lz_new(tex, w, h, 0)->h64 = pfx_m.h64;
+	}
+}
+
+/* the bound draw framebuffer gets a clear (sc_on: inside sc): true when it is held here */
+static bool
+lz_clear(GLbitfield mask, const GLfloat cc[4], bool sc_on, const GLint sc[4])
+{
+	if (!lz_enabled() || !(mask & GL_COLOR_BUFFER_BIT)) {
+		return false;
+	}
+	GLint fb = 0;
+	GLboolean cm[4] = {0};
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	GLuint t = pf_fb_tex(fb);
+	if (t == 0 || t >= 8192 || t >= TEXSZ_MAX) {
+		return false;
+	}
+	int w = tex_w[t], h = tex_h[t];
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	bool full = cm[0] && cm[1] && cm[2] && cm[3] &&
+	    (!sc_on || (sc[0] <= 0 && sc[1] <= 0 && sc[0] + sc[2] >= w && sc[1] + sc[3] >= h));
+	struct lz *e = lz_of(t);
+	if (!full) {
+		if (e != NULL) {
+			lz_whole(e);
+		}
+		return false;
+	}
+	if (e != NULL) {
+		lz_free(e);             /* all of it is overwritten */
+	}
+	if (mask != GL_COLOR_BUFFER_BIT || w * h < LZ_MINPX || tex_src[t].kind != 't' || nat_tex[t] || is_blur_s[t]) {
+		return false;
+	}
+	memcpy(lz_new(t, w, h, 1)->cc, cc, sizeof(GLfloat) * 4);
+	return true;
+}
+
+/* how a program's textures 0-3 get their coordinates (kept per link) */
+struct lz_prog {
+	uint32_t ver;
+	int8_t ok[4];           /* vertex_texcoordN * texmatN.xy + texmatN.zw, nothing else (texture 0: plus a blur's offsets) */
+	GLint samp[4], attr[4], mat[4], arg, off, noff;
+};
+static struct lz_prog *lz_pi[PROG_MAX];
+
+/* every texture2D*(textureK, X) of the fragment shader has X = texcoordK_0, or tcK_0 clamped from it */
+static bool
+lz_src_ok(const char *s, int k, bool *offs)
+{
+	char tex[16], c1[32], c2[32], as[32], cl[96];
+	bool any = false;
+	snprintf(tex, sizeof(tex), "texture%d", k);
+	snprintf(c1, sizeof(c1), "texcoord%d_0", k);
+	snprintf(c2, sizeof(c2), "tc%d_0", k);
+	snprintf(as, sizeof(as), "tc%d_0 =", k);
+	snprintf(cl, sizeof(cl), " clamp(texcoord%d_0, coord_arg.xy, coord_arg.zw);", k);
+	for (const char *p = s; (p = strstr(p, as)) != NULL; p += strlen(as)) {
+		if (strncmp(p + strlen(as), cl, strlen(cl)) != 0) {
+			return false;
+		}
+	}
+	for (const char *p = s; (p = strstr(p, tex)) != NULL; p += strlen(tex)) {
+		const char *q = p + strlen(tex);
+		if ((*q >= '0' && *q <= '9') || (*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || *q == '_') {
+			continue;               /* texture2D, texture10 */
+		}
+		if (p == s || p[-1] != '(') {
+			if (p != s && p[-1] == ' ' && (*q == ';' || *q == ',')) {
+				continue;       /* its declaration */
+			}
+			return false;
+		}
+		if (*q != ',') {
+			return false;
+		}
+		q += strspn(q, ", ");
+		size_t n = strcspn(q, " ,)*+-/.([");
+		if (q[n] != ')') {
+			return false;
+		}
+		any = true;
+		if ((n == strlen(c1) && strncmp(q, c1, n) == 0) || (n == strlen(c2) && strncmp(q, c2, n) == 0)) {
+			continue;
+		}
+		if (k == 0 && n > 8 && strncmp(q, "texcoord", 8) == 0 && strspn(q + 8, "0123456789") == n - 8) {
+			*offs = true;   /* a blur's taps */
+			continue;
+		}
+		return false;
+	}
+	return any;
+}
+
+static char *
+lz_source(GLint prog, GLenum want)
+{
+	GLuint sh[4] = {0};
+	GLsizei n = 0;
+	glGetAttachedShaders((GLuint)prog, 4, &n, sh);
+	for (GLsizei i = 0; i < n; i++) {
+		GLint type = 0, len = 0;
+		glGetShaderiv(sh[i], GL_SHADER_TYPE, &type);
+		glGetShaderiv(sh[i], GL_SHADER_SOURCE_LENGTH, &len);
+		char *s = (GLenum)type == want && len > 0 ? malloc((size_t)len + 1) : NULL;
+		if (s != NULL) {
+			s[0] = 0;
+			glGetShaderSource(sh[i], len + 1, NULL, s);
+			return s;
+		}
+	}
+	return NULL;
+}
+
+static struct lz_prog *
+lz_info(GLint prog)
+{
+	if (prog <= 0 || prog >= PROG_MAX || prog >= 4096) {
+		return NULL;
+	}
+	struct lz_prog *pi = lz_pi[prog];
+	if (pi != NULL && pi->ver == pf_pver[prog]) {
+		return pi;
+	}
+	if (pi == NULL && (pi = lz_pi[prog] = malloc(sizeof(*pi))) == NULL) {
+		return NULL;
+	}
+	memset(pi, 0, sizeof(*pi));
+	pi->ver = pf_pver[prog];
+	char *vs = lz_source(prog, GL_VERTEX_SHADER), *fs = lz_source(prog, GL_FRAGMENT_SHADER);
+	pi->arg = glGetUniformLocation((GLuint)prog, "coord_arg");
+	pi->off = glGetUniformLocation((GLuint)prog, "offset");
+	if (pi->off < 0) {
+		pi->off = glGetUniformLocation((GLuint)prog, "offset[0]");
+	}
+	for (int k = 0; k < 4; k++) {
+		char nm[32], ex[96];
+		bool offs = false;
+		snprintf(nm, sizeof(nm), "texture%d", k);
+		pi->samp[k] = glGetUniformLocation((GLuint)prog, nm);
+		snprintf(nm, sizeof(nm), "vertex_texcoord%d", k);
+		pi->attr[k] = glGetAttribLocation((GLuint)prog, nm);
+		snprintf(nm, sizeof(nm), "texmat%d", k);
+		pi->mat[k] = glGetUniformLocation((GLuint)prog, nm);
+		if (pi->samp[k] < 0 || pi->attr[k] < 0 || pi->mat[k] < 0 || vs == NULL || fs == NULL ||
+		    !lz_src_ok(fs, k, &offs)) {
+			continue;
+		}
+		snprintf(ex, sizeof(ex), "vertex_texcoord%d * texmat%d.xy + texmat%d.zw;", k, k, k);
+		if (strstr(vs, ex) == NULL || (offs && (pi->off < 0 || strstr(vs, "offset[") == NULL))) {
+			continue;
+		}
+		if (offs) {
+			GLint nu = 0;
+			glGetProgramiv((GLuint)prog, GL_ACTIVE_UNIFORMS, &nu);
+			for (GLint i = 0; i < nu; i++) {
+				char un[64];
+				GLsizei len = 0;
+				GLint sz = 0;
+				GLenum ty = 0;
+				glGetActiveUniform((GLuint)prog, (GLuint)i, sizeof(un), &len, &sz, &ty, un);
+				if (strncmp(un, "offset", 6) == 0 && (un[6] == 0 || un[6] == '[') && ty == GL_FLOAT_VEC2) {
+					pi->noff = sz;
+				}
+			}
+			if (pi->noff <= 0) {
+				continue;
+			}
+		}
+		pi->ok[k] = 1;
+	}
+	free(vs);
+	free(fs);
+	return pi;
+}
+
+/* the pixels of e's target that this draw's texture k reads: false when that cannot be told */
+static bool
+lz_reads(const struct lz *e, GLint prog, const struct lz_prog *pi, int k, GLenum itype, const void *indices, GLint first,
+    GLsizei count, float b[4])
+{
+	GLuint loc = (GLuint)pi->attr[k];
+	GLint on = 0, buf = 0, size = 0, type = 0, stride = 0, ebuf = 0;
+	void *ptr = NULL;
+	GLfloat m[4] = {0}, a[4] = {0};
+	if (indices != NULL) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (!on || buf != 0 || ebuf != 0 || type != GL_FLOAT || size < 2 || ptr == NULL || count <= 0 || count > 4096) {
+		return false;
+	}
+	glGetUniformfv((GLuint)prog, pi->mat[k], m);
+	size_t st = (size_t)(stride ? stride : size * 4);
+	float u0 = 1e30f, v0 = 1e30f, u1 = -1e30f, v1 = -1e30f;
+	for (GLsizei i = 0; i < count; i++) {
+		size_t idx = (size_t)(first + i);
+		if (indices != NULL) {
+			idx = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[i] :
+			      itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[i] : ((const GLuint *)indices)[i];
+		}
+		const float *p = (const float *)(const void *)((const uint8_t *)ptr + idx * st);
+		float u = p[0] * m[0] + m[2], v = p[1] * m[1] + m[3];
+		if (!(u > -1e6f && u < 1e6f && v > -1e6f && v < 1e6f)) {
+			return false;
+		}
+		u0 = u < u0 ? u : u0;
+		u1 = u > u1 ? u : u1;
+		v0 = v < v0 ? v : v0;
+		v1 = v > v1 ? v : v1;
+	}
+	if (pi->arg >= 0) {
+		glGetUniformfv((GLuint)prog, pi->arg, a);
+#define LZ_CLAMP(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+		float cu0 = LZ_CLAMP(u0, a[0], a[2]), cu1 = LZ_CLAMP(u1, a[0], a[2]);
+		float cv0 = LZ_CLAMP(v0, a[1], a[3]), cv1 = LZ_CLAMP(v1, a[1], a[3]);
+		if (k == 0 && a[2] > a[0] && a[3] > a[1]) {
+			u0 = cu0;
+			u1 = cu1;
+			v0 = cv0;
+			v1 = cv1;
+		}
+	}
+	float ou = 0.0f, ov = 0.0f;
+	for (GLint i = 0; i < pi->noff; i++) {
+		GLfloat o[4] = {0};
+		glGetUniformfv((GLuint)prog, pi->off + i, o);
+		ou = __builtin_fabsf(o[0]) > ou ? __builtin_fabsf(o[0]) : ou;
+		ov = __builtin_fabsf(o[1]) > ov ? __builtin_fabsf(o[1]) : ov;
+	}
+	u0 -= ou;
+	u1 += ou;
+	v0 -= ov;
+	v1 += ov;
+	/* a rectangle texture's coordinates are texels already */
+	bool texels = u1 > 2.5f || v1 > 2.5f || u0 < -1.5f || v0 < -1.5f;
+	float sx = texels ? 1.0f : (float)e->w, sy = texels ? 1.0f : (float)e->h;
+	b[0] = LZ_CLAMP(u0 * sx - 1.5f, 0.0f, (float)e->w - 1.0f);
+	b[1] = LZ_CLAMP(v0 * sy - 1.5f, 0.0f, (float)e->h - 1.0f);
+	b[2] = LZ_CLAMP(u1 * sx + 1.5f, 1.0f, (float)e->w);
+	b[3] = LZ_CLAMP(v1 * sy + 1.5f, 1.0f, (float)e->h);
+	return true;
+}
+
+/* before a draw: e's target is bound to texture unit u */
+static void
+lz_read(struct lz *e, int u, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	struct pfx_pinfo *pp = pfx_info(prog);
+	struct lz_prog *pi = lz_info(prog);
+	bool sampled = pp == NULL || pi == NULL || pp->bad, known = !sampled;
+	bool inside = true;
+	for (int i = 0; known && i < pp->nu; i++) {
+		if (pp->u[i].ty != GL_SAMPLER_2D) {
+			continue;
+		}
+		for (GLint j = 0; known && j < pp->u[i].sz; j++) {
+			GLint un = -1;
+			glGetUniformiv((GLuint)prog, pp->u[i].loc + j, &un);
+			if (un != u) {
+				continue;
+			}
+			sampled = true;
+			if (e->st == 1) {
+				break;
+			}
+			int k = 0;
+			while (k < 4 && !(pi->ok[k] && pi->samp[k] == pp->u[i].loc && j == 0)) {
+				k++;
+			}
+			float b[4];
+			known = k < 4 && prog_texfn_kind(prog) == 0 && lz_reads(e, prog, pi, k, itype, indices, first, count, b);
+			inside = known && inside && b[0] >= (float)e->x0 && b[1] >= (float)e->y0 && b[2] <= (float)e->x1 &&
+			    b[3] <= (float)e->y1;
+		}
+	}
+	if (!sampled) {
+		return;                 /* left bound from an earlier draw */
+	}
+	if (e->st == 2 && known && inside) {
+		lz_ms.inside++;
+		return;
+	}
+	if (e->st == 2) {
+		lz_ms.outside++;
+		if (!known) {
+			static unsigned nq;
+			static GLint q[24];
+			bool seen = false;
+			lz_ms.asked++;
+			for (unsigned i = 0; i < nq && i < 24; i++) {
+				seen |= q[i] == prog;
+			}
+			if (!seen && nq < 24) {
+				q[nq++] = prog;
+				sweet_drm_log("sweetgl: LZ prog %d reads tex %u (%dx%d) in a way that is not followed", prog, e->tex, e->w,
+				    e->h);
+			}
+		}
+	}
+	lz_whole(e);
+}
+
+/* before a draw into texture t (0: none): put back what the draw may read or leave showing */
+static void
+lz_draw(GLuint t, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if (lz_used == 0 || sgl_current != pfx.ctx) {
+		return;
+	}
+	for (int u = 0; u < UNITS && lz_used > 0; u++) {
+		struct lz *e = unit_held[u] != 0 && unit_held[u] != t && unit_held[u] < 8192 ? lz_of(unit_held[u]) : NULL;
+		if (e != NULL) {
+			lz_read(e, u, itype, indices, first, count);
+		}
+	}
+	struct lz *e = t != 0 && t < 8192 ? lz_of(t) : NULL;
+	if (e == NULL) {
+		return;
+	}
+	GLint b[4] = {0, 0, e->w, e->h}, sc[4] = {0}, prog = 0;
+	if (!dp_bbox(itype, indices, first, count, b)) {
+		b[0] = b[1] = 0;
+		b[2] = e->w;
+		b[3] = e->h;
+	}
+	int x0 = b[0] - 4, y0 = b[1] - 4, x1 = b[0] + b[2] + 4, y1 = b[1] + b[3] + 4;
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		x0 = sc[0] > x0 ? sc[0] : x0;
+		y0 = sc[1] > y0 ? sc[1] : y0;
+		x1 = sc[0] + sc[2] < x1 ? sc[0] + sc[2] : x1;
+		y1 = sc[1] + sc[3] < y1 ? sc[1] + sc[3] : y1;
+	}
+	/* whole 16x16 tiles */
+	x0 = x0 < 0 ? 0 : x0 & ~15;
+	y0 = y0 < 0 ? 0 : y0 & ~15;
+	x1 = (x1 + 15) & ~15;
+	y1 = (y1 + 15) & ~15;
+	x1 = x1 > e->w ? e->w : x1;
+	y1 = y1 > e->h ? e->h : y1;
+	if (x1 <= x0 || y1 <= y0) {
+		return;                 /* nothing of it shows */
+	}
+	if (e->st == 1) {
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		e->key = ((unsigned)e->w * 2654435761u) ^ ((unsigned)e->h << 16) ^ ((unsigned)prog << 1) ^ (unsigned)e->base;
+		int *bad = lz_hist[e->key % 32].key == e->key ? &lz_hist[e->key % 32].bad : NULL;
+		bool big = (long)(x1 - x0) * (y1 - y0) * 3 > (long)e->w * e->h;
+		if (!big && bad != NULL && *bad > 0) {
+			(*bad)--;
+			big = true;
+		}
+		bool drop = !big && (e->base == 1 || (pfx_m.valid && pfx_m.h64 == e->h64));
+		bool dropped = drop && sweet_kill_writer(e->tex, e->base == 0) != 0;
+		if (e->base == 0 && !dropped) {
+			lz_free(e);     /* its batch has everything, or it is in memory */
+			return;
+		}
+		if (!drop) {
+			lz_ms.big++;
+			lz_fill(e, 0, 0, e->w, e->h);   /* the clear, as CA made it */
+			lz_free(e);
+			return;
+		}
+		lz_ms.layers += e->base == 0;
+		lz_ms.clears += e->base == 1;
+		e->st = 2;
+		e->x0 = e->y0 = e->x1 = e->y1 = 0;
+	}
+	int ux0 = x0, uy0 = y0, ux1 = x1, uy1 = y1;
+	if (e->x1 > e->x0) {
+		if (x0 >= e->x0 && y0 >= e->y0 && x1 <= e->x1 && y1 <= e->y1) {
+			return;
+		}
+		ux0 = e->x0 < x0 ? e->x0 : x0;
+		uy0 = e->y0 < y0 ? e->y0 : y0;
+		ux1 = e->x1 > x1 ? e->x1 : x1;
+		uy1 = e->y1 > y1 ? e->y1 : y1;
+	}
+	if ((long)(ux1 - ux0) * (uy1 - uy0) * 2 > (long)e->w * e->h) {
+		lz_ms.grew++;
+		lz_hist[e->key % 32].key = e->key;
+		lz_hist[e->key % 32].bad = 8;
+		lz_grow(e, 0, 0, e->w, e->h);
+		lz_free(e);
+		return;
+	}
+	lz_grow(e, x0, y0, x1, y1);
+}
+
+static void
+pfx_log(void)
+{"""),
+    ("""		sweet_clear_dropped = sweet_lazy_dropped = 0;
+		memset(&pfx_ms, 0, sizeof(pfx_ms));""", """		sweet_drm_log("sweetgl: LZ %u layers and %u clears not drawn (%u drawn: big, %u grew big), %u small fills %.2f Mpx, "
+		    "reads %u inside %u outside (%u not followed), %u touched, %d now", lz_ms.layers, lz_ms.clears, lz_ms.big,
+		    lz_ms.grew, lz_ms.fills, lz_ms.mpx, lz_ms.inside, lz_ms.outside, lz_ms.asked, lz_ms.touched, lz_used);
+		memset(&lz_ms, 0, sizeof(lz_ms));
+		sweet_clear_dropped = sweet_lazy_dropped = 0;
+		memset(&pfx_ms, 0, sizeof(pfx_ms));"""),
+    # the context goes, or the cache moves to another one: nothing can be put back any more
+    ("""		pfx_m.w = pfx_m.h = pfx_m.valid = 0;
+		pfx_recs_off(0);
+		pfx.qvalid = 0;
+		pfx.lastslot = -1;""", """		pfx_m.w = pfx_m.h = pfx_m.valid = 0;
+		memset(lz, 0, sizeof(lz));
+		lz_used = 0;
+		pfx_recs_off(0);
+		pfx.qvalid = 0;
+		pfx.lastslot = -1;"""),
+    ("""		pfx_m.w = pfx_m.h = pfx_m.valid = 0;
+		pfx_recs_off(0);
+		pfx.active = pfx.qvalid = 0;""", """		pfx_m.w = pfx_m.h = pfx_m.valid = 0;
+		memset(lz, 0, sizeof(lz));
+		lz_used = 0;
+		lz_fb = 0;
+		pfx_recs_off(0);
+		pfx.active = pfx.qvalid = 0;"""),
+    # draws
+    ("""/* round 137: the draw's target is no longer an upload */
+static void
+pf_draw_note(void)
+{
+	GLint fb = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	pf_drawn(fb);
+}""", """/* round 137: the draw's target is no longer an upload; round 144: and gets back what it lacks */
+static void
+pf_draw_note(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint fb = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	GLuint t = pf_drawn(fb);
+	lz_draw(t, itype, indices, first, count);
+}"""),
+    ("""	pf_draw_note();
+	bool as_set = sgl_auto_scissor(0, NULL, first, count);""", """	pf_draw_note(0, NULL, first, count);
+	bool as_set = sgl_auto_scissor(0, NULL, first, count);"""),
+    ("""	pf_draw_note();
+	bool as_set = sgl_auto_scissor(type, indices, 0, count);""", """	pf_draw_note(type, indices, 0, count);
+	bool as_set = sgl_auto_scissor(type, indices, 0, count);"""),
+    # copies, read backs, uploads
+    ("""		sgl_bd_copy("copy", dt, x, y, width, height, 0);
+""", """		sgl_bd_copy("copy", dt, x, y, width, height, 0);
+		lz_touch_read_fb();
+		if (dt > 0) {
+			lz_touch((GLuint)dt);   /* before its version changes */
+		}
+"""),
+    ("""	SGL_CUR(rctx);
+	if (width <= 0 || height <= 0 || !nat_fb(GL_READ_FRAMEBUFFER)) {""", """	SGL_CUR(rctx);
+	lz_touch_read_fb();
+	if (width <= 0 || height <= 0 || !nat_fb(GL_READ_FRAMEBUFFER)) {"""),
+    ("""		pend_clear_before_copy(nm, "blit");
+	}""", """		pend_clear_before_copy(nm, "blit");
+		if (nm > 0) {
+			lz_touch((GLuint)nm);
+		}
+		lz_touch_read_fb();
+	}"""),
+    ("""	    level, x, y, width, height, format, type, unpack_row());
+	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);""", """	    level, x, y, width, height, format, type, unpack_row());
+	if (lz_used > 0) {
+		GLint lt = 0;
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &lt);
+		if (lt > 0) {
+			lz_touch((GLuint)lt);
+		}
+	}
+	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);"""),
+])

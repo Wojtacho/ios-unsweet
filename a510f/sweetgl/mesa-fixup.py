@@ -960,3 +960,45 @@ edit('src/gallium/drivers/panfrost/pan_job.c', [
       c->uid = b->sweet_uid;
 """),
 ])
+
+# Round 144 (speed): eagl.c drops the open batch of a texture whose old
+# content nobody needs (it puts back what is needed itself). include/sweet_pass.h.
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""/* the open batch that renders into prsrc may wait until something needs it (false: there is none) */""",
+     """/* drop the open batch that renders into prsrc; lazy: only one that waits like below (false: nothing dropped) */
+bool sweet_kill_batch(struct pipe_context *pipe, struct pipe_resource *prsrc, bool lazy);
+
+bool
+sweet_kill_batch(struct pipe_context *pipe, struct pipe_resource *prsrc, bool lazy)
+{
+   struct panfrost_context *ctx = pan_context(pipe);
+   struct hash_entry *ent = _mesa_hash_table_search(ctx->writers, pan_resource(prsrc));
+   struct panfrost_batch *batch = ent ? ent->data : NULL;
+   if (!batch || !batch->seqnum || !sweet_only_color0(batch) || batch->key.cbufs[0].texture != prsrc ||
+       (lazy && !batch->sweet_lazy))
+      return false;
+   if (batch->sweet_lazy)
+      sweet_lazy_dropped++;
+   sweet_clear_dropped++;
+   panfrost_batch_cleanup(ctx, batch);
+   return true;
+}
+
+/* the open batch that renders into prsrc may wait until something needs it (false: there is none) */"""),
+])
+edit('src/mesa/main/texobj.c', [
+    ("""/* A510F round 137 (sweet_pass.h): the open batch that renders into texture tex may wait */""",
+     """/* A510F round 144 (sweet_pass.h): drop the open batch that renders into texture tex */
+bool sweet_kill_batch(struct pipe_context *pipe, struct pipe_resource *prsrc, bool lazy);
+int sweet_kill_writer(unsigned tex, int lazy);
+
+int
+sweet_kill_writer(unsigned tex, int lazy)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   void *rsrc = sweet_tex_resource(tex);
+   return rsrc != NULL && sweet_kill_batch(ctx->pipe, rsrc, lazy != 0);
+}
+
+/* A510F round 137 (sweet_pass.h): the open batch that renders into texture tex may wait */"""),
+])

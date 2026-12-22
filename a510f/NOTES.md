@@ -2673,3 +2673,10 @@ the GPU side together. Each round measures before the next change.
 ## Round 143 (measuring)
 
 - eagl.c: "PFX MISSED frame": every frame of 30+ screen draws without a replay tells its first 7 screen draws with box and scissor, runs, longest match with a kept start, other GL context (from 183 s, at most 60).
+
+## Round 144
+
+- Finding (r142 log): the masked layer came from its copy 111 times per 10 s, but only 30 of its own batches were dropped. CA next draws a 48x48 corner (widget blur) into the same pooled 1194x1164 texture without a clear, so Mesa had to render the hidden layer (~7.6 ms) under it: ~81 times per 10 s, ~600 ms of GPU. Also: targets cleared in full for one small draw (1.6-1.9 ms; ~90 per swipe phase, 253 in the App Library phase = ~2.6 ms a frame).
+- eagl.c "LZ" (adapt.py), sweet_kill_writer (mesa-fixup.py): when the first draw after either is small, the batch is dropped / the clear not made, and only the area around the draw is put back (from the copy, or the clear colour). The rest follows when a draw samples outside that area (texture coordinates are computed from CA's texmatN / coord_arg / offset; other shaders: everything), at copies, read backs, uploads, and once draws cover half the target. "sweetgl: LZ" every 10 s. SWEETGL_LZ=0: off.
+- Host test (NVIDIA, llvmpipe): 16 scenarios, dropped batches filled with magenta: no pixel differences.
+- Expect: ~5 ms less GPU per swipe frame, ~3 ms per App Library frame.
