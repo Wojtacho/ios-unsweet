@@ -73,7 +73,18 @@ struct sweet_pass_cur {
 	uint32_t draws;
 	const char *why;
 	uint32_t tag;                   /* round 124: a profiled single draw (session << 12 | index), else 0 */
+	uint64_t uid;                   /* round 139: the batch (sweet_draw_uid of its draws) */
 };
+
+/* round 139: the first draws of the passes on big offscreen targets (eagl.c), by batch uid */
+#define SWEET_PASSDRAWS 64
+#define SWEET_PASSDRAW_N 8
+struct sweet_passdraw {
+	uint64_t uid;
+	uint32_t n;
+	struct sweet_pd { int16_t x, y; uint16_t w, h, prog, tw, th; uint8_t blend, fn; } d[SWEET_PASSDRAW_N];
+};
+extern struct sweet_passdraw sweet_passdraw[SWEET_PASSDRAWS];
 
 extern struct sweet_pass_cur sweet_pass_cur;
 extern uint32_t sweet_draw_tag;         /* round 124: eagl.c sets it around a profiled draw's flush */

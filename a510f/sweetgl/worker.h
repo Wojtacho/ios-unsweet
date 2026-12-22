@@ -687,3 +687,27 @@ sgw_TexImage2D(void *rctx, GLenum target, GLint level, GLint ifmt, GLsizei w, GL
 	*(struct sgw_tex *)sgw_put(sgw_x_tex, sizeof(c)) = c;
 	sgw_end();
 }
+
+/*
+ * Round 139: CA asks for errors 2-3 times a frame, and each question waited
+ * for the queue. It gets the last error the worker found, a little late.
+ */
+static _Atomic GLenum sgw_err;
+struct sgw_rc { void *rctx; };
+
+static void
+sgw_x_err(void *p)
+{
+	GLenum e = ((GLenum (*)(void *))sgl_dispatch[SLOT_GetError])(((struct sgw_rc *)p)->rctx);
+	if (e != GL_NO_ERROR) {
+		atomic_store(&sgw_err, e);
+	}
+}
+
+static GLenum
+sgw_GetError(void *rctx)
+{
+	((struct sgw_rc *)sgw_put(sgw_x_err, sizeof(struct sgw_rc)))->rctx = rctx;
+	sgw_end();
+	return atomic_exchange(&sgw_err, GL_NO_ERROR);
+}

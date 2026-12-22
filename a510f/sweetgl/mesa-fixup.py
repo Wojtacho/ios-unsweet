@@ -952,3 +952,11 @@ sweet_lazy_writer(unsigned tex)
    return rsrc != NULL && sweet_lazy_batch(ctx->pipe, rsrc);
 }"""),
 ])
+
+# Round 139: which batch a pass was, for the draw list of slow passes (sweet_pass.h)
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""      c->tag = sweet_draw_tag;
+""", """      c->tag = sweet_draw_tag;
+      c->uid = b->sweet_uid;
+"""),
+])

@@ -144,6 +144,7 @@ struct sweet_blend_row sweet_blend_rows[SWEET_BLEND_ROWS];      /* round 122: Me
 struct sweet_pass_cur sweet_pass_cur;                           /* round 123: Mesa pan_job.c sets it */
 uint32_t sweet_draw_tag;                                        /* round 124: eagl.c's draw profiler */
 struct sweet_draw_fs sweet_draw_fs;                             /* round 125: its fragment shader */
+struct sweet_passdraw sweet_passdraw[SWEET_PASSDRAWS];          /* round 139 */
 uint32_t sweet_clear_dropped, sweet_lazy_dropped;                /* round 137: batches a full clear dropped */
 
 /*
@@ -180,7 +181,7 @@ draws_q(uint32_t d)
 static struct {
 	uint32_t n, logged;
 	uint64_t us;
-	struct { uint16_t w, h; uint32_t draws, us; const char *why; uint16_t rw, rh; } p[SP_N];
+	struct { uint16_t w, h; uint32_t draws, us; const char *why; uint16_t rw, rh; uint64_t uid; } p[SP_N];
 } spk;
 
 /* lock held */
@@ -195,6 +196,7 @@ spike_add(const struct sweet_pass_cur *c, uint32_t us)
 		spk.p[spk.n].why = c->why;
 		spk.p[spk.n].rw = c->rw;
 		spk.p[spk.n].rh = c->rh;
+		spk.p[spk.n].uid = c->uid;
 	}
 	spk.n++;
 	spk.us += us;
@@ -260,6 +262,17 @@ spike_add(const struct sweet_pass_cur *c, uint32_t us)
 			sweet_drm_log("sweetgl: SPIKE   pass %d: %ux%u %u draws %u us, ended: %s%s%.0u%s%.0u", b, spk.p[b].w, spk.p[b].h,
 			    spk.p[b].draws, spk.p[b].us, spk.p[b].why ? spk.p[b].why : "?", spk.p[b].rw ? " by " : "",
 			    spk.p[b].rw, spk.p[b].rw ? "x" : "", spk.p[b].rh);
+			/* round 139: what a slow offscreen pass draws */
+			const struct sweet_passdraw *t = &sweet_passdraw[spk.p[b].uid % SWEET_PASSDRAWS];
+			if (spk.p[b].us >= 8000 && spk.p[b].uid != 0 && t->uid == spk.p[b].uid) {
+				char dl[640] = "";
+				for (uint32_t i = 0; i < t->n && i < SWEET_PASSDRAW_N; i++) {
+					size_t l = strlen(dl);
+					snprintf(dl + l, sizeof(dl) - l, " | prog %u fn %u blend %u box %d,%d %ux%u tex %ux%u", t->d[i].prog,
+					    t->d[i].fn, t->d[i].blend, t->d[i].x, t->d[i].y, t->d[i].w, t->d[i].h, t->d[i].tw, t->d[i].th);
+				}
+				sweet_drm_log("sweetgl: SPIKE   its draws:%s", dl);
+			}
 			spk.p[b].us = 0;
 		}
 	}

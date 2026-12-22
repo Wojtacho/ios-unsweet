@@ -30,7 +30,7 @@ direct = re.findall(r'\(void \*\)(\w+),', table_src)
 
 BY_HAND = {'glDrawArrays', 'glDrawElements', 'glVertexAttribPointerARB', 'glEnableVertexAttribArrayARB',
            'glDisableVertexAttribArrayARB', 'glBindBuffer', 'glDeleteBuffers', 'glBindVertexArray', 'glGenTextures',
-           'glGenFramebuffersEXT', 'glTexImage2D'}
+           'glGenFramebuffersEXT', 'glTexImage2D', 'glGetError'}
 # client pointers these keep are read at a later draw: such contexts draw synchronously
 ODD = re.compile(r'gl(Vertex|Color|TexCoord|Normal|PointSize|Weight|MatrixIndex)Pointer|glVertexAttribIPointer|glVertexAttribDivisor')
 # other draws: the real vertex pointers first

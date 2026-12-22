@@ -2613,3 +2613,16 @@ the GPU side together. Each round measures before the next change.
 - Host test (real GLES, NVIDIA and llvmpipe): random frames through both tables, every client buffer overwritten right after its call, a second thread calling in: identical pixels, no GL errors, no ASan/UBSan/TSan reports.
 - "sweetgl: WORKER" every 10 s: time flushes waited, calls, draws, and which calls still make CA wait. SWEETGL_WORKER=0: off.
 - Expect: display thread ~40 -> ~25 ms per swipe frame.
+
+## Round 138 RESULT (with round 137's changes; 137 did not run alone)
+
+- Swipe 20.3 / 22.0 / 21.9 fps (r136 20.0 / 20.0 / 19.4). No crash, 0 failed jobs, screenshots as before.
+- The worker works: busiest 2 s windows, display thread 1360 -> 650 ms of CPU, worker 810-890 ms. glFlush waits 0.35 ms on average. Calls that still wait: glGetError 2-3, glFenceSync 1, glFlush 1 per frame.
+- GPU unchanged (5.3-5.5 s of fragment jobs per 11.1 s phase): it is the limit now. The wallpaper cache was stuck: a zoom had captured the 4 draws before the masked layer, every later frame matched those, was replayed and not compared any further ("cache 4 draws", 0 captures, 0 targets followed in all three phases).
+- Widget frames (user report: "massive lag spike"): r138 24 spikes over 60 ms, median 79, max 118 ms of GPU. r136: a 1194x1163 pass of only 5 draws took 26 ms; the screen was split into 6-7 passes.
+
+## Round 139
+
+- eagl.c: a replayed run is compared on; a longer common start replaces the cache. Host test reproduces the stuck cache (zoom first: 4 draws) and grows to 7 of 7, same pixels.
+- glGetError no longer waits: CA gets the last error the worker found.
+- "SPIKE   its draws": program, box, blend and texture of the first 8 draws of offscreen passes over 8 ms.

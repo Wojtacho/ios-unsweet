@@ -6442,3 +6442,93 @@ m_init(id self, SEL cmd, NSUInteger api, id props)
 	}
 	current_eagl = nil;"""),
 ])
+
+
+# Round 139 (speed): the cached start of a frame may grow. Round 138: after
+# one zoom the cache held the 4 draws before the masked layer; every later
+# frame matched them, was replayed and not looked at any further, so the
+# rest of the wallpaper was drawn in every frame. A replayed run is compared
+# on now and a longer common start replaces the cache. When a run differs
+# right where the cache ends, 7 of 8 such runs stop there (fingerprints cost
+# CPU); the 8th, and the first 6 after a capture, refresh the history.
+edit('eagl.c', [
+    ("""	int lastslot;
+	double ctx_last;""", """	int lastslot;
+	int nosave;             /* round 139: the rest of this run is not looked at */
+	unsigned ends, grown;
+	double ctx_last;"""),
+    ("""	if (pfx.replayed || pfx.n < PFX_MIN) {
+		pfx_recs_off(0);
+		return;
+	}
+	if (capture && pfx.match &&""", """	if (pfx.nosave || pfx.n < PFX_MIN) {
+		pfx_recs_off(0);
+		return;
+	}
+	if (capture && !pfx.replayed && pfx.match &&"""),
+    ("""		pfx.replayed = 0;
+		pfx.fbo = fbo;""", """		pfx.replayed = 0;
+		pfx.nosave = 0;
+		pfx.fbo = fbo;"""),
+    ("""		if (pfx.match) {
+			pfx_capture(i, "longest run kept");""", """		if (pfx.match && !pfx.replayed) {
+			pfx_capture(i, "longest run kept");"""),
+    ("""		if (i >= PFX_MIN) {
+			pfx_capture(i, "start of the run seen twice");
+		}
+	}""", """		if (i >= PFX_MIN && (!pfx.replayed || i > pfx.qn)) {
+			pfx.grown += pfx.replayed != 0;
+			pfx_capture(i, pfx.replayed ? "longer start of the run seen twice" : "start of the run seen twice");
+		}
+		if (pfx.replayed && i == pfx.qn && ++pfx.ends > 6 && pfx.ends % 8 != 0) {
+			pfx.track = 0;
+			pfx.nosave = 1;
+			return false;
+		}
+	}"""),
+    ("""		pfx.replayed = 1;
+		pfx.track = 0;
+		return true;""", """		pfx.replayed = 1;
+		return true;"""),
+    ("""	pfx.qn = k;
+	pfx.qvalid = 1;""", """	pfx.qn = k;
+	pfx.ends = 0;
+	pfx.qvalid = 1;"""),
+    # what the slow passes on big offscreen targets are made of (SPIKE lines)
+    ("""/* round 137: the draw's target is no longer an upload */""", """/* round 139: the draw just made, for the SPIKE line of its pass; screen passes are known already */
+static void
+pd_note(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] * vp[3] < 1000000 || (vp[2] == 1080 && vp[3] == 1920)) {
+		return;
+	}
+	struct sweet_passdraw *t = &sweet_passdraw[sweet_draw_uid % SWEET_PASSDRAWS];
+	if (t->uid != sweet_draw_uid) {
+		t->uid = sweet_draw_uid;
+		t->n = 0;
+	}
+	if (t->n < SWEET_PASSDRAW_N) {
+		struct sweet_pd *d = &t->d[t->n];
+		GLint prog = 0, box[4] = {0};
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		(void)dp_bbox(itype, indices, first, count, box);
+		GLuint x = unit_held[0];
+		*d = (struct sweet_pd){.prog = (uint16_t)prog, .x = (int16_t)box[0], .y = (int16_t)box[1], .w = (uint16_t)box[2],
+		    .h = (uint16_t)box[3], .blend = glIsEnabled(GL_BLEND), .fn = (uint8_t)(prog > 0 ? prog_texfn_kind(prog) : 0),
+		    .tw = x < TEXSZ_MAX ? tex_w[x] : 0, .th = x < TEXSZ_MAX ? tex_h[x] : 0};
+	}
+	t->n++;
+}
+
+/* round 137: the draw's target is no longer an upload */"""),
+    ("""	fm_draw(mode, first, count, 0, NULL, false);
+	pfx_m_unbind(pm_on);""", """	fm_draw(mode, first, count, 0, NULL, false);
+	pfx_m_unbind(pm_on);
+	pd_note(0, NULL, first, count);"""),
+    ("""	fm_draw(mode, 0, count, type, indices, true);
+	pfx_m_unbind(pm_on);""", """	fm_draw(mode, 0, count, type, indices, true);
+	pfx_m_unbind(pm_on);
+	pd_note(type, indices, 0, count);"""),
+])
