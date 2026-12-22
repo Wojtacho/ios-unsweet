@@ -25,6 +25,7 @@ permissions:
 
 env:
   MESA_TAG: mesa-26.2.4
+  MESA_SHA256: bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9
   SAILFISH_SHA: 6f27e41ff249f2680540ebe8ee5ab982c5e641c9
 
 jobs:
@@ -83,8 +84,13 @@ jobs:
           xcrun -sdk iphoneos --show-sdk-path
 
       - name: Sources
+        timeout-minutes: 12
         run: |
-          git clone -q --depth 1 -b "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          # the release archive, not GitLab: that hung for 20+ minutes (2026-12-22)
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 120 -o mesa.tar.xz \
+            "https://archive.mesa3d.org/$MESA_TAG.tar.xz"
+          echo "$MESA_SHA256  mesa.tar.xz" | shasum -a 256 -c -
+          tar xJf mesa.tar.xz && mv "$MESA_TAG" mesa && rm mesa.tar.xz
           mkdir sailfish && cd sailfish
           git init -q && git remote add origin https://github.com/joranv1/ios-sailfish.git
           git fetch -q --depth 1 origin "$SAILFISH_SHA" && git checkout -q FETCH_HEAD
