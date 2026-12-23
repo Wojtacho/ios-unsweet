@@ -2762,3 +2762,15 @@ the GPU side together. Each round measures before the next change.
 ## Round 151 (2026-12-23): fixes for both
 - eagl.c: the automatic scissor also for draws over 90 % of the target (not for all of it).
 - sweetgl.c in SpringBoard (needs a510fsbsql=1, which loads the library there): SBRootFolderView keeps 3 more pages on each side ("SBKEEP" in the log, SWEETGL_KEEP=0: off). To check: memory, SBSTACK's share, PCDROP refusals.
+
+## Round 151 RESULT (2026-12-23): the late frames at the start of a swipe are gone
+- Sweetgl run 51301085488, old kernel (r136), 0 failed jobs, screenshots fine. Compared with r148 (r149 had restarts in its phases):
+  - frames of 58 ms and more in phases 1-3: **34 -> 1**; 42-58 ms: 32 -> 28.
+  - average swipe fps is about the same: 31.1 / 30.4 / 26.8 (r148 29.7 / 31.5 / 26.9). App Library 20.6 / 21.6 (21.1 / 22.1), unchanged. Phase 6 (page 1 <-> Today View) not measured: SpringBoard had restarted.
+- SBKEEP set. SpringBoard's busy stretches in phases 1-2: 2.4 s (r149 6.1 s); the icon views are gone from the list, CA commits lead (21 %).
+- PCDROP: 60 of 60 dropped (r149 20 of 60).
+- One SpringBoard restart, before phase 6: ENOSPC again.
+- Left on the home screen: 28 frames of 42-58 ms in three phases, "record" ~43 ms (display thread or its waits), GPU 28-37 ms.
+
+## Round 152 (2026-12-23): storage cleanup from SpringBoard
+- The kernel with the cleanup gets no macos-15-intel runner (four attempts in 1.5 h). The posterkit copies (790 MB, uid 501) are now also deleted by sweetgl.c's thread in SpringBoard ("SBCLEAN"; keeps the 4 newest and those touched in the last 10 minutes; SWEETGL_CLEAN=0: off). The logs (997 MB, uid 272) stay the kernel's part.

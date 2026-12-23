@@ -8916,3 +8916,110 @@ sbw_start(void)"""),
 			sbw_start();
 			return;"""),
 ])
+
+# Round 152 (stability): the storage cleanup without waiting for a kernel
+# build. The iOS volume is full (SpringBoard exits on ENOSPC, also in r151);
+# 790 MB of it are PosterKit's leftover wallpaper copies in /private/var/tmp,
+# owned by mobile like SpringBoard. At SpringBoard's start a thread deletes
+# them, with the kernel's rule (a510f_wifi.c cl_thread) made stricter: the 4
+# newest copies stay, and any touched in the last 10 minutes (a poster that is
+# starting). The logs belong to logd: still the kernel's part.
+# "SBCLEAN" in the log; SWEETGL_CLEAN=0: off.
+edit('sweetgl.c', [
+    ("""#include <objc/runtime.h>
+static unsigned long sbk_pages = 3;""", """/* SBC begin */
+#include <dirent.h>
+#include <errno.h>
+#include <ftw.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#define SBC_PRE "com.apple.posterkit.provider.path."
+#define SBC_KEEP 4
+static struct { unsigned files, errs; unsigned long long bytes; } sbc;
+
+static int
+sbc_rm(const char *path, const struct stat *st, int type, struct FTW *f)
+{
+	(void)f;
+	if (type == FTW_DP) {
+		sbc.errs += rmdir(path) != 0;
+	} else if (unlink(path) == 0) {
+		sbc.files++;
+		sbc.bytes += (unsigned long long)st->st_blocks * 512;
+	} else {
+		sbc.errs++;
+	}
+	return 0;
+}
+
+static unsigned
+sbc_free(const char *dir)
+{
+	struct statvfs v;
+	return statvfs(dir, &v) == 0 ? (unsigned)(((unsigned long long)v.f_bfree * v.f_frsize) >> 20) : 0;
+}
+
+/* the posterkit copies in dir but the newest ones */
+static void
+sbc_clean(const char *dir)
+{
+	enum { MAX = 4096 };
+	struct ent { char name[128]; time_t m; } *e = calloc(MAX, sizeof(*e));
+	DIR *d = opendir(dir);
+	int n = 0, kept = 0;
+	unsigned before = sbc_free(dir);
+	time_t now = time(NULL);
+	char p[512];
+	for (struct dirent *de; e != NULL && d != NULL && n < MAX && (de = readdir(d)) != NULL;) {
+		struct stat st;
+		if (strncmp(de->d_name, SBC_PRE, sizeof(SBC_PRE) - 1) != 0 || strlen(de->d_name) >= sizeof(e[0].name)) {
+			continue;
+		}
+		snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+		if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+			strcpy(e[n].name, de->d_name);
+			e[n++].m = st.st_mtime;
+		}
+	}
+	if (d != NULL) {
+		closedir(d);
+	}
+	for (int i = 0; i < n; i++) {
+		int newer = 0;
+		for (int k = 0; k < n; k++) {
+			newer += e[k].m > e[i].m || (e[k].m == e[i].m && k < i);
+		}
+		if (newer < SBC_KEEP || (e[i].m > now - 600 && e[i].m < now + 600)) {
+			kept++;
+			continue;
+		}
+		snprintf(p, sizeof(p), "%s/%s", dir, e[i].name);
+		nftw(p, sbc_rm, 16, FTW_DEPTH | FTW_PHYS);
+	}
+	free(e);
+	fprintf(stderr, "SBCLEAN: posterkit copies %d (kept %d): %u files, %llu MB deleted, %u errors; free %u -> %u MB\\n",
+	    n, kept, sbc.files, sbc.bytes >> 20, sbc.errs, before, sbc_free(dir));
+}
+
+static void *
+sbc_thread(void *arg)
+{
+	(void)arg;
+	const char *e = getenv("SWEETGL_CLEAN");
+	if (e == NULL || e[0] != '0') {
+		sbc_clean("/private/var/tmp");
+	}
+	return NULL;
+}
+/* SBC end */
+
+#include <objc/runtime.h>
+static unsigned long sbk_pages = 3;"""),
+    ("""			sbk_start();
+			sbw_start();""", """			sbk_start();
+			pthread_t ct;
+			if (pthread_create(&ct, NULL, sbc_thread, NULL) == 0) {
+				pthread_detach(ct);
+			}
+			sbw_start();"""),
+])
