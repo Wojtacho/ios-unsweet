@@ -1150,3 +1150,15 @@ sweet_peek(unsigned tex, int x, int y, int w, int h, void *out)
 
 /* A510F round 144 (sweet_pass.h): drop the open batch that renders into texture tex */"""),
 ])
+
+# Round 158 (log): a large layer that was drawn after all (eagl.c "LAY").
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""      c->uid = b->sweet_uid;
+      c->valid = 1;
+""", """      c->uid = b->sweet_uid;
+      c->valid = 1;
+      extern void sweetgl_layer_drawn(int lazy, unsigned w, unsigned h, unsigned draws, const char *why, unsigned rw, unsigned rh);
+      if (w == 1194 && h == 1164 && c->clr && e0 * 10 >= (uint64_t)w * h * 5 && b->draw_count >= 4 && b->draw_count < 16)
+         sweetgl_layer_drawn(b->sweet_lazy, w, h, b->draw_count, sweet_why, sweet_why_w, sweet_why_h);
+"""),
+])

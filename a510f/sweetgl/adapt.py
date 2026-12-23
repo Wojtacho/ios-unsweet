@@ -9796,3 +9796,165 @@ ct_hash(GLuint t, GLint unit, uint64_t *h)
 		ct.us = ct.most = sc_sh.mpx = 0;
 		sweet_drm_log("sweetgl: LZ layers: %u entries back"""),
 ])
+
+# Round 158 (speed, App Library).
+# 1. sgl_vcm (the vibrant colour matrix sweetgl puts back into CA's shaders)
+#    reads gl_LastFragData, but its shader never asked for the extension, so
+#    Mesa refused it ("gl_LastFragData undeclared") and every such draw used
+#    the emulation: a glFlush, also for draws that came from the cache. r157:
+#    3-4 a frame in the App Library (none on the home screen), each ending the
+#    screen's pass, which the next draw then loads again ("Gallium flush",
+#    4-15 draws). "fbfetch flushes" now counts CA's feedback draws too.
+# 2. A start that would only become longer is copied (~25 ms) once its draws
+#    came in 4 frames, not 2: the blur in front of the page made 16-20 new
+#    ones in 8 s, used 0-10 times.
+# 3. Log: "LAY" = a large layer that was drawn after all, with what happened
+#    to its entry in lz[] before (r157: "0 layers dropped", no reason known).
+edit('eagl.c', [
+    ("""	const char *ext = strstr(src, "sgl_vblur(") ? "#extension GL_OES_standard_derivatives : enable\\n" : "";
+""", """	bool vb = strstr(src, "sgl_vblur(") != NULL, vc = strstr(src, "sgl_vcm(") != NULL;
+	const char *ext = vb && vc ? "#extension GL_OES_standard_derivatives : enable\\n#extension GL_EXT_shader_framebuffer_fetch : enable\\n" :
+	    vb ? "#extension GL_OES_standard_derivatives : enable\\n" :
+	    vc ? "#extension GL_EXT_shader_framebuffer_fetch : enable\\n" : "";
+"""),
+    ("""	{
+		extern uint32_t sweet_drm_win_fbfetch;
+		sweet_drm_win_fbfetch++;
+	}
+	sgl_texture_barrier();
+""", """	sgl_texture_barrier();
+"""),
+    ("""sgl_texture_barrier(void)
+{
+""", """sgl_texture_barrier(void)
+{
+	extern uint32_t sweet_drm_win_fbfetch;
+	sweet_drm_win_fbfetch++;
+"""),
+    # 2
+    ("""/* copy the run's framebuffer, as its first k draws left it (now), into the cache */
+""", """#define PG_N 32
+static struct { int need; unsigned waited, taken; } pg = {.need = -1};
+/* round 158: a longer start pays its copy back only if it stays: its k draws came in enough frames */
+static bool
+pfx_stays(int k)
+{
+	static struct { uint64_t h; uint32_t frame, stamp; int n; } g[PG_N];
+	static uint32_t stamp;
+	if (pg.need < 0) {
+		const char *e = getenv("SWEETGL_GROW");
+		pg.need = e != NULL && atoi(e) > 0 ? atoi(e) : 4;
+	}
+	uint64_t h = pfx_hash(1469598103934665603ull, pfx.cur, sizeof(pfx.cur[0]) * (size_t)k);
+	int o = 0;
+	for (int i = 0; i < PG_N; i++) {
+		if (g[i].n > 0 && g[i].h == h) {
+			o = i;
+			break;
+		}
+		if (g[i].stamp < g[o].stamp) {
+			o = i;
+		}
+	}
+	if (g[o].n == 0 || g[o].h != h) {
+		g[o].h = h;
+		g[o].n = 1;             /* and the frame before had it too */
+		g[o].frame = pf_frame - 1;
+	}
+	if (g[o].frame != pf_frame) {
+		g[o].frame = pf_frame;
+		g[o].n++;
+	}
+	g[o].stamp = ++stamp;
+	bool yes = g[o].n >= pg.need;
+	pg.taken += yes;
+	pg.waited += !yes;
+	return yes;
+}
+
+/* copy the run's framebuffer, as its first k draws left it (now), into the cache */
+"""),
+    ("""	if (pfx_find(k) >= 0) {
+		return;
+	}
+	double t = dp_now();
+""", """	if (pfx_find(k) >= 0 || (pfx.replayed && !pfx_stays(k))) {
+		return;
+	}
+	double t = dp_now();
+"""),
+    # 3
+    ("""static struct { unsigned back, big, gone, refused, why[8], told; } lz_ly;
+""", """static struct { unsigned back, big, gone, refused, why[8], told; } lz_ly;
+/* round 158: what happened to the layers' entries last: eagl.c line, texture, program */
+#define LV_N 8
+static struct { int line; GLuint tex; GLint prog; uint32_t frame; } lv[LV_N];
+static unsigned lv_n;
+static void
+lz_event(int line, GLuint tex)
+{
+	unsigned k = lv_n++ % LV_N;
+	lv[k].line = line;
+	lv[k].tex = tex;
+	lv[k].frame = pf_frame;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &lv[k].prog);
+}
+#define LZ_EV(tex) lz_event(__LINE__, tex)
+
+void sweetgl_layer_drawn(int lazy, unsigned w, unsigned h, unsigned draws, const char *why, unsigned rw, unsigned rh);
+void
+sweetgl_layer_drawn(int lazy, unsigned w, unsigned h, unsigned draws, const char *why, unsigned rw, unsigned rh)
+{
+	static unsigned told;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (told >= 60 || now.tv_sec < 222) {
+		return;
+	}
+	told++;
+	char s[256] = "";
+	for (unsigned i = lv_n > LV_N ? lv_n - LV_N : 0; i != lv_n; i++) {
+		size_t l = strlen(s);
+		snprintf(s + l, sizeof(s) - l, " %d:%u/p%d-%u", lv[i % LV_N].line, lv[i % LV_N].tex, lv[i % LV_N].prog,
+		    pf_frame - lv[i % LV_N].frame);
+	}
+	sweet_drm_log("sweetgl: LAY %ux%u drawn at %ld.%02ld s: %u draws, %s, ended: %s by %ux%u; line:tex/prog-frames ago%s", w, h,
+	    (long)now.tv_sec, now.tv_nsec / 10000000, draws, lazy ? "waited" : "did not wait", why, rw, rh, s);
+}
+"""),
+    ("""	if (e->base == 0 && e->st == 1 && lz_lay.tex == e->tex && lz_lay.line == 0) {
+""", """	if (e->base == 0 && e->st == 1) {
+		lz_event(line, e->tex);
+	}
+	if (e->base == 0 && e->st == 1 && lz_lay.tex == e->tex && lz_lay.line == 0) {
+"""),
+    ("""	if (tex == 0 || tex == lz_lay.tex) {
+		lz_lay.tex = 0;
+	}
+""", """	if (tex == 0 || tex == lz_lay.tex) {
+		if (lz_lay.tex != 0) {
+			LZ_EV(tex);
+		}
+		lz_lay.tex = 0;
+	}
+"""),
+    ("""		if (lt == 0 || lt == lz_lay.tex) {
+			lz_lay.tex = 0;
+""", """		if (lt == 0 || lt == lz_lay.tex) {
+			LZ_EV(lt);
+			lz_lay.tex = 0;
+"""),
+    ("""		lz_new(tex, w, h, 0)->h64 = pfx_m.h64;
+""", """		LZ_EV(tex);
+		lz_new(tex, w, h, 0)->h64 = pfx_m.h64;
+"""),
+    ("""	if (t == lz_lay.tex) {
+		lz_lay.tex = 0;         /* from here on it holds more than the layer */
+""", """	if (t != 0 && t == lz_lay.tex) {
+		LZ_EV(t);
+		lz_lay.tex = 0;         /* from here on it holds more than the layer */
+"""),
+    ("""		sweet_drm_log("sweetgl: LZ layers: %u entries back""", """		sweet_drm_log("sweetgl: PG longer starts: %u copied, %u not yet seen in %d frames", pg.taken, pg.waited, pg.need);
+		pg.taken = pg.waited = 0;
+		sweet_drm_log("sweetgl: LZ layers: %u entries back"""),
+])

@@ -2840,3 +2840,17 @@ the GPU side together. Each round measures before the next change.
 - Host tests: `lib` 7 (ten other targets cleared in between: with LZ_N 8 it fails) and 8 (backdrop drawn again with the same look, whole-screen scissor left on: with SWEETGL_CT=0 5 captures instead of 0).
 - round157.txt = round156.txt. Expect about 29 fps in the App Library (27-31); home about the same.
 - Next: full passes with preload in home swipes (17.8 ms, 74 of ~140 frames), the icon backdrops in the App Library that read the screen over a folder box (1-4 splits of ~1.7 ms), folder box masks.
+
+### Round 157 RESULT (boot 197)
+- App Library **26.6 / 24.1 / 24.0 / 24.4 fps** (r156 25.2-25.4), frames >= 42 ms 96/229, 99/205, 101/203, 94/206 (42-50 %); profiled phase 23.5. Home 32.5 / 32.4 fps, 7 % and 8 % >= 42 ms (GPU per frame 25 -> 23 ms, recording ~30 ms: the CPU side may limit now). No gain; the estimate (29) was wrong. No panic, screenshots right.
+- Works: no "Blit" passes of the waiting layer, 7-8 thousand scissors shrunk per phase, folder icon backdrops "seen". Still 16-20 captures in most phases: prog 64 (the blur in front of the page) reads other pixels with every swipe, so longer starts are new each time and used 0-10 times.
+- LZ: 0 layers dropped with 13-17 of 32 places used: the places were not the cause.
+- **Found: "fbfetch flushes" 132-176 per 2 s in every App Library phase, 0 on the home screen** (3-4 a frame, there since the counter was made in round 52). They are the "Gallium flush" ends of the 4-15 draw passes that sc_shrink did not help. Most likely prog 86 (4 draws in a profiled frame, no blending, 18 instructions).
+
+## Round 158 (2026-12-23): the vibrancy shader compiles natively
+- vcm_func reads gl_LastFragData, but texfn_rewrite never added "#extension GL_EXT_shader_framebuffer_fetch". Mesa: "gl_LastFragData undeclared", so CompileShader fell back to the emulation, a glFlush per draw, also for draws the cache then skips. Compiled on the PC with Mesa: fails without the line, works with it. Pixels native against emulated: at most 1/255 apart.
+- pfx_stays: a start that only gets longer is copied when its draws came in 4 frames (SWEETGL_GROW=n); the first copy of a run is as quick as before.
+- "fbfetch flushes" now counts CA's own feedback draws (feedback_barrier) too: 0 is wanted.
+- Log: "LAY 1194x1164 drawn ..." (first 60 after 222 s): did the layer wait in Mesa, and the last 8 events of its entry (eagl.c line : texture / program - frames ago). "PG longer starts: N copied, N not yet seen".
+- Host tests: four short looks of 2 frames copy nothing; the rests are 7 frames long now.
+- round158.txt = round157.txt. Expect about 27-28 fps in the App Library (25-30); home the same.
