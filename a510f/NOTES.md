@@ -2780,3 +2780,7 @@ the GPU side together. Each round measures before the next change.
 - Swipe 30.4 / 30.1 / 25.5 fps (phase 3 runs with the profiler), frames >= 58 ms 0 / 1 / 6 (r148 12 / 12 / 10). App Library 21.8 / 22.5, page 1 <-> Today View 12.5 (r148 15.3: slower, one run each). Screenshots fine.
 - Phases 1-2, 304 frames: 109 under 28 ms, 133 of 28-36, 45 of 36-44, 9 over. In the 28-44 ms ones the GPU needs only 24-27 ms: the display thread's part ("record") is the longer one.
 - Round 152 was built for nothing and not flashed: the kernel does the same at every boot. Its code can go with the next sweetgl change.
+
+## Round 153 (2026-12-23): A/B, pages kept ready and the Today View
+- Question: did r151's kept pages make page 1 <-> Today View slower (12.5 fps, r148 15.3; new pass "read by 1056x1068", 62 x 14.5 ms)? The runs differ also in content (r148's Calendar widget was blank).
+- One boot, 4 x 8 swipes with 0, 3, 0, 3 pages (phases 3-6 of round153.txt). Round 152's cleanup code is out again.
