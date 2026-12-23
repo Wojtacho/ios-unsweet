@@ -9300,3 +9300,92 @@ sgl_hook_log(uint64_t id, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, ui
 		sgl_bdz(id, x0, x1);
 		sgl_bd_log(id, x0, x1);"""),
 ])
+
+# Round 155 (speed, App Library): while the App Library slides in, the page
+# behind it stands still. CA draws it in full every frame (57 draws, ~8.5 ms),
+# blurs it into 313x554 and covers it with that opaque blur. The cache ended at
+# draw 39: draw 40, a folder icon, samples a target drawn in an earlier frame
+# (the folder's own small blur; the dock has one too), and drawn targets had no
+# fingerprint. Now such a texture is told by how often it was uploaded and
+# drawn into ("PFX targets by version"); a draw into a target that cannot be
+# named makes all of them new, and one drawn into in this frame or the last
+# still ends the run as before. Runs may be 96 draws long (was 40). With the
+# whole page in the cache the blur reads the cache, and the page itself is
+# dropped under the cover. Covers keep the old rule: a blur that changes with
+# every frame must not start runs. SWEETGL_RV=0: off.
+edit('eagl.c', [
+    ("""#define PFX_MAX 40
+""", """#define PFX_MAX 96
+"""),
+    ("""static GLuint pfx_clean;
+/* something is about to be drawn into the bound draw framebuffer fb */
+static GLuint
+pf_drawn(GLint fb)
+{
+	GLuint t = pf_fb_tex(fb);
+""", """static GLuint pfx_clean;
+static uint32_t pf_rver[8192], pf_repoch;       /* round 155: draws and clears into a texture; into targets not known */
+static uint32_t pf_rfr[8192], pf_efr, pf_frame = 2;     /* the frame of the last one */
+static struct { int on; unsigned used, unknown, longest; } pf_rv = {.on = -1};
+/* something is about to be drawn into the bound draw framebuffer fb */
+static GLuint
+pf_drawn(GLint fb)
+{
+	GLuint t = pf_fb_tex(fb);
+	if (t > 0 && t < 8192) {
+		pf_rver[t]++;
+		pf_rfr[t] = pf_frame;
+	} else {
+		pf_repoch++;
+		pf_efr = pf_frame;
+		pf_rv.unknown++;
+	}
+"""),
+    ("""	if (t >= 8192 || t >= TEXSZ_MAX || (rec == NULL && (pf_rt[t] || pf_tbad[t]))) {
+		return pfx_no""", """	if (pf_rv.on < 0) {
+		const char *e = getenv("SWEETGL_RV");
+		pf_rv.on = !(e != NULL && e[0] == '0');
+	}
+	bool byver = rec == NULL && pf_rv.on > 0 && pfx_onrun && t < 8192 && t < TEXSZ_MAX && (pf_rt[t] || pf_tbad[t]) &&
+	    tex_src[t].kind == 't' && !nat_tex[t] && !is_blur_s[t] && pf_frame - pf_rfr[t] >= 2 && pf_frame - pf_efr >= 2;
+	if (t >= 8192 || t >= TEXSZ_MAX || (rec == NULL && !byver && (pf_rt[t] || pf_tbad[t]))) {
+		return pfx_no"""),
+    ("""	if (kind == 'r') {
+		ver = rec->h64;
+	} else if""", """	if (kind == 'r') {
+		ver = rec->h64;
+	} else if (byver) {
+		const uint32_t v[4] = {pf_tver[t], pf_rver[t], pf_repoch, 0x155};
+		ver = pfx_hash(1469598103934665603ull, v, sizeof(v));
+		pf_rv.used++;
+	} else if"""),
+    # a run that a cover ends is worth keeping whole, also when a shorter start was replayed in it
+    ("""	if (cover) {
+		pfx_end(true);
+		pc.clip = 0;""", """	if (cover) {
+		if (pf_rv.on > 0 && pfx.active && !pc.clip && !pfx.nosave && pfx.replayed && pfx.match && pfx.track &&
+		    pfx.n >= pfx.qn + 8 && pfx.n == pfx.hn[pfx.slot] && fbo == pfx.fbo && sgl_current == pfx.ctx) {
+			pfx.grown++;
+			pfx_capture(pfx.n, "whole run under a cover");
+		}
+		pfx_end(true);
+		pc.clip = 0;"""),
+    ("""	if (how == 2) {
+		pn_end();""", """	if (how == 2) {
+		pf_frame++;
+		pn_end();"""),
+    ("""			pf_tver[dt]++;
+			pf_tbad[dt] = 1;""", """			pf_tver[dt]++;
+			pf_rfr[dt] = pf_frame;
+			pf_tbad[dt] = 1;"""),
+    ("""	int e = pfx_find(pfx.n);
+	if (e >= 0) {""", """	int e = pfx_find(pfx.n);
+	if (e >= 0 && (unsigned)pfx.n > pf_rv.longest) {
+		pf_rv.longest = (unsigned)pfx.n;
+	}
+	if (e >= 0) {"""),
+    ("""		sweet_drm_log("sweetgl: CR %u reads""", """		sweet_drm_log("sweetgl: PFX targets by version: %u sampled, %u draws into unknown targets, longest start replayed %u draws",
+		    pf_rv.used, pf_rv.unknown, pf_rv.longest);
+		pf_rv.used = pf_rv.unknown = pf_rv.longest = 0;
+		sweet_drm_log("sweetgl: CR %u reads"""),
+])

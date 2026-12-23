@@ -2799,4 +2799,14 @@ the GPU side together. Each round measures before the next change.
 - `pfx_place`: a start that another one began with stays while it was the longest of a frame in the last 20 s; if all stay, the longest goes.
 - Log: "PFX MISSED" tells where the frame left each kept start; SPIKE from 42 ms after 261 s (App Library).
 - Host tests: `bd` cases (8) and "after five rests" in twrp-write/hosttest/t.c; the latter fails with the old pfx_place.
-- round154.txt: home x2, Today View x2, App Library x2, then App Library swipes for DRAWPROF 9-10.
+- round154.txt: home x2, App Library x4, then App Library swipes for DRAWPROF 9-10. The Today View is dropped as a goal (the user does not use it); its fixes stay in.
+
+## Round 155 (2026-12-23): the page behind the App Library comes from the cache
+- Round 154's runs (51341203331 / 51341201722) never got a runner: cancelled, its changes are tested in this round.
+- Found in r150's and r151's DRAWPROF session 11 (App Library in mid-swipe): the page behind stands still (same icon boxes in both recorded frames of r151), CA draws it in full (57 draws, "read by 1194x1164", 93 x 8.5 ms in 178 frames), blurs it to 313x554 and covers all of it with that opaque blur.
+- The cache ended at draw 39: draw 40, a folder icon, samples a target drawn in an earlier frame. Now a plain drawn texture is told by its counters (uploads/copies `pf_tver`, draws/clears `pf_rver`) once nothing was written to it for two frames; a write to a target without a known texture makes all new. SWEETGL_RV=0: off.
+- PFX_MAX 40 -> 96; a run that an opaque cover ends is kept whole, also when a shorter start was replayed in it.
+- Expect ~8.5 ms less GPU in the frames with that pass (about half of them). Log: "PFX targets by version ... longest start replayed N draws" (57 or so wanted), "PFX captured ... whole run under a cover".
+- Host tests: `lib` cases (4: target changed by a draw, a clear, a copy, a framebuffer without a slot); all fail when the counters are left out.
+- round155.txt = round154.txt.
+- Left in an App Library frame: header blur splits the pass (~5 ms), 8 folder box masks 472x471 (~1.4 ms each where seen), blur downsample ~4.2 ms.
