@@ -8944,3 +8944,19 @@ edit('sweetgl.c', [
 edit('sweetgl.c', [
     ("""	while ((now = sbw_now()) < 254.0) {""", """	while ((now = sbw_now()) < 216.0) {"""),
 ])
+
+# Round 153 (measuring): the draws of a Today View frame (65-75 ms of GPU in
+# ~21 passes, the screen stored and loaded again ~9 times; DRAWPROF never saw
+# one). Round 142's sessions at 236 s would fall into the A/B phases: two
+# sessions from 308 s instead, long enough for a whole frame (~190 draws).
+# "CR ... over box" tells 40 more overlaps there.
+edit('eagl.c', [
+    ("""		if (dp.session >= 11 || ++k % 64 != 0) {""", """		if (dp.session >= 10 || ++k % 64 != 0) {"""),
+    ("""		dp.next = dp.next < 236.0 ? 236.0 : dp.next;""", """		dp.next = dp.next < 308.0 ? 308.0 : dp.next;"""),
+    ("""vp[3] != 1920 || dp.session >= 11 || t < dp.next) {""", """vp[3] != 1920 || dp.session >= 10 || t < dp.next) {"""),
+    ("""		dp.left = 140;""", """		dp.left = dp.session > 8 ? 260 : 140;"""),
+    ("""		dp.until = t + 0.6;""", """		dp.until = t + (dp.session > 8 ? 1.5 : 0.6);"""),
+    ("""		dp.next = t + (dp.session > 8 ? 2.3 : 6.0);""", """		dp.next = t + (dp.session > 8 ? 4.0 : 6.0);"""),
+    ("""					if (dp_now() > 183.0 && cr_ms.told < 60) {""", """					double now = dp_now();
+					if (now > 183.0 && cr_ms.told < (now > 306.0 ? 100 : 60)) {"""),
+])

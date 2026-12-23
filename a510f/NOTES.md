@@ -2784,3 +2784,6 @@ the GPU side together. Each round measures before the next change.
 ## Round 153 (2026-12-23): A/B, pages kept ready and the Today View
 - Question: did r151's kept pages make page 1 <-> Today View slower (12.5 fps, r148 15.3; new pass "read by 1056x1068", 62 x 14.5 ms)? The runs differ also in content (r148's Calendar widget was blank).
 - One boot, 4 x 8 swipes with 0, 3, 0, 3 pages (phases 3-6 of round153.txt). Round 152's cleanup code is out again.
+- Runs 51315882066 / 51315880358 (2ad38ac) never got a runner; replaced by the next commit, which adds: DRAWPROF sessions 9 and 10 from 308 s in an extra Today View section at the end of round153.txt (260 draws, a whole frame) instead of 9-11 at 236 s, which would have fallen into the A/B phases; 40 more "CR ... over box" lines there.
+- Seen in r150's log (SPIKE, phase 6): one Today View frame = ~65 ms in ~21 passes: masked layer 1194x1164 drawn again 7 ms, screen 26 draws 7.2 ms, 9 draws 5.2 ms (read by 204x204), 82 draws 14.4 ms (read by 1056x1068), 1056x1068 4.4 ms, screen 1 draw 5.7 ms (read by 204x204), 1242x2208 1 draw 5.5 ms, screen 7 draws 5.1 ms.
+- Home screen, blur reads (r150 "CR"): 419x419 widget backdrop at 94..513, over a 198x121 label box at 480..601 drawn first: a 33 px overlap splits the pass.
