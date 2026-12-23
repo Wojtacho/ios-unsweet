@@ -6901,7 +6901,7 @@ edit('eagl.c', [
      """/* round 143: the frame's first draws on the screen, told when nothing of it came from the cache */
 #define PN_N 7
 static struct {
-	int n, draws, runs, replays, best, other;
+	int n, draws, runs, replays, best, other, df[8];        /* df: round 154, 1 + the last run's first draw unlike a kept start */
 	struct { GLint prog, count, blend, sc[5], box[4], cover; } d[PN_N];
 	unsigned told;
 	double last;
@@ -8921,7 +8921,7 @@ sbw_start(void)"""),
 # the Today View down (r148 15.3 fps, r150 12.5; r148's Calendar widget was
 # blank there)? One boot, four times the same swipes, 22 s apart from 217 s
 # of uptime: 0, 3, 0, 3 more pages. "SBKEEP now" tells each change.
-# SWEETGL_KEEPAB=0: off. The stack sampler ends before (216 s).
+# SWEETGL_KEEPAB=1: on (round 154: no difference, 3 pages stay). The stack sampler ends before (216 s).
 edit('sweetgl.c', [
     ("""	(void)self;
 	(void)cmd;
@@ -8931,7 +8931,7 @@ edit('sweetgl.c', [
 	static unsigned long last = 99;
 	if (ab < 0) {
 		const char *e = getenv("SWEETGL_KEEPAB");
-		ab = !(e != NULL && e[0] == '0');
+		ab = e != NULL && e[0] == '1';
 	}
 	double t = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 	unsigned long n = ab && t >= 217.0 && t < 305.0 && ((int)((t - 217.0) / 22.0) & 1) == 0 ? 0 : sbk_pages;
@@ -8959,4 +8959,344 @@ edit('eagl.c', [
     ("""		dp.next = t + (dp.session > 8 ? 2.3 : 6.0);""", """		dp.next = t + (dp.session > 8 ? 4.0 : 6.0);"""),
     ("""					if (dp_now() > 183.0 && cr_ms.told < 60) {""", """					double now = dp_now();
 					if (now > 183.0 && cr_ms.told < (now > 306.0 ? 100 : 60)) {"""),
+])
+
+# Round 154 (speed), two causes measured in r153 (Today View, 65-75 ms of GPU a frame):
+# 1. "BDZ": the Today View has a backdrop group whose layers are 0x0 points
+#    (BD log: "capture: layer 0x0", 2 items). CA still copies the whole screen
+#    for it (one opaque 1242x2208 draw, ~5.2 ms) in 97 of 114 frames, and the
+#    screen's pass is stored and loaded again around it (~4.7 ms). No draw
+#    samples the copy. When every layer the group drew in its last pass was
+#    empty, the copy is held back as an LZ target (round 144) of a third kind:
+#    anything that reads it after all gets it from the screen first ("BDZ read";
+#    three of those turn it off). SWEETGL_BDZ=0: off.
+# 2. The wallpaper was drawn in full (~21 ms instead of ~7) in ~40 % of the
+#    slow frames: all three kept starts were 20-draw ones taken at rest. A
+#    start that a longer one follows lost its hits and went first, though every
+#    moving frame needs it. Now a start that began another one (or the new
+#    one) stays while it is in use (the longest of a frame in the last 20 s).
+edit('eagl.c', [
+    # 2. which kept start goes
+    ("""	int qn, qvalid;
+	unsigned hits;
+	uint64_t q[PFX_MAX];
+} pfx_e[PFX_ENTS];""", """	int qn, qvalid;
+	unsigned hits;
+	double tl, tl0;         /* round 154: when it was last the longest one of a run, and before that */
+	bool stem;              /* another start began with it */
+	uint64_t q[PFX_MAX];
+} pfx_e[PFX_ENTS];"""),
+    ("""			pfx_e[pfx_ei].hits--;   /* a longer start hides the one replayed before it */
+		}
+		pfx_to(e);
+		pfx_e[e].hits++;""", """			pfx_e[pfx_ei].hits--;   /* a longer start hides the one replayed before it */
+			pfx_e[pfx_ei].tl = pfx_e[pfx_ei].tl0;
+		}
+		pfx_to(e);
+		pfx_e[e].tl0 = pfx_e[e].tl;
+		pfx_e[e].tl = dp_now();
+		pfx_e[e].hits++;"""),
+    ("""	pfx_e[v].hits = 0;
+	pfx_to(v);""", """	pfx_e[v].hits = 0;
+	pfx_e[v].tl = pfx_e[v].tl0 = dp_now();
+	pfx_e[v].stem = false;
+	pfx_to(v);"""),
+    # where a frame that missed the cache leaves each kept start
+    ("""		if ((x == pfx_ei ? pfx.qvalid : pfx_e[x].qvalid) && pfx.n > pn.best &&""", """		if (pfx.n == 1) {
+			pn.df[x] = 0;
+		}
+		if ((x == pfx_ei ? pfx.qvalid : pfx_e[x].qvalid) && pn.df[x] == 0 &&
+		    pfx.n <= (x == pfx_ei ? pfx.qn : pfx_e[x].qn) && q[pfx.n - 1] != s) {
+			pn.df[x] = pfx.n;
+		}
+		if ((x == pfx_ei ? pfx.qvalid : pfx_e[x].qvalid) && pfx.n > pn.best &&"""),
+    ("""			char l[700] = "";
+			pn.last = t;
+			pn.told++;""", """			char l[700] = "";
+			pn.last = t;
+			pn.told++;
+			for (int i = 0; i < PFX_ENTS; i++) {
+				size_t o = strlen(l);
+				snprintf(l + o, sizeof(l) - o, "%s%d/%d", i == 0 ? "; last run leaves the kept starts at draw " : " ",
+				    pn.df[i] - 1, i == pfx_ei ? pfx.qn : pfx_e[i].qn);
+			}"""),
+    ("""static void
+pfx_place(void)
+{
+	int v = -1;
+	for (int i = 0; i < PFX_ENTS; i++) {
+		if (i == pfx_ei && pfx.replayed) {
+			continue;
+		}""", """static bool
+pfx_begins(int i, const uint64_t *q, int n)
+{
+	bool cur = i == pfx_ei;
+	int m = (cur ? pfx.qvalid : pfx_e[i].qvalid) ? (cur ? pfx.qn : pfx_e[i].qn) : 0;
+	return m > 0 && m < n && memcmp(cur ? pfx.q : pfx_e[i].q, q, sizeof(uint64_t) * (size_t)m) == 0;
+}
+
+static void
+pfx_place(int k)
+{
+	int v = -1, most = 0;
+	bool keep[PFX_ENTS], all = true;
+	double now = dp_now();
+	for (int i = 0; i < PFX_ENTS; i++) {
+		keep[i] = pfx_begins(i, pfx.cur, k);
+		for (int j = 0; j < PFX_ENTS && !keep[i]; j++) {
+			bool cur = j == pfx_ei;
+			keep[i] = j != i && (cur ? pfx.qvalid : pfx_e[j].qvalid) &&
+			    pfx_begins(i, cur ? pfx.q : pfx_e[j].q, cur ? pfx.qn : pfx_e[j].qn);
+		}
+		pfx_e[i].stem |= keep[i];
+		keep[i] = pfx_e[i].stem && now - pfx_e[i].tl < 20.0;
+		all &= keep[i] || (i == pfx_ei && pfx.replayed);
+	}
+	for (int i = 0; i < PFX_ENTS; i++) {
+		if (i == pfx_ei && pfx.replayed) {
+			continue;
+		}
+		if (all) {
+			/* every one begins another: the longest goes, the shortest serves most frames */
+			int n = i == pfx_ei ? pfx.qn : pfx_e[i].qn;
+			if (n > most) {
+				most = n;
+				v = i;
+			}
+			continue;
+		}
+		if (keep[i]) {
+			continue;
+		}"""),
+    ("""	pfx_place();
+	pfx_clean = 0;          /* the cache changes */""", """	pfx_place(k);
+	pfx_clean = 0;          /* the cache changes */"""),
+    # 1. a held copy of the screen
+    ("""	int base;               /* what the rest holds: 0 the masked layer's copy, 1 the clear colour */""",
+     """	int base;               /* what the rest holds: 0 the masked layer's copy, 1 the clear colour, 2 (round 154) the screen, src */
+	GLuint src;
+	bool drawn;             /* the screen changed since */"""),
+    ("""static GLuint lz_fb;
+static void *lz_fb_ctx;
+""", """static GLuint lz_fb;
+static void *lz_fb_ctx;
+static struct { int on, arm; unsigned armed, held, reads, nofit, why[8]; } bdz = {.on = -1};
+"""),
+    ("""	lz_ms.mpx += (double)box[2] * box[3] * 1e-6;
+	if (e->base == 0) {""", """	lz_ms.mpx += (double)box[2] * box[3] * 1e-6;
+	if (e->base == 2) {
+		if (glIsTexture(e->src) && nat_tex[e->src]) {
+			pfx_quad(e->src, e->w, e->h, box);
+		}
+		return;
+	}
+	if (e->base == 0) {"""),
+    ("""		bool drop = !big && (e->base == 1 ||""", """		bool drop = !big && (e->base != 0 ||"""),
+    ("""	if (!sampled) {
+		return;                 /* left bound from an earlier draw */
+	}
+	if (e->st == 2 && known && inside) {""", """	if (!sampled) {
+		return;                 /* left bound from an earlier draw */
+	}
+	if (e->base == 2 && e->st == 1) {
+		GLint vp[4] = {0};
+		glGetIntegerv(GL_VIEWPORT, vp);
+		sweet_drm_log("sweetgl: BDZ read: prog %d samples the held copy (tex %u) for a %dx%d target%s", prog, e->tex, vp[2],
+		    vp[3], ++bdz.reads >= 3 ? ", off from now on" : "");
+		if (bdz.reads >= 3) {
+			bdz.on = 0;
+		}
+	}
+	if (e->st == 2 && known && inside) {"""),
+    ("""	lz_touch(0);
+""", """	lz_touch_layers();
+"""),
+    ("""static void lz_touch_read_fb(void);
+""", """static void lz_touch_read_fb(void);
+static void lz_touch_layers(void);
+"""),
+    ("""/* a copy or read back from the bound read framebuffer comes */
+static void
+lz_touch_read_fb(void)
+{""", """/* round 154: the masked layer's copy is about to change */
+static void
+lz_touch_layers(void)
+{
+	for (int i = 0; lz_used > 0 && i < LZ_N; i++) {
+		if (lz[i].st != 0 && lz[i].base == 0) {
+			lz_touch(lz[i].tex);
+		}
+	}
+}
+
+/* a copy or read back from the bound read framebuffer comes */
+static void
+lz_touch_read_fb(void)
+{"""),
+    ("""static void
+cr_set(GLint x0, GLint y0, GLint x1, GLint y1)
+{
+	if (cr_on < 0) {""", """/* round 154: on the worker, before the draws of a backdrop capture that nobody shows */
+static void
+bdz_note(uint64_t a)
+{
+	(void)a;
+	bdz.arm = 8;            /* CA first draws what it had collected for the screen */
+	bdz.armed++;
+}
+
+/* the draw that copies the whole screen for such a capture: held back (true) */
+static bool
+bdz_hold(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if (bdz.arm <= 0) {
+		return false;
+	}
+	bdz.arm--;
+	GLint fb = 0, prog = 0, vp[4] = {0}, b[4] = {0};
+	GLboolean cm[4] = {0};
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	GLuint t = pf_fb_tex(fb), s = unit_held[0];
+	int why = 0;
+	if (t == 0 || t >= 8192 || t >= TEXSZ_MAX || nat_tex[t]) {
+		return false;           /* the screen itself: the copy is still to come */
+	}
+	int w = tex_w[t], h = tex_h[t];
+	glGetIntegerv(GL_VIEWPORT, vp);
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	struct lz_prog *pi;
+	float r[4] = {0};
+	if (!lz_enabled() || w * h < LZ_MINPX || tex_src[t].kind != 't' || is_blur_s[t]) {
+		why = 1;
+	} else if (mode != GL_TRIANGLES || count != 6 || glIsEnabled(GL_BLEND) || glIsEnabled(GL_SCISSOR_TEST) || !cm[0] || !cm[1] ||
+	    !cm[2] || !cm[3]) {
+		why = 2;
+	} else if (s == 0 || s >= TEXSZ_MAX || s >= 8192 || s == t || !nat_tex[s] || tex_argb[s] || tex_w[s] != w || tex_h[s] != h) {
+		why = 3;
+	} else if (vp[0] != 0 || vp[1] != 0 || vp[2] != w || vp[3] != h || !dp_bbox(itype, indices, first, count, b) || b[0] > 0 ||
+	    b[1] > 0 || b[0] + b[2] < w || b[1] + b[3] < h) {
+		why = 4;
+	} else if ((pi = lz_info(prog)) == NULL || !pi->ok[0] || pi->noff > 0 || prog_texfn_kind(prog) != 0) {
+		why = 5;
+	} else {
+		struct lz e = {.tex = s, .w = w, .h = h};
+		if (!lz_reads(&e, prog, pi, 0, itype, indices, first, count, r) || r[0] > 2.0f || r[1] > 2.0f || r[2] < (float)w - 2.0f ||
+		    r[3] < (float)h - 2.0f) {
+			why = 6;
+		}
+	}
+	bdz.arm = 0;
+	if (why != 0) {
+		bdz.nofit++;
+		if (bdz.why[why]++ < 3) {
+			sweet_drm_log("sweetgl: BDZ copy not held (%d): prog %d tex %u %c %dx%d from tex %u, n %d vp %dx%d box %d,%d %dx%d reads "
+			    "%.0f,%.0f-%.0f,%.0f", why, prog, t, tex_src[t].kind ? tex_src[t].kind : '-', w, h, s, count, vp[2], vp[3],
+			    b[0], b[1], b[2], b[3], (double)r[0], (double)r[1], (double)r[2], (double)r[3]);
+		}
+		return false;
+	}
+	(void)pf_drawn(fb);
+	lz_new(t, w, h, 2)->src = s;
+	bdz.held++;
+	return true;
+}
+
+static void
+cr_set(GLint x0, GLint y0, GLint x1, GLint y1)
+{
+	if (cr_on < 0) {"""),
+    ("""		sweet_drm_log("sweetgl: CR %u reads""", """		if (bdz.armed != 0) {
+			sweet_drm_log("sweetgl: BDZ %u captures for empty layers: %u copies of the screen held back, %u did not fit, %u read "
+			    "after all in this run%s", bdz.armed, bdz.held, bdz.nofit, bdz.reads, bdz.on == 0 ? " (off)" : "");
+			bdz.armed = bdz.held = bdz.nofit = 0;
+		}
+		sweet_drm_log("sweetgl: CR %u reads"""),
+    ("""	pf_draw_note(0, NULL, first, count);
+	bool as_set""", """	if (bdz_hold(mode, 0, NULL, first, count)) {
+		SGL_POST(65);
+		return;
+	}
+	pf_draw_note(0, NULL, first, count);
+	bool as_set"""),
+    ("""	pf_draw_note(type, indices, 0, count);
+	bool as_set""", """	if (bdz_hold(mode, type, indices, 0, count)) {
+		SGL_POST(67);
+		return;
+	}
+	pf_draw_note(type, indices, 0, count);
+	bool as_set"""),
+    # CA's side: is a capture for nothing?
+    ("""void
+sgl_hook_log(uint64_t id, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t lr)
+{""", """/* round 154: per backdrop group, the layers it drew in its last passes (id 12: draw, 13: capture) */
+void sgw_post(void (*fn)(uint64_t), uint64_t a);
+static void
+sgl_bdz(uint64_t id, uint64_t x0, uint64_t x1)
+{
+	static struct { uint64_t g; uint32_t pass, empty, last_empty, shown; } gr[32];
+	static unsigned next;
+	uint64_t L = id == 12 ? *(const uint64_t *)(uintptr_t)(x0 + 0x10) : x1;
+	uint64_t R = id == 12 ? *(const uint64_t *)(uintptr_t)(x0 + 8) : x0;
+	if (bdz.on < 0) {
+		const char *e = getenv("SWEETGL_BDZ");
+		bdz.on = !(e != NULL && e[0] == '0');
+	}
+	if (bdz.on == 0 || L == 0 || R == 0) {
+		return;
+	}
+	uint64_t P = *(const uint64_t *)(uintptr_t)(R + 8), RL = *(const uint64_t *)(uintptr_t)(L + 0x18);
+	uint64_t N = *(const uint64_t *)(uintptr_t)(L + 0x10);
+	uint64_t bd = N ? *(const uint64_t *)(uintptr_t)(N + 0xe8) : 0;
+	uint64_t g = bd ? *(const uint64_t *)(uintptr_t)(bd + 0x28) : 0;
+	if (P == 0 || RL == 0 || g == 0) {
+		return;
+	}
+	uint32_t pass = *(const uint32_t *)(uintptr_t)(P + 0xe0);
+	const double *b = (const double *)(uintptr_t)(RL + 0x40);
+	bool empty = b[2] == 0.0 && b[3] == 0.0;
+	int i = 0;
+	while (i < 32 && gr[i].g != g) {
+		i++;
+	}
+	if (i == 32) {
+		if (id == 13) {
+			return;                 /* not drawn yet: nothing known */
+		}
+		i = (int)(next++ % 32);
+		gr[i].g = g;
+		gr[i].pass = pass;
+		gr[i].empty = gr[i].last_empty = 0;
+		gr[i].shown = pass - 1000;
+	}
+	if (gr[i].pass != pass) {
+		gr[i].last_empty = pass - gr[i].pass <= 64 ? gr[i].empty : 0;
+		gr[i].empty = 0;
+		gr[i].pass = pass;
+	}
+	if (id == 12) {
+		if (empty) {
+			gr[i].empty++;
+		} else {
+			gr[i].shown = pass;
+		}
+		return;
+	}
+	uint64_t ib = *(const uint64_t *)(uintptr_t)(g + 0x40), ie = *(const uint64_t *)(uintptr_t)(g + 0x48);
+	uint64_t key = *(const uint64_t *)(uintptr_t)(bd + 0x18);
+	uint32_t n = ib != 0 && ie > ib ? (uint32_t)((ie - ib) / 0xa8) : 0;
+	if (empty && n > 0 && *(const uint32_t *)(uintptr_t)(g + 0x1b0) == pass &&
+	    *(const uint64_t *)(uintptr_t)(ib + 0xa8 * (uint64_t)(n - 1)) == key && gr[i].last_empty >= n &&
+	    pass - gr[i].shown > 64) {
+		sgw_post(bdz_note, 0);
+	}
+}
+
+void
+sgl_hook_log(uint64_t id, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t lr)
+{"""),
+    ("""	if (id >= 12) {
+		sgl_bd_log(id, x0, x1);""", """	if (id >= 12) {
+		sgl_bdz(id, x0, x1);
+		sgl_bd_log(id, x0, x1);"""),
 ])

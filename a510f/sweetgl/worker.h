@@ -288,6 +288,24 @@ sgw_wait_call(int slot, void (*fn)(void *), void *arg)
 	}
 }
 
+/* eagl.c, round 154: fn(a) on the worker, in its place among the calls; does not wait */
+struct sgw_note { void (*fn)(uint64_t); uint64_t a; };
+static void sgw_x_note(void *p) { struct sgw_note *c = p; c->fn(c->a); }
+void sgw_post(void (*fn)(uint64_t), uint64_t a);
+
+void
+sgw_post(void (*fn)(uint64_t), uint64_t a)
+{
+	if (!sgw_on() || sgw_self) {
+		fn(a);
+		return;
+	}
+	struct sgw_note *c = sgw_put(sgw_x_note, sizeof(*c));
+	c->fn = fn;
+	c->a = a;
+	sgw_end();
+}
+
 struct sgw_ext { void (*fn)(void *); void *arg; };
 
 static void

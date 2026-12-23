@@ -2787,3 +2787,16 @@ the GPU side together. Each round measures before the next change.
 - Runs 51315882066 / 51315880358 (2ad38ac) never got a runner; replaced by the next commit, which adds: DRAWPROF sessions 9 and 10 from 308 s in an extra Today View section at the end of round153.txt (260 draws, a whole frame) instead of 9-11 at 236 s, which would have fallen into the A/B phases; 40 more "CR ... over box" lines there.
 - Seen in r150's log (SPIKE, phase 6): one Today View frame = ~65 ms in ~21 passes: masked layer 1194x1164 drawn again 7 ms, screen 26 draws 7.2 ms, 9 draws 5.2 ms (read by 204x204), 82 draws 14.4 ms (read by 1056x1068), 1056x1068 4.4 ms, screen 1 draw 5.7 ms (read by 204x204), 1242x2208 1 draw 5.5 ms, screen 7 draws 5.1 ms.
 - Home screen, blur reads (r150 "CR"): 419x419 widget backdrop at 94..513, over a 198x121 label box at 480..601 drawn first: a 33 px overlap splits the pass.
+
+## Round 153 RESULT (2026-12-23): 3 kept pages stay; what the Today View costs
+- Run 51330442432, kernel 23e0926, no ENOSPC. In motion (frames.py): home 33.5 / 32.3 fps (r150 33.9 / 33.4). Today View with 0 / 3 / 0 / 3 kept pages: 15.5 / 14.2 / 14.9 / 15.0 = no difference. A/B off by default now (SWEETGL_KEEPAB=1).
+- **A full-screen copy for nothing**: one opaque 1242x2208 draw (~5.2 ms) and the screen pass split around it (~4.7 ms), in 97 of 114 and 96 of 102 slow frames. No profiled draw samples it. The BD log has a backdrop group with 0x0 layers at the same place (inferred link: the BD line is logged once per case).
+- **Wallpaper drawn in full** (first pass ~21 ms instead of ~7) in 26 of 68 slow frames. Moving frames differ from the last one at draw 17 (prog 72 texmat0), so they need the 17-draw start; it was thrown out for 20-draw ones and captured again, up to 10 times per 10 s (every capture halves all hits).
+- Rest of a frame: home page under the blur 84 draws ~14 ms, blend of the blurred image ~9.4 ms, blur downsample ~4.2 ms, splits by 204x204 widget blurs ~5 ms.
+
+## Round 154 (2026-12-23): both fixed
+- "BDZ": the capture hook marks a capture whose group drew only empty layers in its last pass; the worker then holds the screen copy back as an LZ target (base 2). A later reader gets it from the screen first and is logged ("BDZ read", off after three). SWEETGL_BDZ=0: off.
+- `pfx_place`: a start that another one began with stays while it was the longest of a frame in the last 20 s; if all stay, the longest goes.
+- Log: "PFX MISSED" tells where the frame left each kept start; SPIKE from 42 ms after 261 s (App Library).
+- Host tests: `bd` cases (8) and "after five rests" in twrp-write/hosttest/t.c; the latter fails with the old pfx_place.
+- round154.txt: home x2, Today View x2, App Library x2, then App Library swipes for DRAWPROF 9-10.
