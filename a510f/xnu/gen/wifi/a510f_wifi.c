@@ -41,6 +41,7 @@
 #include <net/route.h>
 #include <net/bpf.h>
 #include <netinet/in.h>
+#include <sys/mount.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
 #include <sys/dirent.h>
@@ -2551,9 +2552,14 @@ static struct {
 	uint64_t bytes;
 } cl;
 
-/* the entries of directory path: names (CL_MAXENT x 256) and types; their count */
+/*
+ * the entries of directory path whose names begin with prefix (NULL: all): up to max names (256 bytes each)
+ * and types; their count. Round 149: /private/var/tmp had grown to 1191 entries and the first 256 held no
+ * posterkit copy, so from round 96 on nothing was deleted and the volume filled up again.
+ */
+#define CL_MAXTMP 2048
 static unsigned
-cl_list(const char *path, char *names, uint8_t *types)
+cl_list(const char *path, char *names, uint8_t *types, unsigned max, const char *prefix)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t dvp = NULLVP;
@@ -2566,7 +2572,7 @@ cl_list(const char *path, char *names, uint8_t *types)
 		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
 		off_t off = 0;
 		int eof = 0;
-		while (buf != NULL && uio != NULL && !eof && n < CL_MAXENT) {
+		while (buf != NULL && uio != NULL && !eof && n < max) {
 			int nd = 0;
 			uio_reset(uio, off, UIO_SYSSPACE, UIO_READ);
 			uio_addiov(uio, CAST_USER_ADDR_T(buf), 8192);
@@ -2577,14 +2583,15 @@ cl_list(const char *path, char *names, uint8_t *types)
 			if (got == 0) {
 				break;
 			}
-			for (size_t o = 0; o + offsetof(struct direntry, d_name) < got && n < CL_MAXENT;) {
+			for (size_t o = 0; o + offsetof(struct direntry, d_name) < got && n < max;) {
 				struct direntry *de = (struct direntry *)(buf + o);
 				if (de->d_reclen == 0) {
 					break;
 				}
 				size_t nl = de->d_namlen;
 				bool dot = (nl == 1 && de->d_name[0] == '.') || (nl == 2 && de->d_name[0] == '.' && de->d_name[1] == '.');
-				if (!dot && nl > 0 && nl < 255) {
+				bool want = prefix == NULL || (nl >= strlen(prefix) && strncmp(de->d_name, prefix, strlen(prefix)) == 0);
+				if (!dot && want && nl > 0 && nl < 255) {
 					memcpy(names + n * 256, de->d_name, nl);
 					names[n * 256 + nl] = 0;
 					types[n] = de->d_type;
@@ -2638,7 +2645,7 @@ cl_rm_files(const char *path, int depth)
 	uint8_t *types = kalloc_data(CL_MAXENT, Z_WAITOK);
 	char *child = kalloc_data(MAXPATHLEN, Z_WAITOK);
 	if (names != NULL && types != NULL && child != NULL) {
-		unsigned n = cl_list(path, names, types);
+		unsigned n = cl_list(path, names, types, CL_MAXENT, NULL);
 		for (unsigned i = 0; i < n; i++) {
 			snprintf(child, MAXPATHLEN, "%s/%s", path, names + i * 256);
 			if (types[i] == DT_DIR) {
@@ -2675,12 +2682,12 @@ cl_thread(__unused void *arg, __unused wait_result_t wr_)
 	}
 	uint64_t t0 = mach_absolute_time();
 	static const char tmp[] = "/private/var/tmp", pre[] = "com.apple.posterkit.provider.path.";
-	char *names = kalloc_data(CL_MAXENT * 256, Z_WAITOK);
-	uint8_t *types = kalloc_data(CL_MAXENT, Z_WAITOK);
+	char *names = kalloc_data(CL_MAXTMP * 256, Z_WAITOK);
+	uint8_t *types = kalloc_data(CL_MAXTMP, Z_WAITOK);
 	char *child = kalloc_data(MAXPATHLEN, Z_WAITOK);
 	unsigned copies = 0, kept = 0;
 	if (names != NULL && types != NULL && child != NULL) {
-		unsigned n = cl_list(tmp, names, types);
+		unsigned n = cl_list(tmp, names, types, CL_MAXTMP, pre);
 		/* the 2 newest copies stay (one may belong to a poster that is starting) */
 		int64_t newest[2] = {-1, -1};
 		int keep[2] = {-1, -1};
@@ -2724,10 +2731,10 @@ cl_thread(__unused void *arg, __unused wait_result_t wr_)
 		}
 	}
 	if (names != NULL) {
-		kfree_data(names, CL_MAXENT * 256);
+		kfree_data(names, CL_MAXTMP * 256);
 	}
 	if (types != NULL) {
-		kfree_data(types, CL_MAXENT);
+		kfree_data(types, CL_MAXTMP);
 	}
 	if (child != NULL) {
 		kfree_data(child, MAXPATHLEN);
@@ -2735,6 +2742,14 @@ cl_thread(__unused void *arg, __unused wait_result_t wr_)
 	unsigned pf = cl.files;
 	uint64_t pb = cl.bytes;
 	cl_rm_files("/private/var/root/Library/Caches/com.apple.coresymbolicationd", 0);
+	struct vfs_attr vfa;
+	VFSATTR_INIT(&vfa);
+	VFSATTR_WANTED(&vfa, f_bfree);
+	VFSATTR_WANTED(&vfa, f_bsize);
+	if (rootvnode != NULLVP && vfs_getattr(vnode_mount(rootvnode), &vfa, ctx) == 0) {
+		printf("A510F CLEAN: %llu MB free on the iOS volume (HFS calls it very low below 512)\n",
+		    (unsigned long long)(vfa.f_bfree * vfa.f_bsize) >> 20);
+	}
 	uint64_t abs = mach_absolute_time() - t0, ns = 0;
 	absolutetime_to_nanoseconds(abs, &ns);
 	printf("A510F CLEAN: posterkit temp copies %u (kept %u): %u files, %llu MB; coresymbolicationd: %u files, %llu MB; %llu ms\n",

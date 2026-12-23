@@ -2744,3 +2744,10 @@ the GPU side together. Each round measures before the next change.
 
 - "sweetgl: PCDROP": per clipped fill, whether Mesa dropped the draws under it, else which condition refused (bits: sweet_region_note in mesa-fixup.py), with the batch's box and the scissor.
 - "SBSTACK": a sampler in SpringBoard (4 ms, 183-254 s) tells the main thread's stacks of every busy stretch >= 40 ms. Needs BOOT with a510fsbsql=1.
+
+## 2026-12-23: the SpringBoard restarts = full storage (user session, 3 restarts in ~2 min)
+
+- SWEETSQL (user's own test, log in twrp-write/out/user1223): `seekAndWrite(.../_ATXInfoSuggestionStore.db-wal) - No space left on device`, then ProactiveSupport's default error handler exits SpringBoard. The handler's name in the backtrace (_handle_SQLITE_CORRUPT) misled us: it is the nearest frame, the error is SQLITE_FULL / IOERR_WRITE. **The database was never damaged.** Same cause as rounds 94/95.
+- Volume: 156 MB of 14.43 GB free (1.1 %; HFS "VeryLowDisk" below 512 MB). Read-only scan of the catalog: /private/var/db/diagnostics 998 MB (Persist 501 = about logd's own cap, Special 489), **/private/var/tmp 798 MB = 219 posterkit copies the boot cleanup should have deleted**, uuidtext 280, PaperBoardUI cache 199, DuetExpertCenter/streams 174.
+- Bug: cl_list() stops at 256 entries; /private/var/tmp has 1191 (591 files, 434 posterkit directories, 219 of them with files). From round 96 on the cleanup deleted next to nothing ("copies 0" since r113). Fixed: lists only names with the posterkit prefix, up to 2048. "A510F CLEAN: N MB free" is logged at every boot now.
+- boot-args.txt: a510fsbsql=1 instead of initpanicdelay=600 (both do not fit) while the SpringBoard sampler is needed.
