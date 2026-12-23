@@ -898,7 +898,8 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
 
    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
       if (ctx->batches.slots[i].seqnum) {""", """#ifdef __APPLE__
-   const bool sweet_frame = strcmp(reason, "Gallium flush") == 0;
+   /* round 157: nor does a blit submit what waits; if it reads or writes that, the usual dependencies do */
+   const bool sweet_frame = strcmp(reason, "Gallium flush") == 0 || strcmp(reason, "Blit") == 0;
 #else
    const bool sweet_frame = false;
 #endif
@@ -1096,4 +1097,56 @@ sweet_region_note(struct panfrost_context *ctx, struct panfrost_batch *batch, co
       sweet_region.seen = 1;
    if (!batch->sweet_unkillable && !sweet_cover.region)
       batch->sweet_full_cover = true;"""),
+])
+
+# Round 157 (speed): the pixels of a small texture the GPU finished long ago,
+# read without waiting for anything (eagl.c counts the frames): what a folder
+# icon's backdrop shows tells more than how often it was drawn. sweet_pass.h.
+edit('src/gallium/drivers/panfrost/pan_job.c', [
+    ("""/* drop the open batch that renders into prsrc; lazy: only one that waits like below (false: nothing dropped) */""",
+     """/* round 157: no open batch renders into prsrc */
+bool sweet_no_writer(struct pipe_context *pipe, struct pipe_resource *prsrc);
+
+bool
+sweet_no_writer(struct pipe_context *pipe, struct pipe_resource *prsrc)
+{
+   return _mesa_hash_table_search(pan_context(pipe)->writers, pan_resource(prsrc)) == NULL;
+}
+
+/* drop the open batch that renders into prsrc; lazy: only one that waits like below (false: nothing dropped) */"""),
+])
+edit('src/mesa/main/texobj.c', [
+    ("""/* A510F round 144 (sweet_pass.h): drop the open batch that renders into texture tex */""",
+     """/* A510F round 157 (sweet_pass.h): a box of texture tex as it is in memory now */
+bool sweet_no_writer(struct pipe_context *pipe, struct pipe_resource *prsrc);
+int sweet_peek(unsigned tex, int x, int y, int w, int h, void *out);
+
+int
+sweet_peek(unsigned tex, int x, int y, int w, int h, void *out)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   struct pipe_resource *rsrc = sweet_tex_resource(tex);
+   if (rsrc == NULL || rsrc->target != PIPE_TEXTURE_2D || rsrc->nr_samples > 1 || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+       x + w > (int)rsrc->width0 || y + h > (int)rsrc->height0 || !sweet_no_writer(ctx->pipe, rsrc))
+      return 0;
+   switch (rsrc->format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      break;
+   default:
+      return 0;
+   }
+   struct pipe_transfer *xfer = NULL;
+   const uint8_t *map = pipe_texture_map(ctx->pipe, rsrc, 0, 0, PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED, x, y, w, h, &xfer);
+   if (map == NULL)
+      return 0;
+   for (int i = 0; i < h; i++)
+      memcpy((uint8_t *)out + (size_t)i * w * 4, map + (size_t)i * xfer->stride, (size_t)w * 4);
+   pipe_texture_unmap(ctx->pipe, xfer);
+   return 1 + (int)rsrc->format;
+}
+
+/* A510F round 144 (sweet_pass.h): drop the open batch that renders into texture tex */"""),
 ])

@@ -156,4 +156,11 @@ extern uint32_t sweet_clear_dropped, sweet_lazy_dropped;
 int sweet_kill_writer(unsigned tex, int lazy);
 extern uint32_t sweet_kill_why; /* round 156: why it was refused: 1 no batch, 2 closed, 4 other effects, 8 another target, 16 not waiting */
 
+/*
+ * Round 157: w x h pixels (4 bytes each) of 32-bit texture tex as they are in
+ * memory now, without waiting for the GPU: only for one drawn frames ago.
+ * 0: not possible (another format, an open batch draws into it).
+ */
+int sweet_peek(unsigned tex, int x, int y, int w, int h, void *out);
+
 #endif

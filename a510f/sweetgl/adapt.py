@@ -9543,3 +9543,256 @@ lz_draw(GLuint t, GLenum itype, const void *indices, GLint first, GLsizei count)
 		memset(lz_ly.why, 0, sizeof(lz_ly.why));
 		sweet_drm_log("sweetgl: PC %u clipped runs"""),
 ])
+
+# Round 157 (speed, App Library): four causes from r156's log.
+# 1. CA leaves a scissor of the whole screen on for the header and the status
+#    bar (r156: draws of 3x12 px loaded and stored all of 1080x1920, ~6 ms a
+#    pass, ~100 passes in 8 s). sgl_auto_scissor only bounded draws without a
+#    scissor; now one that is much larger than the draw shrinks to it for the
+#    draw itself (sc_shrink), so every fingerprint still sees CA's own.
+# 2. The page behind the App Library got a new fingerprint with every swipe,
+#    because a folder icon's small backdrop is drawn again and was told apart by
+#    how often that happened: 20 captures in 8 s (~25 ms each). Small targets
+#    drawn at least 4 frames ago are now known by the pixels the draw reads
+#    (ct_hash, once for each time they are drawn; sweet_peek does not wait).
+# 3. LZ had 8 places and the App Library clears more targets than that: the
+#    masked layer lost its place and was drawn (7 draws, 8.3 ms). Now 32.
+# 4. mesa-fixup.py: a capture's blit no longer submits the batches that wait.
+edit('eagl.c', [
+    ("""#define LZ_N 8
+""", """#define LZ_N 32
+"""),
+    ("""#define PFX_ENTS 6
+""", """#define PFX_ENTS 8
+"""),
+    # 1
+    ("""/* before a draw: is it profiled? (describes it in dp.desc) */""", """/* round 157: CA's scissor is much larger than the draw: the draw's box for as long as it is drawn (true: old holds CA's) */
+static struct { int on; unsigned n; double mpx; } sc_sh = {.on = -1};
+
+static bool
+sc_shrink(bool as_set, GLenum itype, const void *indices, GLint first, GLsizei count, GLint old[4])
+{
+	if (sc_sh.on < 0) {
+		const char *e = getenv("SWEETGL_SHRINK");
+		sc_sh.on = !(e != NULL && e[0] == '0');
+	}
+	if (as_set || sc_sh.on == 0 || !glIsEnabled(GL_SCISSOR_TEST)) {
+		return false;
+	}
+	GLint box[4] = {0}, vp[4] = {0};
+	glGetIntegerv(GL_SCISSOR_BOX, old);
+	glGetIntegerv(GL_VIEWPORT, vp);
+	/* what of it lies in the viewport */
+	GLint x0 = old[0] > vp[0] ? old[0] : vp[0], y0 = old[1] > vp[1] ? old[1] : vp[1];
+	GLint x1 = old[0] + old[2] < vp[0] + vp[2] ? old[0] + old[2] : vp[0] + vp[2];
+	GLint y1 = old[1] + old[3] < vp[1] + vp[3] ? old[1] + old[3] : vp[1] + vp[3];
+	long had = x1 > x0 && y1 > y0 ? (long)(x1 - x0) * (y1 - y0) : 0;
+	if (had < 16384 || !dp_bbox(itype, indices, first, count, box)) {
+		return false;
+	}
+	/* as sgl_auto_scissor: up to 3 pixels more on every side */
+	if (!(dp_f[0] > -1e6f && dp_f[1] > -1e6f && dp_f[2] < 1e6f && dp_f[3] < 1e6f)) {
+		return false;
+	}
+	GLint bx0 = (GLint)__builtin_floorf(dp_f[0]) - 2, by0 = (GLint)__builtin_floorf(dp_f[1]) - 2;
+	GLint bx1 = (GLint)__builtin_ceilf(dp_f[2]) + 2, by1 = (GLint)__builtin_ceilf(dp_f[3]) + 2;
+	x0 = bx0 > x0 ? bx0 : x0;
+	y0 = by0 > y0 ? by0 : y0;
+	x1 = bx1 < x1 ? bx1 : x1;
+	y1 = by1 < y1 ? by1 : y1;
+	if (x1 <= x0 || y1 <= y0) {
+		return false;
+	}
+	long has = (long)(x1 - x0) * (y1 - y0);
+	if (has * 4 > had * 3) {
+		return false;
+	}
+	glScissor(x0, y0, x1 - x0, y1 - y0);
+	sc_sh.n++;
+	sc_sh.mpx += (double)(had - has) * 1e-6;
+	return true;
+}
+
+/* before a draw: is it profiled? (describes it in dp.desc) */"""),
+    ("""	fm_draw(mode, first, count, 0, NULL, false);
+	pfx_c_unbind""", """	GLint shs[4];
+	bool sh_on = sc_shrink(as_set, 0, NULL, first, count, shs);
+	fm_draw(mode, first, count, 0, NULL, false);
+	if (sh_on) {
+		glScissor(shs[0], shs[1], shs[2], shs[3]);
+	}
+	pfx_c_unbind"""),
+    ("""	fm_draw(mode, 0, count, type, indices, true);
+	pfx_c_unbind""", """	GLint shs[4];
+	bool sh_on = sc_shrink(as_set, type, indices, 0, count, shs);
+	fm_draw(mode, 0, count, type, indices, true);
+	if (sh_on) {
+		glScissor(shs[0], shs[1], shs[2], shs[3]);
+	}
+	pfx_c_unbind"""),
+    # 2
+    ("""/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */""",
+     """/* round 157: the draw pfx_sig looks at, for what it reads of a small target */
+static struct { GLenum itype; const void *indices; GLint first, prog; GLsizei count; } ct_dw;
+static struct { int on; unsigned reads, hits, fresh, whole, fail, kinds; double us, most; } ct = {.on = -1};
+static int ct_hash(GLuint t, GLint unit, uint64_t *h);
+
+/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */"""),
+    ("""	char kind = rec != NULL ? 'r' : tex_src[t].kind;
+	uint64_t ver = 0;
+	if (kind == 'r') {
+		ver = rec->h64;
+	} else if (byver) {""", """	char kind = rec != NULL ? 'r' : tex_src[t].kind;
+	uint64_t ver = 0;
+	int cts = byver ? ct_hash(t, unit, &ver) : 0;
+	if (cts < 0) {
+		return pfx_no(__LINE__, (int)t, (int)(pf_frame - pf_rfr[t]), 0);        /* soon */
+	}
+	if (cts > 0) {
+		kind = 'c';             /* whichever texture holds it */
+	} else if (kind == 'r') {
+		ver = rec->h64;
+	} else if (byver) {"""),
+    ("""	struct pfx_pinfo *pi = pfx_info(prog);
+	if (pi == NULL || pi->bad) {
+		return pfx_no(pi != NULL ? pi->why : __LINE__, pi != NULL ? pi->why_a : 0, 0, 0);
+	}
+""", """	struct pfx_pinfo *pi = pfx_info(prog);
+	if (pi == NULL || pi->bad) {
+		return pfx_no(pi != NULL ? pi->why : __LINE__, pi != NULL ? pi->why_a : 0, 0, 0);
+	}
+	ct_dw.itype = itype;
+	ct_dw.indices = indices;
+	ct_dw.first = first;
+	ct_dw.count = count;
+	ct_dw.prog = prog;
+"""),
+    ("""/* before a draw into texture t (0: none): put back what the draw may read or leave showing */""",
+     """/* the texels of t that ct_dw samples through texture unit u, into b (false: not known) */
+static bool
+ct_box(GLuint t, GLint u, int b[4])
+{
+	struct pfx_pinfo *pp = pfx_info(ct_dw.prog);
+	struct lz_prog *pi = lz_info(ct_dw.prog);
+	if (pp == NULL || pi == NULL || pp->bad || prog_texfn_kind(ct_dw.prog) != 0) {
+		return false;
+	}
+	struct lz e = {.tex = t, .w = tex_w[t], .h = tex_h[t]};
+	bool any = false;
+	b[0] = b[1] = 1 << 20;
+	b[2] = b[3] = 0;
+	for (int i = 0; i < pp->nu; i++) {
+		for (GLint j = 0; pp->u[i].ty == GL_SAMPLER_2D && j < pp->u[i].sz; j++) {
+			GLint un = -1;
+			glGetUniformiv((GLuint)ct_dw.prog, pp->u[i].loc + j, &un);
+			if (un != u) {
+				continue;
+			}
+			int k = 0;
+			while (k < 4 && !(pi->ok[k] && pi->samp[k] == pp->u[i].loc && j == 0)) {
+				k++;
+			}
+			float f[4];
+			if (k == 4 || !lz_reads(&e, ct_dw.prog, pi, k, ct_dw.itype, ct_dw.indices, ct_dw.first, ct_dw.count, f)) {
+				return false;
+			}
+			any = true;
+			b[0] = (int)f[0] < b[0] ? (int)f[0] : b[0];
+			b[1] = (int)f[1] < b[1] ? (int)f[1] : b[1];
+			b[2] = (int)f[2] + 1 > b[2] ? (int)f[2] + 1 : b[2];
+			b[3] = (int)f[3] + 1 > b[3] ? (int)f[3] + 1 : b[3];
+		}
+	}
+	b[2] = b[2] > e.w ? e.w : b[2];
+	b[3] = b[3] > e.h ? e.h : b[3];
+	return any && b[2] > b[0] && b[3] > b[1];
+}
+
+#define CT_N 16
+#define CT_PX 41616             /* 204x204 */
+/* a small target by the pixels this draw reads of it: 1 told, 0 not possible, -1 not yet (the GPU may still draw it) */
+static int
+ct_hash(GLuint t, GLint unit, uint64_t *h)
+{
+	static struct { GLuint t; uint32_t tver, rver, epoch; int b[4]; uint64_t h; } c[CT_N];
+	static unsigned next;
+	static uint32_t px[CT_PX];
+	if (ct.on < 0) {
+		const char *e = getenv("SWEETGL_CT");
+		ct.on = !(e != NULL && e[0] == '0');
+	}
+	int b[4] = {0}, w = tex_w[t], hh = tex_h[t];
+	if (ct.on == 0 || w <= 0 || hh <= 0) {
+		return 0;
+	}
+	bool part = ct_box(t, unit, b);
+	if (!part) {
+		b[0] = b[1] = 0;
+		b[2] = w;
+		b[3] = hh;
+	}
+	long n = (long)(b[2] - b[0]) * (b[3] - b[1]);
+	if (n > CT_PX) {
+		return 0;
+	}
+	/* at most 3 frames are on their way to the screen */
+	if (pf_frame - pf_rfr[t] < 4 || pf_frame - pf_efr < 4) {
+		ct.fresh++;
+		return -1;
+	}
+	for (int i = 0; i < CT_N; i++) {
+		if (c[i].t == t && c[i].tver == pf_tver[t] && c[i].rver == pf_rver[t] && c[i].epoch == pf_repoch &&
+		    memcmp(c[i].b, b, sizeof(b)) == 0) {
+			*h = c[i].h;
+			ct.hits++;
+			return 1;
+		}
+	}
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	int f = sweet_peek(t, b[0], b[1], b[2] - b[0], b[3] - b[1], px);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (f == 0) {
+		ct.fail++;
+		return 0;
+	}
+	double us = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3;
+	ct.reads++;
+	ct.whole += !part;
+	ct.us += us;
+	ct.most = us > ct.most ? us : ct.most;
+	uint64_t v = pfx_hash(1469598103934665603ull, px, sizeof(px[0]) * (size_t)n);
+	PFX_H(v, f);
+	PFX_H(v, b[0]);
+	PFX_H(v, b[1]);
+	PFX_H(v, b[2]);
+	PFX_H(v, b[3]);
+	bool seen = false;
+	for (int i = 0; i < CT_N; i++) {
+		seen |= c[i].t != 0 && c[i].h == v;
+	}
+	ct.kinds += !seen;
+	unsigned k = next++ % CT_N;
+	c[k].t = t;
+	c[k].tver = pf_tver[t];
+	c[k].rver = pf_rver[t];
+	c[k].epoch = pf_repoch;
+	memcpy(c[k].b, b, sizeof(b));
+	c[k].h = v;
+	*h = v;
+	static unsigned told;
+	if (told++ < 24) {
+		sweet_drm_log("sweetgl: CT tex %u %dx%d: prog %d reads %d,%d-%d,%d%s, content %08x%s, %.0f us", t, w, hh, ct_dw.prog, b[0],
+		    b[1], b[2], b[3], part ? "" : " (all: not followed)", (unsigned)v, seen ? " (seen)" : "", us);
+	}
+	return 1;
+}
+
+/* before a draw into texture t (0: none): put back what the draw may read or leave showing */"""),
+    ("""		sweet_drm_log("sweetgl: LZ layers: %u entries back""", """		sweet_drm_log("sweetgl: CT %u reads of small targets (%u whole, %.0f us, most %.0f), %u new contents, %u known, %u too fresh, "
+		    "%u failed; SC %u large scissors shrunk, %.0f Mpx less", ct.reads, ct.whole, ct.us, ct.most, ct.kinds, ct.hits,
+		    ct.fresh, ct.fail, sc_sh.n, sc_sh.mpx);
+		ct.reads = ct.whole = ct.kinds = ct.hits = ct.fresh = ct.fail = sc_sh.n = 0;
+		ct.us = ct.most = sc_sh.mpx = 0;
+		sweet_drm_log("sweetgl: LZ layers: %u entries back"""),
+])

@@ -2824,3 +2824,19 @@ the GPU side together. Each round measures before the next change.
 - Host tests: `lib` 5 (blur into the layer's texture) and 6 (the same with the entry thrown away; without lz_lay 0 of 6 layers dropped, with it 6 of 6).
 - round156.txt = round155.txt. Expect about 26 fps in the App Library (25-28), and ~1-2 ms less GPU in home swipes.
 - Next in the App Library: the header's blur reads the screen after the cover was drawn and splits the pass (~5 ms in every frame); its area shows only the blurred page there.
+
+### Round 156 RESULT (boot 196)
+- App Library **25.3 / 25.4 / 25.3 / 25.2 fps** (r155 23.0-23.7), frames >= 42 ms 89/209, 86/209, 90/209, 88/208 (41-43 %, r155 49 %); profiled phase 23.9. Home **33.4 / 34.8 fps**, 7/143 and 13/165 frames >= 42 ms. No panic, no "No space left"; screenshots right.
+- The new LZ lines are all 0: the layer's entry was not refused, it was pushed out. LZ had 8 places ("8 now" in exactly the phases with 0 layers dropped), the App Library clears more targets than that, and the next frame's layer overwrites lz_lay. The wasted pass is the layer's 4 draws + the 3 of the downsample.
+- Still ~20 captures per 8 s: the 49/57/63-draw starts got a new fingerprint with every swipe, because the folder icon's backdrop (8x8 px of a 128x96 or 204x204 target) was told apart by how often it was drawn (r155). Nearly every frame over 42 ms of GPU is a capture: 5.7 ms copy, 1-2 waiting layers at 7.6 ms submitted by the blit's flush, a split pass.
+- DRAWGPU: header and status bar draws (3x12 px and up) have an extent of 100 %: CA leaves a scissor of the whole screen on, sgl_auto_scissor only bounded draws without one. ~6 ms a pass, 85-105 passes per phase (3.6-4.2 ms per frame).
+
+## Round 157 (2026-12-23): draws bounded inside CA's scissor, backdrops known by their pixels
+- sc_shrink (eagl.c): with a CA scissor much larger than the draw, the draw's own box (+2 px) is the scissor while it is drawn; fingerprints, clipped runs and covers still see CA's. SWEETGL_SHRINK=0 turns it off.
+- ct_hash: a small target (up to 204x204 px read) drawn at least 4 frames ago is known by the pixels the draw reads, read once per time it was drawn with sweet_peek (Mesa, unsynchronized map: no wait, no flush). Same picture = same start, whichever texture holds it. SWEETGL_CT=0 turns it off.
+- LZ_N 8 -> 32, PFX_ENTS 6 -> 8.
+- mesa-fixup.py: the "Blit" flush leaves waiting batches open, as the frame flush does.
+- Log: "CT tex ..." (first 24), "CT N reads of small targets ...; SC N large scissors shrunk".
+- Host tests: `lib` 7 (ten other targets cleared in between: with LZ_N 8 it fails) and 8 (backdrop drawn again with the same look, whole-screen scissor left on: with SWEETGL_CT=0 5 captures instead of 0).
+- round157.txt = round156.txt. Expect about 29 fps in the App Library (27-31); home about the same.
+- Next: full passes with preload in home swipes (17.8 ms, 74 of ~140 frames), the icon backdrops in the App Library that read the screen over a folder box (1-4 splits of ~1.7 ms), folder box masks.
