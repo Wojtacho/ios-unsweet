@@ -146,6 +146,7 @@ uint32_t sweet_draw_tag;                                        /* round 124: ea
 struct sweet_draw_fs sweet_draw_fs;                             /* round 125: its fragment shader */
 struct sweet_passdraw sweet_passdraw[SWEET_PASSDRAWS];          /* round 139 */
 uint32_t sweet_clear_dropped, sweet_lazy_dropped;                /* round 137: batches a full clear dropped */
+uint32_t sweet_kill_why;                                        /* round 156: sweet_pass.h */
 
 /*
  * Round 123: GPU time per kind of render pass. Each fragment submit keeps

@@ -9389,3 +9389,157 @@ pf_drawn(GLint fb)
 		pf_rv.used = pf_rv.unknown = pf_rv.longest = 0;
 		sweet_drm_log("sweetgl: CR %u reads"""),
 ])
+
+# Round 156 (speed, App Library and swipes): two causes from r155's log.
+# 1. The page's cached starts (39, 49, 57, 57, 63 draws and the 10 every swipe
+#    needs) did not fit in 3 places: ~20 captures per 8 s, each one a frame
+#    that draws everything (~26 ms), the masked layer (7.6 ms) and the copy.
+#    Now 6 places (8 MB each); of equally little used ones the oldest goes.
+# 2. The masked layer that came from its copy was often drawn all the same:
+#    CA draws its next small thing (3 draws) into the same texture, and LZ
+#    dropped the hidden layer only 11 times in a phase with ~60 such passes
+#    (8.4 ms each; home 89 of ~220). The PC test drops all of them, so on the
+#    phone something ends LZ's entry, or Mesa refuses. Now the waiting layer is
+#    remembered apart from the entry (lz_lay), until something is drawn into its
+#    texture, clears or copies it; only a batch that still waits is dropped, so
+#    nothing that was read is lost. "LZ layer kept" says why one is drawn.
+edit('eagl.c', [
+    ("""#define PFX_ENTS 3
+""", """#define PFX_ENTS 6
+"""),
+    ("""		if (v < 0 || pfx_e[i].hits < pfx_e[v].hits) {""",
+     """		if (v < 0 || pfx_e[i].hits < pfx_e[v].hits || (pfx_e[i].hits == pfx_e[v].hits && pfx_e[i].tl < pfx_e[v].tl)) {"""),
+    ("""			sweet_drm_log("sweetgl: PFX starts kept: %d %d %d draws, used %u %u %u times", qn[0], qn[1], qn[2],
+			    pfx_e[0].hits, pfx_e[1].hits, pfx_e[2].hits);""",
+     """			char kl[160] = "";
+			for (int i = 0; i < PFX_ENTS; i++) {
+				size_t o = strlen(kl);
+				snprintf(kl + o, sizeof(kl) - o, " %d/%u", qn[i], pfx_e[i].hits);
+			}
+			sweet_drm_log("sweetgl: PFX starts kept (draws/used):%s", kl);"""),
+    ("""static void
+lz_free(struct lz *e)
+{
+	e->st = 0;
+	lz_used--;
+}
+""", """/* round 156: the masked layer that waits in Mesa, apart from lz[]; line, prog: what ended its entry there */
+static struct { GLuint tex; uint32_t tver; int w, h, line; GLint prog; uint64_t h64; } lz_lay;
+static struct { unsigned back, big, gone, refused, why[8], told; } lz_ly;
+
+static void
+lz_free_at(struct lz *e, int line)
+{
+	if (e->base == 0 && e->st == 1 && lz_lay.tex == e->tex && lz_lay.line == 0) {
+		lz_lay.line = line;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &lz_lay.prog);
+	}
+	e->st = 0;
+	lz_used--;
+}
+#define lz_free(e) lz_free_at(e, __LINE__)
+"""),
+    ("""static void
+lz_touch(GLuint tex)
+{
+	if (lz_used == 0""", """static void
+lz_touch(GLuint tex)
+{
+	if (tex == 0 || tex == lz_lay.tex) {
+		lz_lay.tex = 0;
+	}
+	if (lz_used == 0"""),
+    ("""		lz_new(tex, w, h, 0)->h64 = pfx_m.h64;
+""", """		lz_new(tex, w, h, 0)->h64 = pfx_m.h64;
+		lz_lay.tex = tex;
+		lz_lay.tver = pf_tver[tex];
+		lz_lay.w = w;
+		lz_lay.h = h;
+		lz_lay.h64 = pfx_m.h64;
+		lz_lay.line = 0;
+		lz_lay.prog = 0;
+"""),
+    ("""lz_clear(GLbitfield mask, const GLfloat cc[4], bool sc_on, const GLint sc[4])
+{
+	if (!lz_enabled()""", """lz_clear(GLbitfield mask, const GLfloat cc[4], bool sc_on, const GLint sc[4])
+{
+	if (lz_lay.tex != 0) {
+		GLint lfb = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &lfb);
+		GLuint lt = pf_fb_tex(lfb);
+		if (lt == 0 || lt == lz_lay.tex) {
+			lz_lay.tex = 0;
+		}
+	}
+	if (!lz_enabled()"""),
+    ("""static void
+lz_draw(GLuint t, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if (lz_used == 0 || sgl_current != pfx.ctx) {
+		return;
+	}
+""", """static void
+lz_kept(const struct lz *e, const char *why, int a, GLint b, int x0, int y0, int x1, int y1)
+{
+	if (lz_ly.told >= 40 || dp_now() < 183.0) {
+		return;
+	}
+	lz_ly.told++;
+	GLint prog = 0, sc[4] = {0};
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	sweet_drm_log("sweetgl: LZ layer kept at %.2f s: tex %u %dx%d, next prog %d box %d,%d-%d,%d (scissor %d %d,%d %dx%d): %s %d %d; "
+	    "entry ended at eagl.c line %d by prog %d", dp_now(), e->tex, e->w, e->h, prog, x0, y0, x1, y1,
+	    glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2], sc[3], why, a, b, lz_lay.line, lz_lay.prog);
+}
+
+static void
+lz_draw(GLuint t, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if ((lz_used == 0 && lz_lay.tex == 0) || sgl_current != pfx.ctx) {
+		return;
+	}
+"""),
+    ("""	struct lz *e = t != 0 && t < 8192 ? lz_of(t) : NULL;
+	if (e == NULL) {
+		return;
+	}
+	GLint b[4]""", """	struct lz *e = t != 0 && t < 8192 ? lz_of(t) : NULL;
+	if (t == 0) {
+		lz_lay.tex = 0;         /* a target that cannot be named: it may be the layer's */
+	}
+	bool lay = t != 0 && t == lz_lay.tex && lz_lay.tver == pf_tver[t];
+	if (e == NULL && lay && lz_enabled()) {
+		/* its entry is gone, its batch may still wait */
+		e = lz_new(t, lz_lay.w, lz_lay.h, 0);
+		e->h64 = lz_lay.h64;
+		lz_ly.back++;
+	}
+	if (t == lz_lay.tex) {
+		lz_lay.tex = 0;         /* from here on it holds more than the layer */
+	}
+	if (e == NULL) {
+		return;
+	}
+	GLint b[4]"""),
+    ("""		if (e->base == 0 && !dropped) {
+			lz_free(e);     /* its batch has everything, or it is in memory */""", """		if (e->base == 0 && !dropped) {
+			if (drop) {
+				int bit = 0;
+				while (bit < 7 && !(sweet_kill_why >> bit & 1)) {
+					bit++;
+				}
+				lz_ly.why[bit]++;
+			}
+			lz_ly.big += big;
+			lz_ly.gone += !big && !drop;
+			lz_ly.refused += drop;
+			lz_kept(e, big ? "large" : drop ? "Mesa refused" : "copy gone", drop ? (int)sweet_kill_why : 0, count, x0, y0, x1, y1);
+			lz_free(e);     /* its batch has everything, or it is in memory */"""),
+    ("""		sweet_drm_log("sweetgl: PC %u clipped runs""", """		sweet_drm_log("sweetgl: LZ layers: %u entries back, kept %u large, %u copy gone, %u refused by Mesa (no batch %u, closed %u, "
+		    "effects %u, other target %u, not waiting %u)", lz_ly.back, lz_ly.big, lz_ly.gone, lz_ly.refused, lz_ly.why[0],
+		    lz_ly.why[1], lz_ly.why[2], lz_ly.why[3], lz_ly.why[4]);
+		lz_ly.back = lz_ly.big = lz_ly.gone = lz_ly.refused = 0;
+		memset(lz_ly.why, 0, sizeof(lz_ly.why));
+		sweet_drm_log("sweetgl: PC %u clipped runs"""),
+])

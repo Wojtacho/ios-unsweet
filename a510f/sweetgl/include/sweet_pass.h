@@ -154,5 +154,6 @@ extern uint32_t sweet_clear_dropped, sweet_lazy_dropped;
  * there is none that may be dropped (0). lazy: only one that waits as above.
  */
 int sweet_kill_writer(unsigned tex, int lazy);
+extern uint32_t sweet_kill_why; /* round 156: why it was refused: 1 no batch, 2 closed, 4 other effects, 8 another target, 16 not waiting */
 
 #endif

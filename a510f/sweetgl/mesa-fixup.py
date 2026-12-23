@@ -974,8 +974,10 @@ sweet_kill_batch(struct pipe_context *pipe, struct pipe_resource *prsrc, bool la
    struct panfrost_context *ctx = pan_context(pipe);
    struct hash_entry *ent = _mesa_hash_table_search(ctx->writers, pan_resource(prsrc));
    struct panfrost_batch *batch = ent ? ent->data : NULL;
-   if (!batch || !batch->seqnum || !sweet_only_color0(batch) || batch->key.cbufs[0].texture != prsrc ||
-       (lazy && !batch->sweet_lazy))
+   /* round 156: why not, a bit each (sweet_pass.h) */
+   sweet_kill_why = !batch ? 1 : (!batch->seqnum ? 2 : 0) | (!sweet_only_color0(batch) ? 4 : 0) |
+                    (batch->key.cbufs[0].texture != prsrc ? 8 : 0) | (lazy && !batch->sweet_lazy ? 16 : 0);
+   if (sweet_kill_why != 0)
       return false;
    if (batch->sweet_lazy)
       sweet_lazy_dropped++;

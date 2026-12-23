@@ -2810,3 +2810,17 @@ the GPU side together. Each round measures before the next change.
 - Host tests: `lib` cases (4: target changed by a draw, a clear, a copy, a framebuffer without a slot); all fail when the counters are left out.
 - round155.txt = round154.txt.
 - Left in an App Library frame: header blur splits the pass (~5 ms), 8 folder box masks 472x471 (~1.4 ms each where seen), blur downsample ~4.2 ms.
+
+## Round 155 RESULT (2026-12-23): no gain in the App Library
+- App Library 23.0 / 23.7 / 23.2 / 23.6 fps (r150 23.7 / 23.8), 49 % of the frames >= 42 ms. Home 32.5 / 32.2 fps, 5.5 % >= 42 ms. No panic, no failed job, screenshots fine. The estimate (27) was wrong.
+- The page behind does come from the cache now ("longest start replayed 57 draws"), but two things ate the gain:
+  - The page's starts (39, 49, 57, 57, 63 draws, and the 10 the swipes need) do not fit in 3 places: 17-24 captures per ~8 s, each a frame drawn in full (screen pass 26 ms + masked layer 7.6 ms + copies). These are a large part of the frames >= 58 ms.
+  - The masked wallpaper layer is drawn although its copy was used: CA puts the blur's downsample (3 draws, 313x554) into the same 1194x1164 texture, and LZ should drop the hidden layer then. It did 11 times in a phase and failed in ~56 (8.4 ms each); home swipes: 89 dropped, ~133 not. Not reproduced on the PC (dropped 6 of 6), cause not known.
+
+## Round 156 (2026-12-23): six cached starts, the waiting layer remembered apart
+- PFX_ENTS 3 -> 6 (8 MB each, only made when needed); of equally little used starts the oldest goes.
+- lz_lay: the layer that waits in Mesa is remembered besides its LZ entry until its texture is drawn into, cleared, uploaded or copied. A lost entry is made again; Mesa only drops a batch that still waits, so a layer that was read in between is left alone.
+- Log: "LZ layers: N entries back, kept N large / copy gone / refused by Mesa (why)", "LZ layer kept at ..." (first 40, with the line that ended the entry). If Mesa refuses, lz_lay does not help and these lines tell the reason.
+- Host tests: `lib` 5 (blur into the layer's texture) and 6 (the same with the entry thrown away; without lz_lay 0 of 6 layers dropped, with it 6 of 6).
+- round156.txt = round155.txt. Expect about 26 fps in the App Library (25-28), and ~1-2 ms less GPU in home swipes.
+- Next in the App Library: the header's blur reads the screen after the cover was drawn and splits the pass (~5 ms in every frame); its area shows only the blurred page there.
