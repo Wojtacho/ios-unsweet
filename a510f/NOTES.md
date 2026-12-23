@@ -2707,7 +2707,9 @@ the GPU side together. Each round measures before the next change.
 - **No gain, a little slower**: swipe 27.2 / 24.7 fps in phases 2 / 3 (r142 29.5 / 27.0), App Library 19.2 (20.2). 0 failed jobs. Phase 1 does not count: SpringBoard had restarted and the phone was on the lock screen.
 - Held clears made it worse: a 1194x1164 target with one small draw went from "cleared, 1.7 ms" to "preloaded, full extent, 3.3 ms" (~230 per phase 4). Cause: Mesa draws a scissored clear as a quad without the rasterizer's scissor, panfrost then takes the whole target as touched. Round 147.
 - Hidden layers dropped only 0-8 times per 10 s: nearly all layer passes that are left (76 in phases 2 + 3) belong to the clipped frames that miss the wallpaper cache (63). Round 145 is the fix for those.
-- **SpringBoard exit(1) is back** (r141 1, r143 1, r144 3+; none in r100-r140): same place as in rounds 90-94, the suggestions store _ATXInfoSuggestionStore.db is opened right before. Black screen with a spinner, then the lock screen. Not caused by sweetgl. Deleting the store helped in round 94 (needs the user's OK each time; the user wants a permanent fix).
+- **SpringBoard exit(1) is back** (r141 1, r143 1, r144 3+; none in r100-r140): black screen with a spinner, then the lock screen. Stack (ref/ps_localsyms, apc_localsyms): -[ATXHomeScreenSuggestionClient logWidgetDidAppear:] -> -[ATXInformationStore addEngagementRecordForWidget:date:engagementType:] -> SQLite -> _handle_SQLITE_CORRUPT -> exit.
+- **The store on the disk is NOT corrupt**: _ATXInfoSuggestionStore.db + -wal copied off the phone after r144 (fresh hfsremote cache): `pragma integrity_check` = ok, with and without the WAL (3208 widgetEngagements). So deleting it (rounds 91, 94) cannot be the fix; SQLite sees wrong bytes at run time only (page cache / mmap / memory?). Do not delete the store.
+- To get SQLite's own report ("database corruption at line N"): twrp-write/bootarg_swap.py swaps one boot-arg inside a boot tar without a kernel build. BOOT = r136 with initpanicdelay=600 replaced by a510fsbsql=1 (a510f-ios-boot-r136sql.tar), from round 145 on; look for SWEETSQL lines.
 
 ## Round 147
 
