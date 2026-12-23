@@ -2667,6 +2667,57 @@ cl_rm_files(const char *path, int depth)
 	}
 }
 
+static int64_t
+cl_mtime(const char *path)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int64_t m = 0;
+	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
+		struct vnode_attr va;
+		VATTR_INIT(&va);
+		VATTR_WANTED(&va, va_modify_time);
+		if (vnode_getattr(vp, &va, ctx) == 0) {
+			m = va.va_modify_time.tv_sec;
+		}
+		vnode_put(vp);
+	}
+	return m;
+}
+
+/*
+ * Round 149 (user, 2026-12-23: "removing the logs older than a day"): iOS's
+ * unified logs were 998 MB. Only *.tracev3 files, before launchd starts logd
+ * (none is open). The clock still shows the kernel's build time here, so the
+ * day counts back from the newest log file. names/types hold CL_MAXTMP entries.
+ */
+static void
+cl_logs(char *names, uint8_t *types, char *child)
+{
+	static const char *const dirs[] = {"Persist", "Special", "Signpost", "HighVolume"};
+	int64_t newest = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+			snprintf(child, MAXPATHLEN, "/private/var/db/diagnostics/%s", dirs[d]);
+			unsigned n = cl_list(child, names, types, CL_MAXTMP, NULL);
+			for (unsigned i = 0; i < n; i++) {
+				const char *f = names + i * 256;
+				size_t l = strlen(f);
+				if (types[i] != DT_REG || l < 9 || strncmp(f + l - 8, ".tracev3", 8) != 0) {
+					continue;
+				}
+				snprintf(child, MAXPATHLEN, "/private/var/db/diagnostics/%s/%s", dirs[d], f);
+				int64_t m = cl_mtime(child);
+				if (pass == 0) {
+					newest = m > newest ? m : newest;
+				} else if (m > 0 && m < newest - 86400) {
+					cl_unlink(child);
+				}
+			}
+		}
+	}
+}
+
 static void
 cl_thread(__unused void *arg, __unused wait_result_t wr_)
 {
@@ -2729,6 +2780,12 @@ cl_thread(__unused void *arg, __unused wait_result_t wr_)
 			snprintf(child, MAXPATHLEN, "%s/%s", tmp, names + i * 256);
 			cl_rm_files(child, 0);
 		}
+		unsigned lf = cl.files;
+		uint64_t lb = cl.bytes;
+		cl_logs(names, types, child);
+		printf("A510F CLEAN: system logs older than a day: %u files, %llu MB\n", cl.files - lf, (cl.bytes - lb) >> 20);
+		cl.files = lf;          /* the line below counts the copies only */
+		cl.bytes = lb;
 	}
 	if (names != NULL) {
 		kfree_data(names, CL_MAXTMP * 256);
