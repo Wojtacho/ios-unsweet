@@ -8358,3 +8358,323 @@ pc_step(bool scissored)
 		memset(&lz_ms, 0, sizeof(lz_ms));
 		sweet_clear_dropped"""),
 ])
+
+
+# Round 146 (speed) "CR": a widget's or folder's blur that reads the screen
+# after some icons were drawn split the screen's pass (~6 ms: store, preload)
+# although what it reads is still bare wallpaper. After a replay the boxes of
+# all later draws on the screen are kept; a draw that samples the screen only
+# outside them gets the cache's texture instead (round 140 did that only up to
+# the first draw). What it samples is computed as for LZ; a shader that is not
+# understood reads the screen as before. SWEETGL_CR=0: off.
+edit('eagl.c', [
+    ("""/* round 137: offscreen targets cleared inside the run, with the fingerprint of what they hold */
+#define PFX_RECS 4
+""", """/* round 146: where the screen (tex) still equals the cached start: inside v, outside the boxes drawn since */
+#define CR_BOX 96
+static struct {
+	GLuint tex, cache;
+	uint32_t tver;
+	void *ctx;
+	GLint v[4];             /* x0 y0 x1 y1, as the boxes */
+	int n;
+	GLint box[CR_BOX][4];
+} cr;
+static int cr_on = -1;
+static struct { unsigned reads, over, out, asked, none, told; } cr_ms;
+static void cr_note(GLenum itype, const void *indices, GLint first, GLsizei count);
+static bool cr_clean(int u, GLenum itype, const void *indices, GLint first, GLsizei count);
+
+/* round 137: offscreen targets cleared inside the run, with the fingerprint of what they hold */
+#define PFX_RECS 4
+"""),
+    ("""	if (tex == 0 || tex == pfx_clean) {
+		pfx_clean = 0;
+	}
+""", """	if (tex == 0 || tex == pfx_clean) {
+		pfx_clean = 0;
+	}
+	if (tex != 0 && (tex == cr.tex || sgl_current != cr.ctx)) {
+		cr.tex = 0;             /* cleared, copied into, uploaded or deleted */
+	}
+"""),
+    ("""	if (pfx.on > 0 && pfx.active && (how == 2 || fb == pfx.fbo)) {
+""", """	if (fb == pfx.fbo) {
+		cr.tex = 0;
+	}
+	if (pfx.on > 0 && pfx.active && (how == 2 || fb == pfx.fbo)) {
+"""),
+    # the units that get the cache's texture
+    ("""static unsigned
+pfx_c_bind(void)
+{
+	if (pfx_clean == 0 || pfx.on <= 0 || pfx.ctx != sgl_current) {
+		return 0;
+	}
+	unsigned units = 0;
+	for (int u = 0; u < 8; u++) {
+		units |= unit_held[u] == pfx_clean ? 1u << u : 0;
+	}
+	GLint fb = 0, active = GL_TEXTURE0, par[8];
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	if (units == 0 || fb == pfx.fbo) {
+		return 0;
+	}
+""", """static unsigned
+pfx_c_bind(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if ((pfx_clean == 0 && cr.tex == 0) || pfx.on <= 0 || pfx.ctx != sgl_current) {
+		return 0;
+	}
+	unsigned units = 0;
+	GLuint from = pfx.tex, scr = pfx_clean != 0 ? pfx_clean : cr.tex;
+	for (int u = 0; u < 8; u++) {
+		units |= unit_held[u] == scr ? 1u << u : 0;
+	}
+	GLint fb = 0, active = GL_TEXTURE0, par[8];
+	if (units == 0) {
+		return 0;
+	}
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	if (fb == pfx.fbo || pf_fb_tex(fb) == scr) {
+		return 0;
+	}
+	bool part = pfx_clean == 0;
+	if (part) {
+		from = cr.cache;
+		for (int u = 0; u < 8; u++) {
+			if ((units >> u & 1) && !cr_clean(u, itype, indices, first, count)) {
+				units &= ~(1u << u);
+			}
+		}
+		if (units == 0) {
+			return 0;
+		}
+	}
+"""),
+    ("""			units &= ~(1u << u);    /* mipmaps: the cache has none */
+			continue;
+		}
+		glBindTexture(GL_TEXTURE_2D, pfx.tex);
+""", """			units &= ~(1u << u);    /* mipmaps: the cache has none */
+			continue;
+		}
+		if (part && (par[2] != GL_CLAMP_TO_EDGE || par[3] != GL_CLAMP_TO_EDGE)) {
+			units &= ~(1u << u);    /* it may read elsewhere than computed */
+			continue;
+		}
+		glBindTexture(GL_TEXTURE_2D, from);
+"""),
+    ("""	pfx_cleans += units != 0;
+	return units;
+""", """	pfx_cleans += units != 0 && !part;
+	cr_ms.reads += units != 0 && part;
+	return units;
+"""),
+    ("""	pfx_place();
+	pfx_clean = 0;          /* the cache changes */
+""", """	pfx_place();
+	pfx_clean = 0;          /* the cache changes */
+	if (pfx.tex == cr.cache || pfx.tex == 0) {
+		cr.tex = 0;
+	}
+"""),
+    # drawn into the screen
+    ("""	GLuint t = pf_drawn(fb);
+	lz_draw(t, itype, indices, first, count);
+}
+""", """	GLuint t = pf_drawn(fb);
+	if (cr.tex != 0 && (sgl_current != cr.ctx || t == 0)) {
+		cr.tex = 0;             /* another context, or a target we cannot name */
+	} else if (cr.tex != 0 && t == cr.tex) {
+		cr_note(itype, indices, first, count);
+	}
+	lz_draw(t, itype, indices, first, count);
+}
+
+static void
+cr_set(GLint x0, GLint y0, GLint x1, GLint y1)
+{
+	if (cr_on < 0) {
+		const char *e = getenv("SWEETGL_CR");
+		cr_on = !(e != NULL && e[0] == '0');
+	}
+	GLuint t = pf_fb_tex(pfx.fbo);
+	cr.tex = 0;
+	if (cr_on > 0 && pfx.qvalid && t > 0 && t < TEXSZ_MAX && t < 8192 && !tex_argb[t] && tex_w[t] > 0 && tex_h[t] > 0) {
+		cr.tex = t;
+		cr.cache = pfx.tex;
+		cr.tver = pf_tver[t];
+		cr.ctx = sgl_current;
+		cr.v[0] = x0;
+		cr.v[1] = y0;
+		cr.v[2] = x1;
+		cr.v[3] = y1;
+		cr.n = 0;
+	}
+}
+
+/* before a draw on the screen: its box no longer equals the cache */
+static void
+cr_note(GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLint b[4] = {0}, sc[4] = {0};
+	if (!dp_bbox(itype, indices, first, count, b)) {
+		cr.tex = 0;
+		return;
+	}
+	GLint x0 = b[0] - 2, y0 = b[1] - 2, x1 = b[0] + b[2] + 2, y1 = b[1] + b[3] + 2;
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		x0 = sc[0] > x0 ? sc[0] : x0;
+		y0 = sc[1] > y0 ? sc[1] : y0;
+		x1 = sc[0] + sc[2] < x1 ? sc[0] + sc[2] : x1;
+		y1 = sc[1] + sc[3] < y1 ? sc[1] + sc[3] : y1;
+	}
+	if (x1 <= x0 || y1 <= y0) {
+		return;
+	}
+	for (int i = 0; i < cr.n; i++) {
+		GLint *o = cr.box[i];
+		if (x0 >= o[0] && y0 >= o[1] && x1 <= o[2] && y1 <= o[3]) {
+			return;
+		}
+	}
+	GLint *o = cr.box[cr.n < CR_BOX ? cr.n : CR_BOX - 1];
+	if (cr.n < CR_BOX) {
+		cr.n++;
+		o[0] = x0;
+		o[1] = y0;
+		o[2] = x1;
+		o[3] = y1;
+	} else {
+		o[0] = x0 < o[0] ? x0 : o[0];
+		o[1] = y0 < o[1] ? y0 : o[1];
+		o[2] = x1 > o[2] ? x1 : o[2];
+		o[3] = y1 > o[3] ? y1 : o[3];
+	}
+}
+
+/* before a draw with the screen's texture on unit u: does it sample only what still equals the cache? */
+static bool
+cr_clean(int u, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	GLuint t = cr.tex;
+	if (t == 0 || sgl_current != cr.ctx || pf_tver[t] != cr.tver) {
+		cr.tex = 0;
+		return false;
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	struct pfx_pinfo *pp = pfx_info(prog);
+	struct lz_prog *pi = lz_info(prog);
+	if (pp == NULL || pi == NULL || pp->bad || prog_texfn_kind(prog) != 0) {
+		cr_ms.asked++;
+		return false;
+	}
+	struct lz e = {.tex = t, .w = tex_w[t], .h = tex_h[t]};         /* as CA counts them: 1242x2208 */
+	bool sampled = false;
+	for (int i = 0; i < pp->nu; i++) {
+		if (pp->u[i].ty != GL_SAMPLER_2D) {
+			continue;
+		}
+		for (GLint j = 0; j < pp->u[i].sz; j++) {
+			GLint un = -1;
+			glGetUniformiv((GLuint)prog, pp->u[i].loc + j, &un);
+			if (un != u) {
+				continue;
+			}
+			sampled = true;
+			int k = 0;
+			while (k < 4 && !(pi->ok[k] && pi->samp[k] == pp->u[i].loc && j == 0)) {
+				k++;
+			}
+			float b[4];
+			if (k == 4 || !lz_reads(&e, prog, pi, k, itype, indices, first, count, b)) {
+				cr_ms.asked++;
+				static unsigned nq;
+				static GLint q[24];
+				bool seen = false;
+				for (unsigned y = 0; y < nq; y++) {
+					seen |= q[y] == prog;
+				}
+				if (!seen && nq < 24) {
+					q[nq++] = prog;
+					sweet_drm_log("sweetgl: CR prog %d reads the screen in a way that is not followed (%d)", prog, k);
+				}
+				return false;
+			}
+			/* to the panel's pixels, two more on every side */
+			float sx = 1080.0f / (float)e.w, sy = 1920.0f / (float)e.h;
+			GLint x0 = (GLint)(b[0] * sx) - 2, y0 = (GLint)(b[1] * sy) - 2;
+			GLint x1 = (GLint)(b[2] * sx) + 3, y1 = (GLint)(b[3] * sy) + 3;
+			x0 = x0 < 0 ? 0 : x0;
+			y0 = y0 < 0 ? 0 : y0;
+			x1 = x1 > 1080 ? 1080 : x1;
+			y1 = y1 > 1920 ? 1920 : y1;
+			if (x0 < cr.v[0] || y0 < cr.v[1] || x1 > cr.v[2] || y1 > cr.v[3]) {
+				cr_ms.out++;
+				return false;
+			}
+			for (int y = 0; y < cr.n; y++) {
+				const GLint *o = cr.box[y];
+				if (x0 < o[2] && x1 > o[0] && y0 < o[3] && y1 > o[1]) {
+					cr_ms.over++;
+					if (dp_now() > 183.0 && cr_ms.told < 60) {
+						cr_ms.told++;
+						sweet_drm_log("sweetgl: CR prog %d reads the screen at %d,%d %dx%d, over box %d of %d: %d,%d %dx%d", prog,
+						    x0, y0, x1 - x0, y1 - y0, y, cr.n, o[0], o[1], o[2] - o[0], o[3] - o[1]);
+					}
+					return false;
+				}
+			}
+		}
+	}
+	return sampled;
+}
+"""),
+    ("""		pc_ms.mpx += (double)pc.sc[2] * pc.sc[3] * 1e-6;
+		pn.replays++;
+		return;
+	}
+	pfx_blit();
+	{
+""", """		pc_ms.mpx += (double)pc.sc[2] * pc.sc[3] * 1e-6;
+		pn.replays++;
+		cr_set(pc.sc[0], pc.sc[1], pc.sc[0] + pc.sc[2], pc.sc[1] + pc.sc[3]);
+		return;
+	}
+	pfx_blit();
+	cr_set(0, 0, 1080, 1920);
+	{
+"""),
+    ("""/* the current draw's one such texture */
+""", """static void cr_set(GLint x0, GLint y0, GLint x1, GLint y1);
+/* the current draw's one such texture */
+"""),
+    ("""		pn_end();
+		pc.seen = pc.out = false;
+""", """		pn_end();
+		pc.seen = pc.out = false;
+		cr.tex = 0;
+"""),
+    ("""		pfx.ctx = NULL;
+		pfx.tex = pfx.cfb = pfx.prog = 0;
+""", """		pfx.ctx = NULL;
+		cr.tex = 0;
+		pfx.tex = pfx.cfb = pfx.prog = 0;
+"""),
+    ("""		pfx.ctx = NULL;
+		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other""", """		pfx.ctx = NULL;
+		cr.tex = 0;
+		pfx.tex = pfx.cfb = pfx.prog = 0;       /* the other"""),
+    ("""		memset(&pc_ms, 0, sizeof(pc_ms));
+		memset(&lz_ms""", """		sweet_drm_log("sweetgl: CR %u reads of the screen from the cache after other draws; from the screen: %u over a drawn "
+		    "box, %u outside the clipped one, %u not followed", cr_ms.reads, cr_ms.over, cr_ms.out, cr_ms.asked);
+		cr_ms.reads = cr_ms.over = cr_ms.out = cr_ms.asked = 0;
+		memset(&pc_ms, 0, sizeof(pc_ms));
+		memset(&lz_ms"""),
+], regex=[
+    (r"pfx_c_bind\(\);\n\tfm_draw\(mode, first", "pfx_c_bind(0, NULL, first, count);\n\tfm_draw(mode, first"),
+    (r"pfx_c_bind\(\);\n\tfm_draw\(mode, 0", "pfx_c_bind(type, indices, 0, count);\n\tfm_draw(mode, 0"),
+])

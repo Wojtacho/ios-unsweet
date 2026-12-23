@@ -2691,3 +2691,13 @@ the GPU side together. Each round measures before the next change.
 - "sweetgl: PC" every 10 s; a draw that does not match is told once per program and reason. SWEETGL_PC=0: off.
 - Host test (NVIDIA, llvmpipe): 8 boxes, 4 kinds of frame (as is, moved layer, a draw outside the box): inside equal to a full frame without the cache, outside untouched.
 - Expect: ~31 -> ~15 ms GPU on the ~17 % of swipe frames that are clipped.
+
+## Round 146
+
+- Finding (r142 log, DRAWPROF session 8): in about half of the swipe frames the screen's pass is split (first part 10.4 ms + second 8.6 ms, against 12.6 ms in one piece) because a widget's or folder icon's blur reads the screen after icons were drawn. What it reads is mostly still bare wallpaper; round 140 gave it the cache only up to the first draw after the replay.
+- eagl.c "CR" (adapt.py): after a replay (whole or clipped) the boxes of all later draws on the screen are kept (up to 96). A draw that samples the screen only outside them gets the cache's texture; what it samples is computed as for LZ (texture coordinates, taps, clamp), 2 px margin; anything not understood reads the screen as before. Ends with the frame, a clear or blit of the screen, another GL context, or when that cached start is replaced.
+- "sweetgl: CR" every 10 s: reads from the cache, over a drawn box, outside the clipped box, not followed; the first 60 overlaps from 183 s with their boxes. SWEETGL_CR=0: off.
+- Host test (NVIDIA, llvmpipe): 8 kinds of reads in full frames, 5 clipped boxes: no pixel differences above 1/255, overlapping reads refused every time.
+- Test script: phase 5 = page 1 <-> Today View.
+- Expect: ~6 ms less GPU in the split frames (~3 ms per swipe frame on average), more in App Library (every frame is split there).
+- PC tests now live in twrp-write/hosttest: S=<scratchpad> setup.sh once, then check.sh (~30 s, everything side by side).
