@@ -2774,3 +2774,9 @@ the GPU side together. Each round measures before the next change.
 
 ## Round 152 (2026-12-23): storage cleanup from SpringBoard
 - The kernel with the cleanup gets no macos-15-intel runner (four attempts in 1.5 h). The posterkit copies (790 MB, uid 501) are now also deleted by sweetgl.c's thread in SpringBoard ("SBCLEAN"; keeps the 4 newest and those touched in the last 10 minutes; SWEETGL_CLEAN=0: off). The logs (997 MB, uid 272) stay the kernel's part.
+
+## Round 150 RESULT (2026-12-23): storage cleaned, no more restarts
+- Kernel run 51295453990 (23e0926, storage + log cleanup) with r151's sweetgl; run after r151. **SpringBoard kept its pid for the whole round, 0 ENOSPC** (r149 6 restarts, r151 1). Free space on the iOS volume, read from the HFS header in TWRP: 156 -> **1575 MB**. The "A510F CLEAN" lines had already left the log ring.
+- Swipe 30.4 / 30.1 / 25.5 fps (phase 3 runs with the profiler), frames >= 58 ms 0 / 1 / 6 (r148 12 / 12 / 10). App Library 21.8 / 22.5, page 1 <-> Today View 12.5 (r148 15.3: slower, one run each). Screenshots fine.
+- Phases 1-2, 304 frames: 109 under 28 ms, 133 of 28-36, 45 of 36-44, 9 over. In the 28-44 ms ones the GPU needs only 24-27 ms: the display thread's part ("record") is the longer one.
+- Round 152 was built for nothing and not flashed: the kernel does the same at every boot. Its code can go with the next sweetgl change.
