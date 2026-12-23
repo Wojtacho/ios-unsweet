@@ -2714,3 +2714,19 @@ the GPU side together. Each round measures before the next change.
 ## Round 147
 
 - Mesa st_cb_clear.c: the quad of a scissored clear gets the scissor in its rasterizer state, so the pass covers only that box. Expect: those passes 3.3 -> well under 1 ms (r142: 1.7).
+
+## Round 145 RESULT
+
+- **No clear gain**: swipe 28.9 / 27.9 / 24.4 fps (r142 28.7 / 29.5 / 27.0), App Library 18.3 (20.2). 0 failed jobs. The cache does fill clipped frames (31 + 48 + 40 runs, 0 cut), but the build still has round 144's slow clears.
+- GPU time per phase is the same as in r142 (4761 / 4824 ms). Careful: phases are 16.5 s since round144.txt (11.1 s before), so averages per frame contain more of the cheap ~10 Hz resting frames. "swipe frames" counts only presents with >= 10 GPU jobs, so making frames cheaper can also drop fast frames from that count.
+- Not explained: swaps waited only 141-200 ms per 10 s (r142 ~900) at the same fps, ~57 gaps of 34-50 ms per phase. Round 148 measures it per frame.
+- SpringBoard exit(1) 3 times again, same stack. SQLite's report was lost: ~400 "Overriding cache_size" notices per start used up the logger's 400 lines.
+- One full round takes ~20 % of battery (no charging under iOS); TWRP charges with ~215 mA net on the PC port.
+
+## Round 147: built (51274499304), not run alone; it is part of round 148.
+
+## Round 148 (measuring)
+
+- sweet_drm_pan.c, worker.h: "sweetgl: FRAMES T s: i.. r.. f.. g.. q.." per frame from 183 to 330 s: ms from the last glFlush to the first GL call, CA recording, glFlush waiting for the worker, GPU time of the frame's jobs, frames the GPU had not finished at its start / its submit.
+- SQLite logger skips the cache_size and data protection notices.
+- round148.txt ends after the Today View (no Safari part) to save battery.

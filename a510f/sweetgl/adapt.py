@@ -2094,6 +2094,9 @@ sgl_sql_log(void *arg, int code, const char *msg)
 {
 	static int n;
 	(void)arg;
+	if (msg && (strstr(msg, "Overriding cache_size") || strstr(msg, "does not support data protection"))) {
+		return;         /* round 145: hundreds of these hid the corruption report behind the limit */
+	}
 	if (n++ < 400) {
 		fprintf(stderr, "SWEETSQL %d (%d): %s\\n", code, code & 0xff, msg ? msg : "(null)");
 	}

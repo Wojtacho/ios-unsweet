@@ -50,6 +50,9 @@ static struct {
 	uint64_t bytes;
 	double flush, next;
 } sgw_st;
+static struct { double t0; unsigned ahead; } sgw_fr;             /* round 148: this frame's first call; under sgw_lock */
+unsigned sweet_frame_ahead(void);
+void sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr);
 
 static double
 sgw_now(void)
@@ -212,6 +215,10 @@ static void *
 sgw_put(void (*fn)(void *), size_t size)
 {
 	pthread_mutex_lock(&sgw_lock);
+	if (sgw_fr.t0 == 0) {
+		sgw_fr.t0 = sgw_now();
+		sgw_fr.ahead = sweet_frame_ahead();
+	}
 	return sgw_put_locked(fn, size);
 }
 
@@ -274,6 +281,8 @@ sgw_wait_call(int slot, void (*fn)(void *), void *arg)
 		pthread_mutex_lock(&sgw_lock);
 		sgw_st.flush += t - t0;
 		sgw_st.frames++;
+		sweet_frame_mark(sgw_fr.t0, sgw_fr.ahead, t0, t);
+		sgw_fr.t0 = 0;
 		sgw_log(t);
 		pthread_mutex_unlock(&sgw_lock);
 	}

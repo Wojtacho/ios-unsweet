@@ -582,6 +582,73 @@ win_account(uint32_t req, uint64_t job_us, uint64_t call_ns)
 
 static void connect_dev(void);
 
+/*
+ * Round 148: what each frame of a swipe spent its time on. "sweetgl: FRAMES
+ * T s:" then per frame, in ms: i = from the last frame's glFlush to this
+ * frame's first GL call (swap, vsync tick, commit), r = CA records it,
+ * f = glFlush waits for the worker, g = GPU time of its jobs, q = frames the
+ * GPU had not finished when it began / when it was submitted. From 183 s
+ * (the measured phases) to 330 s. All callers hold the worker's lock.
+ */
+static struct { uint64_t from, to; float i, r, f; uint8_t q0, q1; } fr_p[16];
+static unsigned fr_head, fr_tail;       /* frames put in / told */
+static char fr_line[240];
+
+unsigned
+sweet_frame_ahead(void)
+{
+	uint64_t done = qpage != NULL ? qpage->done : UINT64_MAX;
+	unsigned n = 0;
+	for (unsigned k = fr_tail; k != fr_head; k++) {
+		n += fr_p[k % 16].to > done;
+	}
+	return n;
+}
+
+void
+sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr)
+{
+	static double last_tr;
+	static uint64_t last_to;
+	double idle = last_tr != 0 ? (t0 - last_tr) * 1e3 : 0;
+	last_tr = tr;
+	uint64_t to = last_seq, from = last_to;
+	last_to = to;
+	if (qpage == NULL || qpage->version < 2 || tr < 183.0 || tr > 330.0) {
+		fr_tail = fr_head;
+		return;
+	}
+	uint64_t done = qpage->done;
+	__asm__ volatile ("dmb ish" : : : "memory");
+	while (fr_tail != fr_head && (fr_p[fr_tail % 16].to <= done || fr_head - fr_tail == 16)) {
+		uint64_t us = 0;
+		unsigned k = fr_tail++ % 16;
+		for (uint64_t q = fr_p[k].from + 1; q <= fr_p[k].to && done - q < QPAGE_JOBS; q++) {
+			us += qpage->job_us[q % QPAGE_JOBS];
+		}
+		size_t l = strlen(fr_line);
+		if (l == 0) {
+			snprintf(fr_line, sizeof(fr_line), "sweetgl: FRAMES %.2f s:", tr);
+			l = strlen(fr_line);
+		}
+		snprintf(fr_line + l, sizeof(fr_line) - l, " i%.0fr%.0ff%.0fg%.0fq%u%u", fr_p[k].i, fr_p[k].r, fr_p[k].f,
+		    us * 1e-3, fr_p[k].q0, fr_p[k].q1);
+		if (l > 190) {
+			sweet_drm_log("%s", fr_line);
+			fr_line[0] = 0;
+		}
+	}
+	unsigned q1 = sweet_frame_ahead();
+	unsigned k = fr_head++ % 16;
+	fr_p[k].from = from;
+	fr_p[k].to = to;
+	fr_p[k].i = idle > 999 ? 999 : (float)idle;
+	fr_p[k].r = (float)((tf - t0) * 1e3);
+	fr_p[k].f = (float)((tr - tf) * 1e3);
+	fr_p[k].q0 = ahead0 > 9 ? 9 : (uint8_t)ahead0;
+	fr_p[k].q1 = q1 > 9 ? 9 : (uint8_t)q1;
+}
+
 void
 sweet_drm_log(const char *fmt, ...)
 {
