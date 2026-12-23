@@ -374,7 +374,8 @@ pq_log(void)
 }
 uint32_t sweet_blend_n, sweet_blend_dropped;
 __thread unsigned sweet_blend_wrc;                          /* round 126 */
-struct sweet_cover sweet_cover;                         /* round 113: eagl.c -> Mesa */
+struct sweet_cover sweet_cover;
+struct sweet_region sweet_region;                         /* round 113: eagl.c -> Mesa */
 uint32_t sweet_nopreload_n;
 uint32_t sweet_dead_draws;                                  /* round 127 */
 struct sweet_live_row sweet_live[SWEET_LIVE_ROWS];          /* round 134 */

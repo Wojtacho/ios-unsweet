@@ -2730,3 +2730,17 @@ the GPU side together. Each round measures before the next change.
 - sweet_drm_pan.c, worker.h: "sweetgl: FRAMES T s: i.. r.. f.. g.. q.." per frame from 183 to 330 s: ms from the last glFlush to the first GL call, CA recording, glFlush waiting for the worker, GPU time of the frame's jobs, frames the GPU had not finished at its start / its submit.
 - SQLite logger skips the cache_size and data protection notices.
 - round148.txt ends after the Today View (no Safari part) to save battery.
+
+## Round 148 RESULT
+
+- **Swipe 29.7 / 31.5 / 26.9 fps, best so far** (r142 28.7 / 29.5 / 27.0), App Library 21.1 (20.2), page 1 <-> Today View 15.3. 0 failed jobs, 0 SpringBoard exits (shorter script: 344 s), screenshots fine. GPU per swipe phase 3.9-4.1 s (r142 4.6-4.8, in a shorter phase). Rounds 146 + 147 did it: 1194x1164 clears are cheap again.
+- App Library: CR gives nothing there (reads "over a drawn box").
+- FRAMES (hosttest/frames.py): frame times per phase; "r" also contains the wait for the next frame, so a long r at rest is no stutter. Put on a clock, the slow frames are two groups:
+  1. **Start of a swipe after a rest (every 1.9 s = every second swipe): 3-4 frames of 60-130 ms with only 15-37 ms of GPU.** The off-CPU sampler has the display thread in its run loop: nothing to draw yet. SpringBoard's commit is late.
+  2. ~6 frames of 38-48 ms GPU near the end of every second swipe: one 1080x1920 pass, preloaded, 64+ draws, 32-37 ms: the clipped frames of round 145. They are filled from the cache, but the wallpaper under the fill does not seem to be dropped.
+- SQLite: no error in this run ("recovered 859 frames from WAL" only). The WAL is never checkpointed (699 -> 852 -> 859 frames, limit 1000).
+
+## Round 149 (measuring)
+
+- "sweetgl: PCDROP": per clipped fill, whether Mesa dropped the draws under it, else which condition refused (bits: sweet_region_note in mesa-fixup.py), with the batch's box and the scissor.
+- "SBSTACK": a sampler in SpringBoard (4 ms, 183-254 s) tells the main thread's stacks of every busy stretch >= 40 ms. Needs BOOT with a510fsbsql=1.

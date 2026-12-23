@@ -1038,3 +1038,60 @@ edit('src/mesa/state_tracker/st_cb_clear.c', [
    st->clear.raster.scissor = ctx->Scissor.EnableFlags & 1;
 """),
 ])
+
+# Round 149 (measuring): why a clipped frame's fill from the cache (round 145)
+# does not drop the wallpaper under it: every condition of sweet_cover_full.
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
+    ("""#if PAN_ARCH <= 5
+/* round 127: is color the draw's only effect? */""", """/* round 149: bits of the conditions a region draw failed */
+static void
+sweet_region_note(struct panfrost_context *ctx, struct panfrost_batch *batch, const struct pipe_draw_info *info)
+{
+   struct sweet_region *r = &sweet_region;
+   const struct panfrost_blend_state *bl = ctx->blend;
+   const struct panfrost_zsa_state *zsa = ctx->depth_stencil;
+   const struct panfrost_rasterizer *rast = ctx->rasterizer;
+   const struct pipe_scissor_state *ss = &ctx->scissor;
+   const struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
+   unsigned w = 0;
+   w |= !sweet_cover.valid ? 1 : 0;
+   w |= batch->clear ? 2 : 0;
+   w |= batch->key.nr_cbufs != 1 || !batch->key.cbufs[0].texture || util_framebuffer_get_num_samples(&batch->key) > 1 ? 4 : 0;
+   w |= info->instance_count != 1 ? 8 : 0;
+   w |= !bl || bl->base.logicop_enable || bl->base.alpha_to_coverage || bl->base.rt[0].blend_enable ||
+        bl->base.rt[0].colormask != 0xf ? 0x10 : 0;
+   w |= zsa && (zsa->base.alpha_enabled || (zsa->enabled && !zsa->zs_always_passes)) ? 0x20 : 0;
+   w |= !rast || rast->base.rasterizer_discard || rast->base.cull_face != PIPE_FACE_NONE ? 0x40 : 0;
+   w |= !rast || !rast->base.scissor ? 0x80 : 0;
+   w |= !(ctx->sample_mask & 1) ? 0x100 : 0;
+   w |= !fs || fs->info.fs.can_discard || fs->info.fs.writes_coverage || fs->info.fs.outputs_read ? 0x200 : 0;
+   w |= batch->minx + 4 < ss->minx || batch->miny + 4 < ss->miny ? 0x400 : 0;
+   w |= batch->maxx > ss->maxx + 4u || batch->maxy > ss->maxy + 4u ? 0x800 : 0;
+   w |= batch->sweet_unkillable ? 0x1000 : 0;
+   r->why = w;
+   r->draws = batch->draw_count;
+   r->jobs = batch->sweet_njobs;
+   r->b[0] = batch->minx;
+   r->b[1] = batch->miny;
+   r->b[2] = batch->maxx;
+   r->b[3] = batch->maxy;
+   r->s[0] = ss->minx;
+   r->s[1] = ss->miny;
+   r->s[2] = ss->maxx;
+   r->s[3] = ss->maxy;
+   r->seen = batch->draw_count == 0 ? 2 : batch->sweet_njobs == 0 ? 3 : 4;
+}
+
+#if PAN_ARCH <= 5
+/* round 127: is color the draw's only effect? */"""),
+    ("""   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = !sweet_cover.region""", """   if (sweet_cover.region && vertex_count > 0)
+      sweet_region_note(ctx, batch, info);
+   if (batch->draw_count == 0 && vertex_count > 0)
+      batch->sweet_full_cover = !sweet_cover.region"""),
+    ("""   if (!batch->sweet_unkillable && !sweet_cover.region)
+      batch->sweet_full_cover = true;""", """   if (sweet_cover.region)
+      sweet_region.seen = 1;
+   if (!batch->sweet_unkillable && !sweet_cover.region)
+      batch->sweet_full_cover = true;"""),
+])

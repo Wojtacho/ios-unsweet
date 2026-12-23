@@ -8681,3 +8681,178 @@ cr_clean(int u, GLenum itype, const void *indices, GLint first, GLsizei count)
     (r"pfx_c_bind\(\);\n\tfm_draw\(mode, first", "pfx_c_bind(0, NULL, first, count);\n\tfm_draw(mode, first"),
     (r"pfx_c_bind\(\);\n\tfm_draw\(mode, 0", "pfx_c_bind(type, indices, 0, count);\n\tfm_draw(mode, 0"),
 ])
+
+
+# Round 149 (measuring): did Mesa drop the wallpaper under a clipped frame's
+# fill (round 145)? One line per fill from 183 s, at most 60.
+edit('eagl.c', [
+    ("""		pfx_quad(pfx.tex, 1080, 1920, pc.sc);
+		pc.region = false;""", """		memset(&sweet_region, 0, sizeof(sweet_region));
+		pfx_quad(pfx.tex, 1080, 1920, pc.sc);
+		pc.region = false;
+		static unsigned told;
+		if (told < 60 && dp_now() > 183.0) {
+			told++;
+			sweet_drm_log("sweetgl: PCDROP at %.2f s: %s, why 0x%x, batch %u draws %u droppable box %u,%u-%u,%u, scissor "
+			    "%u,%u-%u,%u, run of %d", dp_now(), sweet_region.seen == 1 ? "dropped" : sweet_region.seen == 2 ?
+			    "FIRST DRAW" : sweet_region.seen == 3 ? "NOTHING TO DROP" : sweet_region.seen == 4 ? "REFUSED" : "NOT SEEN",
+			    sweet_region.why, sweet_region.draws, sweet_region.jobs, sweet_region.b[0], sweet_region.b[1],
+			    sweet_region.b[2], sweet_region.b[3], sweet_region.s[0], sweet_region.s[1], sweet_region.s[2],
+			    sweet_region.s[3], pc.n);
+		}"""),
+])
+
+# Round 149 (measuring): the first frames of a swipe come 60-130 ms apart
+# while the GPU and backboardd wait: SpringBoard is late with its commit. In
+# SpringBoard (a510fsbsql=1) a thread samples the main thread every 4 ms in
+# the measured phases (183-254 s). Each busy stretch of 40 ms or more is told
+# with up to 14 of its stacks, "SBSTACK", frames as c<shared cache offset, slide
+# included> or p<pc>; R running, W waiting. Idle = in the run loop's mach_msg.
+edit('sweetgl.c', [
+    ("""/* 1: SQLite logging installed (SpringBoard, SWEETGL_SQLLOG=1): nothing else runs here */""", """#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#include <time.h>
+
+#define SBW_DEEP 40
+#define SBW_KEEP 14
+struct sbw_stack {
+	int n, run;
+	uint64_t pc[SBW_DEEP];
+};
+static thread_t sbw_main;
+static uintptr_t sbw_lo, sbw_hi;
+
+static double
+sbw_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* nothing here may take a lock (malloc, stdio) while the main thread is suspended */
+static bool
+sbw_take(struct sbw_stack *s)
+{
+	arm_thread_state64_t st;
+	mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+	s->n = 0;
+	if (thread_suspend(sbw_main) != KERN_SUCCESS) {
+		return false;
+	}
+	bool ok = thread_get_state(sbw_main, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS;
+	if (ok) {
+		uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st), sp = (uintptr_t)arm_thread_state64_get_sp(st);
+		s->pc[s->n++] = (uint64_t)arm_thread_state64_get_pc(st);
+		s->pc[s->n++] = (uint64_t)arm_thread_state64_get_lr(st);
+		while (s->n < SBW_DEEP && fp >= sp && fp >= sbw_lo && fp + 16 <= sbw_hi && (fp & 7) == 0) {
+			uintptr_t next = ((uintptr_t *)fp)[0], ra = ((uintptr_t *)fp)[1];
+			if (ra == 0) {
+				break;
+			}
+			s->pc[s->n++] = ra;
+			if (next <= fp) {
+				break;
+			}
+			fp = next;
+		}
+	}
+	thread_resume(sbw_main);
+	return ok;
+}
+
+static void *
+sbw_thread(void *arg)
+{
+	(void)arg;
+	static struct sbw_stack keep[SBW_KEEP], cur;
+	pthread_setname_np("sweet.sbwatch");
+	uint64_t trap = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "mach_msg2_trap");
+	double now = sbw_now();
+	if (now < 183.0) {
+		usleep((useconds_t)((183.0 - now) * 1e6));
+	}
+	fprintf(stderr, "SBSTACK: sampling the main thread, mach_msg2_trap %llx\\n", (unsigned long long)trap);
+	double t0 = 0;
+	unsigned seen = 0, step = 1, total = 0, idle = 0, bursts = 0;
+	int kept = 0, low = SBW_DEEP;
+	while ((now = sbw_now()) < 254.0) {
+		usleep(4000);
+		if (!sbw_take(&cur)) {
+			continue;
+		}
+		total++;
+		/* idle: waiting for a message with the shortest stack seen doing that (the run loop itself) */
+		bool msg = trap != 0 && cur.pc[0] - trap < 16;
+		low = msg && cur.n < low ? cur.n : low;
+		bool rest = msg && cur.n <= low + 1;
+		idle += rest;
+		if (!rest) {
+			if (seen == 0) {
+				t0 = now;
+				kept = 0;
+				step = 1;
+			}
+			if (seen % step == 0) {
+				if (kept == SBW_KEEP) {         /* full: keep every second one, half as often from now on */
+					for (int k = 0; k < SBW_KEEP / 2; k++) {
+						keep[k] = keep[2 * k];
+					}
+					kept = SBW_KEEP / 2;
+					step *= 2;
+				}
+				if (seen % step == 0) {
+					thread_basic_info_data_t bi;
+					mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+					cur.run = thread_info(sbw_main, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) == KERN_SUCCESS ?
+					    bi.run_state : 0;
+					keep[kept++] = cur;
+				}
+			}
+			seen++;
+			continue;
+		}
+		if (seen > 0 && now - t0 >= 0.040 && bursts < 90) {
+			bursts++;
+			fprintf(stderr, "SBSTACK busy %.3f s for %.0f ms, %u samples, %d told\\n", t0, (now - t0) * 1e3, seen, kept);
+			for (int k = 0; k < kept; k++) {
+				for (int a = 0; a < keep[k].n; a += 14) {
+					char line[230];
+					int o = snprintf(line, sizeof(line), "SBSTACK %u.%d%s%c", bursts, k, a ? "+" : " ",
+					    keep[k].run == TH_STATE_RUNNING ? 'R' : 'W');
+					for (int f = a; f < keep[k].n && f < a + 14 && o < (int)sizeof(line) - 20; f++) {
+						uint64_t pc = keep[k].pc[f] & 0xfffffffffull;
+						bool c = pc >= 0x180000000ull && pc < 0x280000000ull;
+						o += snprintf(line + o, sizeof(line) - (size_t)o, " %c%llx", c ? 'c' : 'p',
+						    (unsigned long long)(c ? pc - 0x180000000ull : pc));
+					}
+					fprintf(stderr, "%s\\n", line);
+				}
+			}
+		}
+		seen = 0;
+	}
+	fprintf(stderr, "SBSTACK: done, %u samples, %u idle (stack of %d), %u busy stretches\\n", total, idle, low, bursts);
+	return NULL;
+}
+
+/* called on the main thread (the library's constructor) */
+static void
+sbw_start(void)
+{
+	pthread_t me = pthread_self(), th;
+	sbw_main = pthread_mach_thread_np(me);
+	sbw_hi = (uintptr_t)pthread_get_stackaddr_np(me);
+	sbw_lo = sbw_hi - pthread_get_stacksize_np(me);
+	if (pthread_create(&th, NULL, sbw_thread, NULL) == 0) {
+		pthread_detach(th);
+	}
+}
+
+/* 1: SQLite logging installed (SpringBoard, SWEETGL_SQLLOG=1): nothing else runs here */"""),
+    ("""		if (sgl_sqllog_install()) {
+			return;""", """		if (sgl_sqllog_install()) {
+			sbw_start();
+			return;"""),
+])

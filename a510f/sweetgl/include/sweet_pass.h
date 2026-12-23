@@ -40,6 +40,14 @@ struct sweet_cover {
 };
 
 extern struct sweet_cover sweet_cover;
+
+/* round 149: what Mesa did with the last sweet_cover.region draw */
+struct sweet_region {
+	int seen;                       /* 1 dropped the draws under it, 2 the batch's first draw, 3 nothing to drop, 4 refused */
+	unsigned why;                   /* refused: bits, see sweet_region_note in mesa-fixup.py */
+	unsigned draws, jobs, b[4], s[4];       /* the batch: draws, droppable ones, its box; the scissor (min x y, max x y) */
+};
+extern struct sweet_region sweet_region;
 extern uint32_t sweet_dead_draws;       /* round 127: draws made NULL jobs by a later opaque full cover */
 extern uint32_t sweet_nopreload_n;      /* passes that skipped the preload (sweet_drm_pan.c prints it) */
 
