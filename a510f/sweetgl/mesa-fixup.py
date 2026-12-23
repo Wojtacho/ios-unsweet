@@ -1028,3 +1028,13 @@ edit('src/gallium/drivers/panfrost/pan_cmdstream.c', [
       batch->sweet_full_cover = !sweet_cover.region && sweet_cover_full(ctx, batch, info);
 #if PAN_ARCH <= 5"""),
 ])
+
+# Round 147 (speed): a scissored clear is drawn as a quad of the scissor's size
+# but with the rasterizer's scissor off, so panfrost took the whole target as
+# touched: a 48x48 clear loaded and stored all of 1194x1164 (3.3 ms).
+edit('src/mesa/state_tracker/st_cb_clear.c', [
+    ("""   st->clear.raster.multisample = st->state.fb_num_samples > 1;
+""", """   st->clear.raster.multisample = st->state.fb_num_samples > 1;
+   st->clear.raster.scissor = ctx->Scissor.EnableFlags & 1;
+"""),
+])

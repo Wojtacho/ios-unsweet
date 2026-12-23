@@ -2701,3 +2701,14 @@ the GPU side together. Each round measures before the next change.
 - Test script: phase 5 = page 1 <-> Today View.
 - Expect: ~6 ms less GPU in the split frames (~3 ms per swipe frame on average), more in App Library (every frame is split there).
 - PC tests now live in twrp-write/hosttest: S=<scratchpad> setup.sh once, then check.sh (~30 s, everything side by side).
+
+## Round 144 RESULT
+
+- **No gain, a little slower**: swipe 27.2 / 24.7 fps in phases 2 / 3 (r142 29.5 / 27.0), App Library 19.2 (20.2). 0 failed jobs. Phase 1 does not count: SpringBoard had restarted and the phone was on the lock screen.
+- Held clears made it worse: a 1194x1164 target with one small draw went from "cleared, 1.7 ms" to "preloaded, full extent, 3.3 ms" (~230 per phase 4). Cause: Mesa draws a scissored clear as a quad without the rasterizer's scissor, panfrost then takes the whole target as touched. Round 147.
+- Hidden layers dropped only 0-8 times per 10 s: nearly all layer passes that are left (76 in phases 2 + 3) belong to the clipped frames that miss the wallpaper cache (63). Round 145 is the fix for those.
+- **SpringBoard exit(1) is back** (r141 1, r143 1, r144 3+; none in r100-r140): same place as in rounds 90-94, the suggestions store _ATXInfoSuggestionStore.db is opened right before. Black screen with a spinner, then the lock screen. Not caused by sweetgl. Deleting the store helped in round 94 (needs the user's OK each time; the user wants a permanent fix).
+
+## Round 147
+
+- Mesa st_cb_clear.c: the quad of a scissored clear gets the scissor in its rasterizer state, so the pass covers only that box. Expect: those passes 3.3 -> well under 1 ms (r142: 1.7).
