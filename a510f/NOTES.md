@@ -2752,3 +2752,13 @@ the GPU side together. Each round measures before the next change.
 - Bug: cl_list() stops at 256 entries; /private/var/tmp has 1191 (591 files, 434 posterkit directories, 219 of them with files). From round 96 on the cleanup deleted next to nothing ("copies 0" since r113). Fixed: lists only names with the posterkit prefix, up to 2048. "A510F CLEAN: N MB free" is logged at every boot now.
 - boot-args.txt: a510fsbsql=1 instead of initpanicdelay=600 (both do not fit) while the SpringBoard sampler is needed.
 - System logs (user asked for it, 2026-12-23): the boot cleanup also deletes *.tracev3 under /private/var/db/diagnostics/{Persist,Special,Signpost,HighVolume} more than a day older than the newest one (the clock is still wrong at that point of the boot). "A510F CLEAN: system logs older than a day: ...".
+
+## Round 149 (2026-12-23): why the first frames of a swipe are late
+- Kernel of r136, sweetgl of r149, 0 failed jobs. SpringBoard restarted 6 times, each time after "No space left on device" (see the storage section), so only phases 1 and 2 count: 28.1 / 31.9 fps.
+- **Clipped frames**: the cached wallpaper was refused 40 of 60 times (PCDROP 0x800). The box was 1030 or 1057 wide, the pass's 1080: the automatic scissor left out draws over 90 % of the target. Small boxes (20 of 60) were dropped as planned.
+- **SBSTACK** (SpringBoard's main thread, stretches of 40 ms and more, phases 1-2, 6.1 s in all; tools: dsc_localsyms.py for UIKitCore, SpringBoardHome, SpringBoard...): 40 % is `-[SBFolderView updateVisibleColumnRangeWithTotalLists:iconVisibilityHandling:]`: at every page change the icon views of the page that leaves are removed (9 %) and those of the page that comes are made again (29 %, half of it the labels). CA commits are 14 %.
+- iOS has a setting for it: `+countOfAdditionalPagesToKeepVisibleInOneDirection`, 1 for folders, 0 for the home screen.
+
+## Round 151 (2026-12-23): fixes for both
+- eagl.c: the automatic scissor also for draws over 90 % of the target (not for all of it).
+- sweetgl.c in SpringBoard (needs a510fsbsql=1, which loads the library there): SBRootFolderView keeps 3 more pages on each side ("SBKEEP" in the log, SWEETGL_KEEP=0: off). To check: memory, SBSTACK's share, PCDROP refusals.

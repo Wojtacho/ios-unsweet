@@ -8856,3 +8856,63 @@ sbw_start(void)
 			sbw_start();
 			return;"""),
 ])
+
+# Round 151 (speed), two causes measured in r149:
+# 1. Clipped frames still painted the wallpaper under the cached copy (PCDROP
+#    0x800, 40 of 60): the box was 1030 or 1057 wide, the pass's 1080. CA cuts
+#    those rectangles itself, scissor off, and the automatic scissor left out
+#    draws over 90 % of the target. Now only draws over all of it.
+# 2. 40 % of SpringBoard's busy time in the swipes was the home pages' icon
+#    views being removed and made again (updateVisibleColumnRange...). A folder
+#    keeps one more page on each side (SBFloatyFolderView
+#    +countOfAdditionalPagesToKeepVisibleInOneDirection), the home screen none.
+#    Now it keeps 3 (SWEETGL_KEEP=n, 0: as before). Nothing looks different.
+edit('eagl.c', [
+    ("""	if ((long)(x1 - x0) * (y1 - y0) * 10 > (long)vp[2] * vp[3] * 9) {
+		return false;           /* (nearly) the whole target anyway */
+	}""", """	if (x0 <= vp[0] && y0 <= vp[1] && x1 >= vp[0] + vp[2] && y1 >= vp[1] + vp[3]) {
+		return false;           /* the whole target anyway */
+	}"""),
+])
+edit('sweetgl.c', [
+    ("""/* called on the main thread (the library's constructor) */
+static void
+sbw_start(void)""", """#include <objc/runtime.h>
+static unsigned long sbk_pages = 3;
+
+static unsigned long
+sbk_count(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return sbk_pages;
+}
+
+/* round 151: the home screen's pages next to the shown one keep their icon views */
+static void
+sbk_start(void)
+{
+	const char *e = getenv("SWEETGL_KEEP");
+	if (e != NULL && e[0] >= '0' && e[0] <= '9') {
+		sbk_pages = (unsigned long)(e[0] - '0');
+	}
+	Class c = objc_getClass("SBRootFolderView"), up = objc_getClass("SBFolderView");
+	SEL s = sel_registerName("countOfAdditionalPagesToKeepVisibleInOneDirection");
+	Method m = up != Nil ? class_getClassMethod(up, s) : NULL;
+	int ok = 0;
+	if (sbk_pages != 0 && c != Nil && m != NULL) {
+		/* inherited until now: added to the home screen's class only */
+		ok = class_addMethod(object_getClass((id)c), s, (IMP)sbk_count, method_getTypeEncoding(m));
+	}
+	fprintf(stderr, "SBKEEP: %lu more home pages on each side: %s\\n", sbk_pages,
+	    ok ? "set" : sbk_pages == 0 ? "off" : c == Nil ? "no class" : m == NULL ? "no method" : "already there");
+}
+
+/* called on the main thread (the library's constructor) */
+static void
+sbw_start(void)"""),
+    ("""			sbw_start();
+			return;""", """			sbk_start();
+			sbw_start();
+			return;"""),
+])
