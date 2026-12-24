@@ -7,6 +7,9 @@
 # MESA_DIR is mesa-26.2.4 after mesa-fixup.py; mesa_clc, vtn_bindgen2 and
 # panfrost_compile (host tools, built first by the workflow) must be in PATH.
 # SAILFISH_SWEETGL_DIR is joranv1/ios-sailfish's tools/sweetgl (adapt.py).
+# The phone's cores are Cortex-A53 (in order, 32 KB of instruction cache): code
+# is made for them, not for the iPhone's big cores, at -O2 (smaller than -O3), with
+# the workaround for their multiply erratum 835769 (this chip is r0p3).
 # The dylib is ad-hoc signed and zero-padded to 64 MiB, so the file on the
 # phone keeps one size and can be rewritten in place later.
 set -e
@@ -34,8 +37,8 @@ strip = '$STRIP'
 pkg-config = 'false'
 
 [built-in options]
-c_args = ['-I$H/include']
-cpp_args = ['-I$H/include']
+c_args = ['-I$H/include', '-mcpu=cortex-a53', '-mfix-cortex-a53-835769']
+cpp_args = ['-I$H/include', '-mcpu=cortex-a53', '-mfix-cortex-a53-835769']
 
 [host_machine]
 system = 'darwin'
@@ -47,7 +50,7 @@ EOF
 
 if [ ! -f "$B/build.ninja" ]; then
 	meson setup "$B" "$M" --cross-file "$O/ios-cross.txt" \
-		--buildtype=release -Db_ndebug=true -Ddefault_library=static \
+		--buildtype=release -Doptimization=2 -Db_ndebug=true -Ddefault_library=static \
 		-Dplatforms= -Degl=disabled -Dglx=disabled -Dgbm=disabled \
 		-Dgallium-drivers=panfrost -Dvulkan-drivers= \
 		-Dllvm=disabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
@@ -84,7 +87,7 @@ INC="-I$H/include -I$H -I$O/src -I$M/include -I$M/src -I$M/src/mesa -I$M/src/map
 	-I$M/src/gallium/include -I$M/src/gallium/auxiliary -I$M/src/gallium/drivers
 	-I$M/src/gallium/winsys -I$B/src -I$B/src/mesa -I$B/src/mapi"
 for f in "$O/src/sweetgl" "$O/src/eagl" "$O/src/layerdump" "$O/src/dispatch" "$O/src/worker" "$H/sweet_drm_pan"; do
-	$XCC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o"
+	$XCC -O2 -mcpu=cortex-a53 -mfix-cortex-a53-835769 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o"
 done
 printf '_sweetgl_init\n_sweetgl_create\n_sweetgl_make_current\n_sweetgl_destroy\n_sweetgl_selftest\n' > "$O/exports.txt"
 $CXX -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -dynamiclib -dead_strip -Wl,-not_for_dyld_shared_cache \
