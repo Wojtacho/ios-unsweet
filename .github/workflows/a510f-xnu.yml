@@ -11,6 +11,9 @@ on:
       kernel_config:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
+      runner:
+        description: "Runner label (macos-15 when the Intel runners are short)"
+        default: macos-15-intel
   push:
     branches: [a510f]
     paths:
@@ -39,7 +42,7 @@ jobs:
     # macos-14 runners are retired; xnu.yml chose them for Xcode 15's iig.
     # Intel image: the arm64 macOS runners are short on capacity (jobs were
     # never picked up); clang cross-compiles the arm64 kernel either way.
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +63,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/a510f-tools
-          key: a510f-tools-gum0.16.2-ccache4.11.3-bash5.2.37
+          key: a510f-tools-gum0.16.2-ccache4.11.3-bash5.2.37${{ runner.arch == 'ARM64' && '-arm64' || '' }}
 
       - name: Deps
         # Homebrew has no bottles for these Intel runners any more: gum/bash/
@@ -76,7 +79,7 @@ jobs:
           T=$(mktemp -d)
           for f in jq cmake ninja; do command -v $f >/dev/null || brew install $f; done
           if [ ! -x $TB/gum ]; then
-            curl -fsSL -o $T/gum.tgz https://github.com/charmbracelet/gum/releases/download/v0.16.2/gum_0.16.2_Darwin_x86_64.tar.gz
+            curl -fsSL -o $T/gum.tgz https://github.com/charmbracelet/gum/releases/download/v0.16.2/gum_0.16.2_Darwin_$(uname -m).tar.gz
             tar -xzf $T/gum.tgz -C $T
             install -m 755 $(find $T -type f -name gum | head -1) $TB/gum
           fi
@@ -93,6 +96,7 @@ jobs:
             (cd $T/bash-5.2.37 && ./configure -q --prefix=$HOME/a510f-tools --without-bash-malloc >/dev/null && make -s -j"$(sysctl -n hw.ncpu)" >/dev/null && make -s install >/dev/null)
           fi
           # /usr/local/bin too: scripts with #!/usr/local/bin/bash and the clang wrapper's ccache
+          sudo mkdir -p /usr/local/bin
           for f in gum ccache bash; do sudo ln -sf $TB/$f /usr/local/bin/$f; done
           echo "$TB" >> "$GITHUB_PATH"
           for f in jq gum bash cmake ninja ccache; do echo "$f: $(command -v $f)"; done
