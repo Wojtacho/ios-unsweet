@@ -621,7 +621,8 @@ sweet_drm_tickets(void)
 	if (!conn) {
 		connect_dev();
 	}
-	int r = !conn ? -1 : traps && ktrap(TRAP_FRAME, 0, 2, 0) == KERN_SUCCESS;
+	/* xnu answers a trap number the kernel does not have with success: stage 3 is refused by one that has tickets */
+	int r = !conn ? -1 : traps && ktrap(TRAP_FRAME, 0, 2, 0) == KERN_SUCCESS && ktrap(TRAP_FRAME, 0, 3, 0) != KERN_SUCCESS;
 	pthread_mutex_unlock(&lock);
 	return r;
 }
