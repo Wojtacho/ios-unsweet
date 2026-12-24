@@ -2982,3 +2982,16 @@ Commit 5526874 (round 163), and round 164 (same commit as this section). Library
 - **Round 164** (being tested): CA draws each of those tiles as three draws: the screen's four corners copied into a pool texture, the tile, the corners put back through a mask (`mix(saved, screen, mask)`). As the tile is premultiplied "over", that equals the tile times the mask, drawn once. The first two draws are held until the third is seen; anything else in between and they are drawn as CA made them. It goes live after 8 copies that nobody else read, and turns itself off (one log line) if one is read later. `SWEETGL_CN=0`: off; log "CN 10 s".
 - PC tests: new part `cn` in hosttest/t.c, 19 cases, on both renderers.
 - hosttest/check.sh started all test programs at once and filled the PC's 16 GB; systemd-oomd then killed the terminal. It now runs in a memory-limited scope (7 GB) with 5 test programs at a time.
+
+## 2026-12-24 (night): round 164 did not merge a tile, round 165
+Commits 805b24a (round 164), and round 165 (same commit as this section). Library only, BOOT stays the r159 kernel. Round 164: script `round164.txt`, boot 210.
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r163 | 44.0 | 1 % | 35.6 | 18 % | 2 % | 25.0 / 25.7 |
+| r164 | 43.5 | 1 % | 34.3 | 20 % | 2 % | 26.1 / 26.8 |
+
+- Round 164 merged no tile: "CN 10 s: ~300 corner copies, 0 tiles in one draw ... checks that failed 9:~290" (the third draw's rectangles were refused), so every tile was drawn as before. r164 therefore is r163 plus a few state questions per draw; 1.3 fps between them is mostly the spread between two runs, which is wider than the +-0.5 fps noted for r160.
+- Guess, not yet seen in a log: CA turns one corner of the mask for all four corners. On the PC a turned mask makes round 164's code fail in the same way (check 9 every time). Round 165 takes any turned or mirrored texture and logs the first refused draws in full ("CN odd draw", "CN check N failed").
+- **Round 165** (being tested), second part: in r163's log 39 of 60 "MM page unlike it" lines name draw 0, the same program, and only its settings. The fingerprint held settings that do nothing (blend mode without blending, unused blend colour, side to cull without culling, a scissor around the whole viewport), which a frame's first draw inherits from the last frame. They are left out now (`SWEETGL_DS=0`: as before); the log line "DS first draw of the page, settings that differ" names what still differs.
+- PC tests: `mm` 15 and 16 (leftover settings that do nothing: 6 of 6 kept copies used, 0 of 6 with SWEETGL_DS=0; settings that matter: none used, pixels equal), `cn` 20 (turned mask). check.sh passes.

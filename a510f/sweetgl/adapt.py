@@ -11864,7 +11864,7 @@ static int cn_st;               /* 1: a corner copy was seen, 2: it is held, 3: 
  * fit, and A and B are drawn as CA made them (cn_flush).
  */
 #define CN_LEARN 8              /* so many of them unread afterwards before the first one is left out */
-struct cn_q { float p[4], t[2][4]; };           /* x0 y0 x1 y1 in window pixels; texture k's u, v at (x0, y0) and (x1, y1) */
+struct cn_q { float p[4], o[2], t[2][2][3]; };  /* x0 y0 x1 y1 in window pixels; texture k's u, v: at o, change per pixel right, up */
 static struct {
 	int live, clean, na, nb;
 	void *ctx;
@@ -11944,7 +11944,40 @@ cn_array(GLint l, GLint *size, size_t *st, const uint8_t **ptr)
 	return on && buf == 0 && type == GL_FLOAT && *size >= 2 && *size <= 4 && p != NULL;
 }
 
-/* the draw's upright rectangles, 6 vertices each: how many, 0: not such a draw */
+/* round 165: a draw that cn_quads refuses, the first ones told in full */
+static int
+cn_odd(int line, GLint prog, int nt, const float (*xy)[2], const float (*uv)[6][2])
+{
+	static int told;
+	if (told >= 6) {
+		return 0;
+	}
+	told++;
+	char l[420] = "";
+	int o = 0;
+	for (int v = 0; xy != NULL && v < 6; v++) {
+		o += snprintf(l + o, sizeof(l) - (size_t)o, " | %.3f %.3f", xy[v][0], xy[v][1]);
+		for (int k = 0; k < nt; k++) {
+			o += snprintf(l + o, sizeof(l) - (size_t)o, " %.5f %.5f", uv[k][v][0], uv[k][v][1]);
+		}
+	}
+	struct lz_prog *pi = lz_info(prog);
+	for (int k = 0; xy == NULL && pi != NULL && k < nt; k++) {
+		GLint sz = 0, on = 0, buf = 0, type = 0;
+		if (pi->attr[k] >= 0) {
+			glGetVertexAttribiv((GLuint)pi->attr[k], GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+			glGetVertexAttribiv((GLuint)pi->attr[k], GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+			glGetVertexAttribiv((GLuint)pi->attr[k], GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+			glGetVertexAttribiv((GLuint)pi->attr[k], GL_VERTEX_ATTRIB_ARRAY_SIZE, &sz);
+		}
+		o += snprintf(l + o, sizeof(l) - (size_t)o, " | texture %d: ok %d attr %d on %d buf %d type %x size %d noff %d", k, pi->ok[k],
+		    pi->attr[k], on, buf, type, sz, pi->noff);
+	}
+	sweet_drm_log("sweetgl: CN odd draw of prog %d, eagl.c line %d%s", prog, line, l);
+	return 0;
+}
+
+/* the draw's upright rectangles, 6 vertices each: how many, 0: not such a draw. Textures may be turned, mirrored, sheared */
 static int
 cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLsizei count, struct cn_q *q, int max)
 {
@@ -11955,14 +11988,14 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 	GLfloat m[16], tm[2][4];
 	if (pi == NULL || count <= 0 || count % 6 != 0 || count / 6 > max || !dp_bbox(itype, indices, first, count, box) ||
 	    as_posloc[prog] <= 0 || !cn_array(as_posloc[prog] - 1, &sz[0], &st[0], &p[0])) {
-		return 0;
+		return cn_odd(__LINE__, prog, nt, NULL, NULL);
 	}
 	if (indices != NULL) {
 		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
 	}
 	for (int k = 0; k < nt; k++) {
 		if (ebuf != 0 || !pi->ok[k] || pi->noff > 0 || !cn_array(pi->attr[k], &sz[k + 1], &st[k + 1], &p[k + 1])) {
-			return 0;
+			return cn_odd(__LINE__, prog, nt, NULL, NULL);
 		}
 		glGetUniformfv((GLuint)prog, pi->mat[k], tm[k]);
 	}
@@ -11979,7 +12012,7 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 			float z = sz[0] > 2 ? e[2] : 0.0f, w = sz[0] > 3 ? e[3] : 1.0f;
 			float cw = m[3] * e[0] + m[7] * e[1] + m[11] * z + m[15] * w;
 			if (!(cw > 0.0f)) {
-				return 0;
+				return cn_odd(__LINE__, prog, nt, NULL, NULL);
 			}
 			xy[v][0] = (float)vp[0] + ((m[0] * e[0] + m[4] * e[1] + m[8] * z + m[12] * w) / cw + 1.0f) * 0.5f * (float)vp[2];
 			xy[v][1] = (float)vp[1] + ((m[1] * e[0] + m[5] * e[1] + m[9] * z + m[13] * w) / cw + 1.0f) * 0.5f * (float)vp[3];
@@ -11994,77 +12027,71 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 			}
 		}
 		if (!(d->p[0] > -1e5f && d->p[1] > -1e5f && d->p[2] < 1e5f && d->p[3] < 1e5f)) {
-			return 0;
+			return cn_odd(__LINE__, prog, nt, xy, uv);
 		}
-		if (d->p[2] - d->p[0] < 0.002f || d->p[3] - d->p[1] < 0.002f) {
+		if (d->p[2] - d->p[0] < 0.01f || d->p[3] - d->p[1] < 0.01f) {
 			continue;               /* no pixels */
 		}
-		int have = 0;
-		int at[6];
+		int have = 0, at[6], of[4] = {0};
 		for (int v = 0; v < 6; v++) {
-			bool r[2];
+			at[v] = 0;
 			for (int c = 0; c < 2; c++) {
-				r[c] = xy[v][c] - d->p[c] > d->p[c + 2] - xy[v][c];
-				float e = r[c] ? d->p[c + 2] - xy[v][c] : xy[v][c] - d->p[c];
-				if (e > 0.002f) {
-					return 0;       /* not upright */
+				bool far = xy[v][c] - d->p[c] > d->p[c + 2] - xy[v][c];
+				if ((far ? d->p[c + 2] - xy[v][c] : xy[v][c] - d->p[c]) > 0.01f) {
+					return cn_odd(__LINE__, prog, nt, xy, uv);      /* not upright */
+				}
+				at[v] |= far << c;
+			}
+			for (int k = 0; k < nt && (have >> at[v] & 1); k++) {
+				float e0 = uv[k][v][0] - uv[k][of[at[v]]][0], e1 = uv[k][v][1] - uv[k][of[at[v]]][1];
+				if (!(e0 > -1e-4f && e0 < 1e-4f && e1 > -1e-4f && e1 < 1e-4f)) {
+					return cn_odd(__LINE__, prog, nt, xy, uv);      /* its two triangles do not fit together */
 				}
 			}
-			at[v] = r[0] + 2 * r[1];
+			if (!(have >> at[v] & 1)) {
+				of[at[v]] = v;
+			}
 			have |= 1 << at[v];
-			for (int k = 0; k < nt; k++) {
-				for (int c = 0; c < 2; c++) {
-					bool seen = false;
-					for (int w = 0; w < v; w++) {
-						if (((at[w] >> c) & 1) == r[c]) {
-							seen = true;
-							float e = uv[k][w][c] - uv[k][v][c];
-							if (e > 1e-5f || e < -1e-5f) {
-								return 0;       /* turned or sheared */
-							}
-							break;
-						}
-					}
-					if (!seen) {
-						d->t[k][c + 2 * r[c]] = uv[k][v][c];
-					}
-				}
-			}
 		}
 		/* two triangles that make the whole rectangle: each has three different corners, the ones they lack lie across */
 		int l0 = 6 - at[0] - at[1] - at[2], l1 = 6 - at[3] - at[4] - at[5];
 		if (have != 15 || at[0] == at[1] || at[1] == at[2] || at[0] == at[2] || at[3] == at[4] || at[4] == at[5] || at[3] == at[5] ||
 		    l0 + l1 != 3) {
-			return 0;
+			return cn_odd(__LINE__, prog, nt, xy, uv);
+		}
+		d->o[0] = d->p[0];
+		d->o[1] = d->p[1];
+		for (int k = 0; k < nt; k++) {
+			for (int c = 0; c < 2; c++) {
+				float a = uv[k][of[0]][c], b = uv[k][of[1]][c], e = uv[k][of[2]][c], bend = b + e - a - uv[k][of[3]][c];
+				if (!(bend > -1e-4f && bend < 1e-4f)) {
+					return cn_odd(__LINE__, prog, nt, xy, uv);
+				}
+				d->t[k][c][0] = a;
+				d->t[k][c][1] = (b - a) / (d->p[2] - d->p[0]);
+				d->t[k][c][2] = (e - a) / (d->p[3] - d->p[1]);
+			}
 		}
 		n++;
 	}
-	return n;
+	return n > 0 ? n : cn_odd(__LINE__, prog, nt, NULL, NULL);
 }
 
 static float
-cn_at(const struct cn_q *q, int k, int c, float x)
+cn_at(const struct cn_q *q, int k, int c, float x, float y)
 {
-	return q->t[k][c] + (q->t[k][c + 2] - q->t[k][c]) * (x - q->p[c]) / (q->p[c + 2] - q->p[c]);
+	return q->t[k][c][0] + q->t[k][c][1] * (x - q->o[0]) + q->t[k][c][2] * (y - q->o[1]);
 }
 
 /* q cut to s (x0 y0 x1 y1), false: nothing is left */
 static bool
 cn_cut(struct cn_q *q, const float s[4])
 {
-	struct cn_q o = *q;
 	for (int c = 0; c < 2; c++) {
-		q->p[c] = o.p[c] < s[c] ? s[c] : o.p[c];
-		q->p[c + 2] = o.p[c + 2] > s[c + 2] ? s[c + 2] : o.p[c + 2];
-		if (q->p[c + 2] <= q->p[c]) {
-			return false;
-		}
-		for (int k = 0; k < 2; k++) {
-			q->t[k][c] = cn_at(&o, k, c, q->p[c]);
-			q->t[k][c + 2] = cn_at(&o, k, c, q->p[c + 2]);
-		}
+		q->p[c] = q->p[c] < s[c] ? s[c] : q->p[c];
+		q->p[c + 2] = q->p[c + 2] > s[c + 2] ? s[c + 2] : q->p[c + 2];
 	}
-	return true;
+	return q->p[2] > q->p[0] && q->p[3] > q->p[1];
 }
 
 static void
@@ -12252,10 +12279,10 @@ cn_merge(const struct cn_q *c, int nc, GLuint mask)
 				float px = r[cx[i]], py = r[cy[i]];
 				v[n][0] = (px - (float)cn.vp[0]) / (float)cn.vp[2] * 2.0f - 1.0f;
 				v[n][1] = (py - (float)cn.vp[1]) / (float)cn.vp[3] * 2.0f - 1.0f;
-				v[n][2] = cn_at(&b, 0, 0, px);
-				v[n][3] = cn_at(&b, 0, 1, py);
-				v[n][4] = m != NULL ? cn_at(m, 0, 0, px) : 0.0f;
-				v[n][5] = m != NULL ? cn_at(m, 0, 1, py) : 0.0f;
+				v[n][2] = cn_at(&b, 0, 0, px, py);
+				v[n][3] = cn_at(&b, 0, 1, px, py);
+				v[n][4] = m != NULL ? cn_at(m, 0, 0, px, py) : 0.0f;
+				v[n][5] = m != NULL ? cn_at(m, 0, 1, px, py) : 0.0f;
 				v[n][6] = m != NULL ? 1.0f : 0.0f;
 			}
 		}
@@ -12502,13 +12529,21 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		cn_size(cn.scr, &sw, &sh);
 		int m = 0;
 		for (int i = 0; i < n && why == 0; i++) {
-			/* what C reads there is what A had copied from the same place */
-			float q[4] = {c[i].t[1][0] * cw, c[i].t[1][1] * ch, c[i].t[1][2] * cw, c[i].t[1][3] * ch};
+			/* what C reads there is what A had copied from the same place, at all four corners */
+			float q[4][2];
+			for (int e = 0; e < 4; e++) {
+				float x = c[i].p[(e & 1) * 2], y = c[i].p[1 + (e >> 1) * 2];
+				q[e][0] = cn_at(&c[i], 1, 0, x, y) * cw;
+				q[e][1] = cn_at(&c[i], 1, 1, x, y) * ch;
+			}
 			int k = 0;
 			for (; k < cn.na; k++) {
 				const float *p = cn.a[k].p;
-				if (q[0] > p[0] - 0.05f && q[1] > p[1] - 0.05f && q[2] < p[2] + 0.05f && q[3] < p[3] + 0.05f && q[2] > q[0] &&
-				    q[3] > q[1]) {
+				bool in = true;
+				for (int e = 0; e < 4; e++) {
+					in = in && q[e][0] > p[0] - 0.05f && q[e][0] < p[2] + 0.05f && q[e][1] > p[1] - 0.05f && q[e][1] < p[3] + 0.05f;
+				}
+				if (in) {
 					break;
 				}
 			}
@@ -12517,8 +12552,9 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 				break;
 			}
 			for (int e = 0; e < 4; e++) {
-				float at = cn_at(&cn.a[k], 0, e & 1, q[e]) * ((e & 1) ? sh : sw) - c[i].p[e];
-				if (!(at > -0.05f && at < 0.05f)) {
+				float dx = cn_at(&cn.a[k], 0, 0, q[e][0], q[e][1]) * sw - c[i].p[(e & 1) * 2];
+				float dy = cn_at(&cn.a[k], 0, 1, q[e][0], q[e][1]) * sh - c[i].p[1 + (e >> 1) * 2];
+				if (!(dx > -0.05f && dx < 0.05f && dy > -0.05f && dy < 0.05f)) {
 					why = 13;
 				}
 			}
@@ -12558,6 +12594,14 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		}
 	}
 	cn_ms.why[why]++;
+	static int told;
+	if (why >= 7 && told < 6) {
+		told++;
+		const float *a = cn.a[0].p, *b = cn.b.p;
+		sweet_drm_log("sweetgl: CN check %d failed: prog %d, %d + %d rectangles, copy %.2f,%.2f-%.2f,%.2f tex %u, tile %.2f,%.2f-%.2f,%.2f "
+		    "tex %u, now tex %u and %u", why, prog, cn.na, cn.nb, a[0], a[1], a[2], a[3], cn.cap, b[0], b[1], b[2], b[3], cn.tile, t0,
+		    kind == 2 && u[1] >= 0 && u[1] < UNITS ? unit_held[u[1]] : 0);
+	}
 	cn_flush();
 	return false;
 }
@@ -12594,4 +12638,74 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
     (r'(\nsgl_%s\(void \*rctx[^{]*\{\n(?:[^}]*?\n)??	SGL_CUR\(rctx\);\n)' % f, r'\1	cn_flush();\n') for f in ('Clear', 'Flush', 'Finish',
         'FinishObjectAPPLE', 'CopyTexSubImage2D', 'ReadPixels', 'BlitFramebufferEXT', 'TexSubImage2D', 'TexImage2D', 'DeleteTextures',
         'FramebufferTexture2DEXT', 'DiscardFramebufferEXT', 'LinkProgramARB')
+])
+
+# Round 165 (speed): settings that do nothing are not part of a draw's fingerprint: the blend mode of a draw that does not
+# blend, a blend colour nobody uses, which side is culled when none is, a scissor around the whole viewport. A frame's first
+# draw inherits them from the last frame, so the same page looked like another one. SWEETGL_DS=0: off.
+edit('eagl.c', [("""	hs = pfx_hash(hs, st, sizeof(st));
+	GLint sn[16];
+""", """	static int ds_on = -1;
+	if (ds_on < 0) {
+		const char *e = getenv("SWEETGL_DS");
+		ds_on = !(e != NULL && e[0] == '0');
+	}
+	bool usebc = true;
+	if (ds_on) {
+		usebc = false;
+		for (int i = 1; i < 5; i++) {
+			usebc |= st[0] && st[i] >= GL_CONSTANT_COLOR && st[i] <= GL_ONE_MINUS_CONSTANT_ALPHA;
+			st[i] = st[0] ? st[i] : 0;
+		}
+		st[5] = st[0] ? st[5] : 0;
+		st[6] = st[0] ? st[6] : 0;
+		st[13] = st[12] ? st[13] : 0;
+		if (st[11] && (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN)) {
+			GLint b[4] = {0};
+			glGetIntegerv(GL_SCISSOR_BOX, b);
+			st[11] = b[0] > st[7] || b[1] > st[8] || (int64_t)b[0] + b[2] < (int64_t)st[7] + st[9] ||
+			    (int64_t)b[1] + b[3] < (int64_t)st[8] + st[10];
+		}
+	}
+	hs = pfx_hash(hs, st, sizeof(st));
+	memcpy(pfx_st, st, sizeof(pfx_st));
+	GLint sn[16];
+"""),
+    ("""	hs = pfx_hash(hs, bc, sizeof(bc));
+	GLboolean cm[4] = {0};
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	hs = pfx_hash(hs, cm, sizeof(cm));
+""", """	if (!usebc) {
+		memset(bc, 0, sizeof(bc));
+	}
+	hs = pfx_hash(hs, bc, sizeof(bc));
+	GLboolean cm[4] = {0};
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	hs = pfx_hash(hs, cm, sizeof(cm));
+"""),
+    ('static uint64_t pfx_part[3];            /*', """static GLint pfx_st[16];                /* round 165: the settings of the draw fingerprinted last, and of a page's first */
+static GLint ds_first[2][16];
+static uint64_t pfx_part[3];            /*"""),
+    ('	memcpy(pfx.cpart[i], pfx_part, sizeof(pfx_part));', """	memcpy(pfx.cpart[i], pfx_part, sizeof(pfx_part));
+	if (i == 0) {
+		memcpy(ds_first[0], pfx_st, sizeof(pfx_st));
+	}"""),
+    ("""	mm.n = pfx.n;
+	memcpy(mm.cur, pfx.cur,""", """	static int ds_told;
+	if (n > 0 && i == 0 && pfx.cprog[0] == mm.prog[0] && pfx.cpart[0][2] != mm.part[0][2] && ds_told < 40) {
+		char l[200] = "";
+		for (int k = 0, o = 0; k < 16; k++) {
+			if (ds_first[0][k] != ds_first[1][k]) {
+				o += snprintf(l + o, sizeof(l) - (size_t)o, " %d:%d(%d)", k, ds_first[0][k], ds_first[1][k]);
+				if (o > 160) {
+					break;
+				}
+			}
+		}
+		ds_told++;
+		sweet_drm_log("sweetgl: DS first draw of the page, settings that differ:%s", l[0] ? l : " scissor, blend colour or mask");
+	}
+	memcpy(ds_first[1], ds_first[0], sizeof(ds_first[1]));
+	mm.n = pfx.n;
+	memcpy(mm.cur, pfx.cur,"""),
 ])
