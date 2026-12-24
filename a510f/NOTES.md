@@ -2865,6 +2865,20 @@ the GPU side together. Each round measures before the next change.
 ## 2026-12-24: research, what limits each screen now
 Measured with the r158 build, no new code: scripts/round158p.txt (home phase 1 = 20 swipes with `prof 15`), log out/r158p, boot 199.
 
+### Rounds 148-158 with one method (FRAMES lines, the same swipes in every round)
+| round | home fps | >= 42 ms | App Library fps | >= 42 ms | App Library GPU ms (frames of 5 ms or more) |
+|---|---|---|---|---|---|
+| r148 | 31.8 | 13 % | 21.8 | 51 % | 40.6 |
+| r150 | 33.7 | 4 % | 23.7 | 44 % | 37.8 |
+| r151 | 34.6 | 4 % | 22.1 | 55 % | 38.1 |
+| r155 | 32.4 | 5 % | 23.4 | 49 % | 39.1 |
+| r156 | 34.1 | 6 % | **25.3** | 42 % | 36.3 |
+| r157 | 32.4 | 8 % | 24.8 | 46 % | 36.1 |
+| r158 | 32.4 | 5 % | 23.5 | 51 % | 39.5 |
+| r158 again (r158p, r158g) | 32.8 / 32.8 | 10 / 6 % | 23.0 / 23.2 | 52 / 52 % | 39.8 / 39.9 |
+- **No lasting gain on either screen since r150.** r156 was the best App Library build, r158 gave its gain back. Less GPU time no longer shows on the home screen, which fits the serial chain below.
+- Do not compare the kernel's "swipe frames ... fps" line with frames.py: the kernel counts only frames with 10 or more GPU jobs. It reads 1-4 fps lower in r148-r151 and 2-5 lower since r155, because more frames stay under 10 jobs now. Before r148 only that line exists: home 16.7 (r121), 20.0 (r136), 26.7 (r139), 29.1 (r142), 30.6 (r148); App Library 20.0 (r140).
+
 ### Home screen: a serial CPU chain, not the GPU and not the 60 Hz tick
 - How to read "A510F OFFCPU": the kernel counts every thread whose name contains "coreanimation.disp". There are FOUR, three of them sleep all the time. Take 3 x (PROF ticks) off "blocked in the run loop". Earlier readings of these lines (r136-r151: "the display thread is in its run loop") counted the three idle ones. Ticks are also sparser while the phone rests: use shares, not ms.
 - LCD display thread during home swipes (11,765 ticks in 15 s): running 5,026, **waiting for sweetgl.worker 3,928** (glFenceSync, called from IOMFBDisplay::finish_update +0x17d8), swap 1,026, other waits for the worker ~470, run loop 1,262 (nearly all of it between the swipes).
