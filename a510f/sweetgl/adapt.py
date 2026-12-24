@@ -11882,6 +11882,9 @@ static struct {
 	struct { GLuint t; uint32_t tver, rver; } lost[8];
 	int nlost;
 	double next;
+	/* round 167: a copy of these sizes: how often in a row the tile and its corners came after it, and how often it takes */
+	struct cn_pat { uint64_t key; int good, need; } pat[16], *p;
+	int npat;
 } cn = {.live = -1};
 static struct { unsigned seen, merged, back, why[16], lost; } cn_ms;
 
@@ -12148,6 +12151,10 @@ cn_flush(void)
 {
 	int st = cn_st;
 	cn_st = 0;
+	if (st > 0 && cn.p != NULL) {           /* the home screen has corner copies that no tile follows: they are left alone soon */
+		cn.p->good = 0;
+		cn.p->need = cn.p->need < 64 ? cn.p->need * 2 : 64;
+	}
 	if (st < 2) {
 		return;                 /* 1: only watched, nothing is held */
 	}
@@ -12548,6 +12555,20 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 				break;
 			}
 		}
+		uint64_t key = 1469598103934665603ull;
+		for (int i = 0; i < cn.na; i++) {
+			int32_t sz[2] = {(int32_t)(cn.a[i].p[2] - cn.a[i].p[0] + 0.5f), (int32_t)(cn.a[i].p[3] - cn.a[i].p[1] + 0.5f)};
+			key = pfx_hash(key, sz, sizeof(sz));
+		}
+		cn.p = NULL;
+		for (int i = 0; i < 16 && cn.p == NULL; i++) {
+			cn.p = cn.pat[i].need > 0 && cn.pat[i].key == key ? &cn.pat[i] : NULL;
+		}
+		if (cn.p == NULL) {
+			cn.p = &cn.pat[cn.npat++ % 16];
+			*cn.p = (struct cn_pat){.key = key, .need = 2};
+		}
+		live = live && cn.p->good >= cn.p->need;
 		if (why == 0 && live && !mk_take(&cn.da, prog, mode, itype, indices, first, count)) {
 			why = 5;
 		}
@@ -12655,6 +12676,9 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 			} else {
 				cn_ms.merged += done;
 				cn_st = 0;
+				if (cn.p != NULL && ++cn.p->good >= 16) {
+					cn.p->need = 2;
+				}
 				if (done) {
 					(void)pf_drawn(cn.fa);          /* the copy was not made: its texture is another one's from here on */
 					pfx_recs_off(cn.cap);
@@ -12789,9 +12813,12 @@ static uint64_t pfx_part[3];            /*"""),
 
 # Round 166: the tiles' corners are put back as triangles (round 164's section). Measurement: the frame of every swipe that draws the whole page anew (13 draws, ~14.5 ms, then the page
 # again): its first draws in lines short enough for the log, and at which draw it differs from the last such frame.
-edit('eagl.c', [('#define PN_N 7\n', '#define PN_N 16\n'),
+edit('eagl.c', [('#define PN_N 7\n', '#define PN_N 24\n'),
+    ('	int n, draws, runs, replays, best, other, df[8];', '	int ncut, cut[4][6];                    /* round 167: runs cut in this frame: draws, program, reason */\n	int n, draws, runs, replays, best, other, df[8];'),
+    ('		pfx_tell("cut run", prog);\n', '		pfx_tell("cut run", prog);\n		if (pn.ncut < 4) {\n			int *c = pn.cut[pn.ncut++];\n			c[0] = pfx.n;\n			c[1] = prog;\n			memcpy(&c[2], pfx_why, sizeof(pfx_why));\n		}\n'),
+    ('	pn.n = pn.draws = pn.runs = pn.replays', '	pn.ncut = 0;\n	pn.n = pn.draws = pn.runs = pn.replays'),
     ('		if (t > 183.0 && t - pn.last > 0.12) {        /* the measured phases start at ~184 s */',
-     '		if (t > 100.0 && t - pn.last > 0.12) {        /* a short run\'s swipes start at ~130 s */'),
+     '		static int nfull;\n		bool full = pn.draws >= 45 && pn.runs == 1 && pfx.n == 1 && nfull < 5;\n		if (t > 100.0 && t - pn.last > 0.12) {        /* a short run\'s swipes start at ~130 s */'),
     ("""			sweet_drm_log("sweetgl: PFX MISSED frame at %.1f s: %d screen draws, %d runs, %d draws of a kept start, %d in "
 			    "another context%s", t, pn.draws, pn.runs, pn.best, pn.other, l);
 """, """			char *cut = strstr(l, " | ");
@@ -12815,7 +12842,15 @@ edit('eagl.c', [('#define PN_N 7\n', '#define PN_N 16\n'),
 			memcpy(was.cur, pfx.cur, sizeof(was.cur[0]) * (size_t)pfx.n);
 			memcpy(was.part, pfx.cpart, sizeof(was.part[0]) * (size_t)pfx.n);
 			memcpy(was.prog, pfx.cprog, sizeof(was.prog[0]) * (size_t)pfx.n);
-			for (int a = 0; a < pn.n && (pn.told <= 12 || (t > 225.0 && pn.told <= 40)); a += 4) {
+			if (full) {
+				nfull++;
+				for (int c = 0; c < pn.ncut; c++) {
+					const int *u = pn.cut[c];
+					sweet_drm_log("sweetgl: PFX MISSED: run of %d cut by prog %d, eagl.c line %d (%d %d %d)", u[0], u[1], u[2], u[3], u[4],
+					    u[5]);
+				}
+			}
+			for (int a = 0; a < pn.n && full; a += 4) {
 				char m[230] = "";
 				for (int k = a, o = 0; k < a + 4 && k < pn.n && o < 180; k++) {
 					o += snprintf(m + o, sizeof(m) - (size_t)o, " | %d: p%d n%d b%d c%d %d,%d %dx%d%s", k, pn.d[k].prog, pn.d[k].count,
@@ -12824,5 +12859,352 @@ edit('eagl.c', [('#define PN_N 7\n', '#define PN_N 16\n'),
 				}
 				sweet_drm_log("sweetgl: PFX MISSED draws%s", m);
 			}
+"""),
+])
+
+# Round 168 (speed): a shorter program for the App Library's glass boxes (sgl_vcm: 20 bundles, 1.6 ms a box, up to 8 boxes a
+# frame). The memory-read variant gets a twin: the matrix is applied to the colour before the division by alpha, which is then one
+# step for all, and the place in the target's texture comes as a varying (sgl_fbuv) instead of being worked out from gl_FragCoord
+# for every pixel. That is right only if all corners have the same w (dp_flat), so the CPU looks. With this round's uniforms
+# (mesa-fixup.py) 14 bundles. Same result for every matrix and alpha. The App Library has two matrices, both make alpha from the
+# colours too (round 167's short run), so leaving the division out is not possible without knowing that the screen is opaque.
+# SWEETGL_GB=0: off.
+edit('eagl.c', [
+    ("""static const char cm4_func[] =
+""", """/* round 168: the same, shorter, from memory */
+static const char vcm_func2[] =
+    "varying highp vec2 sgl_fbuv;\\n"
+    "lowp vec4 sgl_vcm(lowp vec4 s) {\\n"
+    "  lowp vec4 d = texture2D(sgl_fb, sgl_fbuv);\\n"
+    "  mediump vec4 u = (d.r * color_matrix[0] + d.g * color_matrix[1] + d.b * color_matrix[2]) / max(d.a, .005)\\n"
+    "    + (d.a * color_matrix[3] + color_matrix[4]);\\n"
+    "  u = clamp(u, 0., 1.);\\n"
+    "  u.rgb *= u.a;\\n"
+    "  return mix(d, u * clamp(d.a * 255., 0., 1.), s.a);\\n"
+    "}\\n";
+static const char cm4_func[] =
+"""),
+    ("""	bool vcm;               /* round 163 */
+	int nuni;
+""", """	bool vcm;               /* round 163 */
+	struct fm_prog *twin;   /* round 168: the shorter variant for draws without perspective, or NULL */
+	int nuni;
+"""),
+    ("""static void
+fm_link(GLuint prog)
+{
+	static unsigned told;
+	if (prog == 0 || prog >= PROG_MAX) {
+		return;
+	}
+	struct fm_prog *f = fm_progs[prog];
+""", """static bool
+gb_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("SWEETGL_GB");
+		on = !(e != NULL && e[0] == '0');
+		sweet_drm_log("sweetgl: GB shorter program for glass boxes: %s", on ? "on" : "off");
+	}
+	return on;
+}
+
+/* round 168: src (freed) with sgl_vcm's short formula, or NULL */
+static char *
+gb_source(char *src)
+{
+	char *at = strstr(src, vcm_func), *out = NULL;
+	if (at != NULL) {
+		size_t n = strlen(src) + sizeof(vcm_func2);
+		out = malloc(n);
+		snprintf(out, n, "%.*s%s%s", (int)(at - src), src, vcm_func2, at + sizeof(vcm_func) - 1);
+	}
+	free(src);
+	return out;
+}
+
+/* round 168: vertex shader vs with the place in the target's texture (0..1) in sgl_fbuv; 0: cannot be made */
+static GLuint
+gb_vertex(GLuint vs)
+{
+	static const char tail[] = "\\nuniform highp vec4 sgl_fbm;\\nvarying highp vec2 sgl_fbuv;\\nvoid main(void) {\\n  sgl_main();\\n"
+	    "  sgl_fbuv = gl_Position.xy / gl_Position.w * sgl_fbm.xy + sgl_fbm.zw;\\n}\\n";
+	GLint len = 0, ok = 0;
+	glGetShaderiv(vs, GL_SHADER_SOURCE_LENGTH, &len);
+	if (len <= 0) {
+		return 0;
+	}
+	char *src = malloc((size_t)len + 1), *out = malloc((size_t)len + sizeof(tail) + 8);
+	src[0] = 0;
+	glGetShaderSource(vs, len + 1, NULL, src);
+	char *at = strstr(src, "void main(");
+	GLuint sh = 0;
+	if (at != NULL && strstr(at + 1, "void main(") == NULL && strstr(src, "gl_Position") != NULL) {
+		sprintf(out, "%.*svoid sgl_main(%s%s", (int)(at - src), src, at + 10, tail);
+		sh = glCreateShader(GL_VERTEX_SHADER);
+		const GLchar *one = out;
+		glShaderSource(sh, 1, &one, NULL);
+		glCompileShader(sh);
+		glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+		if (!ok) {
+			glDeleteShader(sh);
+			sh = 0;
+		}
+	}
+	free(src);
+	free(out);
+	return sh;
+}
+
+/* round 134's fm_link; twin (round 168): with the short formula */
+static void
+fm_make(GLuint prog, struct fm_prog **slot, bool twin)
+{
+	static unsigned told;
+	struct fm_prog *f = *slot;
+"""),
+    ("""	char *s = fbfetch_rewrite(strdup(fsrc));
+	GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+	const GLchar *one = s;
+""", """	char *s = strdup(fsrc);
+	if (twin && ((s = gb_source(s)) == NULL || (vs = gb_vertex(vs)) == 0)) {
+		free(s);
+		sweet_drm_log("sweetgl: GB prog %u: no short variant", prog);
+		return;
+	}
+	s = fbfetch_rewrite(s);
+	GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+	const GLchar *one = s;
+"""),
+    ("""			sweet_drm_log("sweetgl: FBMEM prog %u: no variant (fragment shader does not compile)", prog);
+		}
+""", """			sweet_drm_log("sweetgl: FBMEM prog %u: no variant (fragment shader does not compile)", prog);
+		}
+		if (twin) {
+			glDeleteShader(vs);
+		}
+"""),
+    ("""	glDetachShader(v, vs);
+	glDetachShader(v, fs);
+""", """	glDetachShader(v, vs);
+	if (twin) {
+		glDeleteShader(vs);
+	}
+	glDetachShader(v, fs);
+"""),
+    ("""	f->scale_loc = ok ? glGetUniformLocation(v, "sgl_fb_scale") : -1;
+""", """	f->scale_loc = ok ? glGetUniformLocation(v, twin ? "sgl_fbm" : "sgl_fb_scale") : -1;
+"""),
+    ("		f = fm_progs[prog] = calloc(1, sizeof(*f));\n", "		f = *slot = calloc(1, sizeof(*f));\n"),
+    ("""	if (told++ < 32) {
+		sweet_drm_log("sweetgl: FBMEM prog %u: memory-read variant %u, %d uniforms copied", prog, v, f->nuni);
+	}
+}
+""", """	if (told++ < 32) {
+		sweet_drm_log("sweetgl: FBMEM prog %u: memory-read variant %u, %d uniforms copied%s", prog, v, f->nuni,
+		    twin ? " (GB: the shorter one)" : "");
+	}
+}
+
+static void
+fm_link(GLuint prog)
+{
+	if (prog == 0 || prog >= PROG_MAX) {
+		return;
+	}
+	fm_make(prog, &fm_progs[prog], false);
+	struct fm_prog *f = fm_progs[prog];
+	if (f != NULL && (f->twin != NULL || (f->var != 0 && f->vcm && gb_on()))) {
+		fm_make(prog, &f->twin, true);
+	}
+}
+"""),
+    ("	unsigned whole, split, tile, why[12], logged, bx, bxf, bxw[12];\n", "	unsigned whole, split, tile, why[12], logged, bx, bxf, bxw[12], gb;\n"),
+    ("""		    "unseen draws %u, cleared %u, many %u)", fm_st.bx, fm_st.bxf, fm_st.bxw[0] + fm_st.bxw[9], fm_st.bxw[3],
+		    fm_st.bxw[4], fm_st.bxw[5], fm_st.bxw[6], fm_st.bxw[7], fm_st.bxw[8]);
+""", """		    "unseen draws %u, cleared %u, many %u), %u with the shorter program", fm_st.bx, fm_st.bxf, fm_st.bxw[0] + fm_st.bxw[9],
+		    fm_st.bxw[3], fm_st.bxw[4], fm_st.bxw[5], fm_st.bxw[6], fm_st.bxw[7], fm_st.bxw[8], fm_st.gb);
+"""),
+    ("""	glActiveTexture((GLenum)active);
+	glUseProgram(f->var);
+	for (int i = 0; i < f->nuni; i++) {
+""", """	glActiveTexture((GLenum)active);
+	bool gb = f->twin != NULL && f->twin->var != 0 && fm_cur.flat && w > 0 && h > 0;
+	if (gb) {
+		f = f->twin;
+		fm_st.gb++;
+	}
+	glUseProgram(f->var);
+	for (int i = 0; i < f->nuni; i++) {
+"""),
+    ("""	glUniform2f(f->scale_loc, w > 0 ? 1.0f / (GLfloat)w : 1.0f, h > 0 ? 1.0f / (GLfloat)h : 1.0f);
+""", """	if (gb) {
+		GLint vp[4] = {0};
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glUniform4f(f->scale_loc, 0.5f * (GLfloat)vp[2] / (GLfloat)w, 0.5f * (GLfloat)vp[3] / (GLfloat)h,
+		    ((GLfloat)vp[0] + 0.5f * (GLfloat)vp[2]) / (GLfloat)w, ((GLfloat)vp[1] + 0.5f * (GLfloat)vp[3]) / (GLfloat)h);
+	} else {
+		glUniform2f(f->scale_loc, w > 0 ? 1.0f / (GLfloat)w : 1.0f, h > 0 ? 1.0f / (GLfloat)h : 1.0f);
+	}
+"""),
+    ("""	const void *indices;
+	float f[4];
+} dp_mm;
+""", """	const void *indices;
+	float f[4];
+	bool flat;
+} dp_mm;
+"""),
+    ("static struct { bool on; GLenum itype; const void *indices; GLint first; GLsizei count; } fm_cur;",
+     "static struct { bool on, flat; GLenum itype; const void *indices; GLint first; GLsizei count; } fm_cur;"),
+    ("""		/* round 163: and the draw's own box */
+""", """		/* round 163: and the draw's own box */
+		fm_cur.flat = dp_flat;
+"""),
+    ("""	fm_cur.itype = elems ? itype : 0;
+""", """	fm_cur.flat = false;
+	fm_cur.itype = elems ? itype : 0;
+"""),
+    ("""static float dp_f[4];           /* round 145: the same as x0 y0 x1 y1, not rounded or clipped */
+""", """static float dp_f[4];           /* round 145: the same as x0 y0 x1 y1, not rounded or clipped */
+static bool dp_flat;            /* round 168: every corner has the same w (no perspective) */
+"""),
+    ("""	glGetUniformfv(prog, as_matloc[prog] - 1, m);
+	size_t st = (size_t)(stride ? stride : size * 4);
+""", """	glGetUniformfv(prog, as_matloc[prog] - 1, m);
+	float w0 = 0.0f;
+	dp_flat = true;
+	size_t st = (size_t)(stride ? stride : size * 4);
+"""),
+    ("""		if (cw <= 0.0f) {
+			return false;
+		}
+		float cx = (m[0] * x + m[4] * y + m[8] * z + m[12] * w) / cw;
+""", """		if (cw <= 0.0f) {
+			return false;
+		}
+		w0 = v == 0 ? cw : w0;
+		dp_flat = dp_flat && cw == w0;
+		float cx = (m[0] * x + m[4] * y + m[8] * z + m[12] * w) / cw;
+"""),
+    ("		memcpy(dp_mm.f, dp_f, sizeof(dp_f));\n", "		memcpy(dp_mm.f, dp_f, sizeof(dp_f));\n		dp_mm.flat = dp_flat;\n"),
+    ("	memcpy(dp_f, dp_mm.f, sizeof(dp_f));\n", "	memcpy(dp_f, dp_mm.f, sizeof(dp_f));\n	dp_flat = dp_mm.flat;\n"),
+])
+
+# Round 168 (speed): surfaces the GPU draws into get a counter of their draws, so a full-screen picture that was drawn once and is
+# shown for many frames has a fingerprint (round 167's short run: 91 of 1105 covers of the App Library's page had none, "prog 18 ...
+# (189 1 11022336)", a 1242x2208 surface drawn by us, and all 54 draws of the page were made anew). As round 155's rule for
+# textures: not drawn into for 2 frames. Also: the list of such surfaces held 64; each swipe makes one, and after the 64th no
+# surface at all was trusted any more, icons and app pictures included. SWEETGL_SV=0: off (the list stays without its limit).
+edit('eagl.c', [
+    ("""static uint32_t pf_srt[64];
+static unsigned pf_nsrt;
+
+static bool
+pf_surf_drawn(uint32_t id)
+{
+	for (unsigned i = 0; i < pf_nsrt && i < 64; i++) {
+		if (pf_srt[i] == id) {
+			return true;
+		}
+	}
+	return pf_nsrt > 64;
+}
+""", """#define PF_SURFS 65536          /* larger ids are never trusted */
+static uint32_t pf_sver[PF_SURFS], pf_sfr[PF_SURFS];    /* round 168: draws into the surface; the frame of the last one */
+static unsigned pf_nsrt;        /* surfaces drawn into */
+
+static bool
+pf_surf_drawn(uint32_t id)
+{
+	return id >= PF_SURFS || pf_sver[id] != 0;
+}
+"""),
+    ("""	if (t == pfx_clean) {
+		pfx_clean = 0;
+	}
+	if (t == 0 || t >= 8192 || pf_rt[t]) {
+		return t;
+	}
+	pf_rt[t] = 1;
+	if (tex_src[t].kind != 't' && tex_src[t].surf != 0 && !pf_surf_drawn(tex_src[t].surf)) {
+		if (pf_nsrt < 64) {
+			pf_srt[pf_nsrt] = tex_src[t].surf;
+		}
+		pf_nsrt++;              /* over 64: no surface is trusted any more */
+	}
+	return t;
+""", """	if (t == pfx_clean) {
+		pfx_clean = 0;
+	}
+	if (t == 0 || t >= 8192) {
+		return t;
+	}
+	if (tex_src[t].kind != 't' && tex_src[t].surf != 0 && tex_src[t].surf < PF_SURFS) {
+		uint32_t id = tex_src[t].surf;
+		pf_nsrt += pf_sver[id] == 0;
+		pf_sver[id] += pf_sver[id] == UINT32_MAX ? 2 : 1;       /* never 0 again */
+		pf_sfr[id] = pf_frame;
+	}
+	pf_rt[t] = 1;
+	return t;
+"""),
+    ("""/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
+""", """/* round 168: covers without a fingerprint, by what they show and how many frames ago it was drawn (0, 1, 2, 3, 4-7, 8 and more) */
+static struct { int on, kind; uint32_t age; unsigned n[3][6], used; } sv = {.on = -1};
+
+static bool
+sv_enabled(void)
+{
+	if (sv.on < 0) {
+		const char *e = getenv("SWEETGL_SV");
+		sv.on = !(e != NULL && e[0] == '0');
+		sweet_drm_log("sweetgl: SV surfaces drawn by the GPU have fingerprints: %s", sv.on ? "on" : "off");
+	}
+	return sv.on > 0;
+}
+
+/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
+"""),
+    ("""	if (t >= 8192 || t >= TEXSZ_MAX || (!scr && rec == NULL && !byver && (pf_rt[t] || pf_tbad[t]))) {
+""", """	sv.kind = 0;
+	if (t >= 8192 || t >= TEXSZ_MAX || (!scr && rec == NULL && !byver && (pf_rt[t] || pf_tbad[t]))) {
+		sv.kind = 1;
+		sv.age = t < 8192 ? pf_frame - pf_rfr[t] : 0;
+"""),
+    ("""		if (base == NULL || bytes == 0 || (bytes > 16384 && pf_surf_drawn(IOSurfaceGetID(s)))) {
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
+		}
+		if (bytes <= 16384) {
+""", """		uint32_t id = s != NULL ? IOSurfaceGetID(s) : 0;
+		bool drawn = bytes > 16384 && pf_surf_drawn(id);
+		if (base == NULL || bytes == 0 || (drawn && (id >= PF_SURFS || !sv_enabled() || pf_frame - pf_sfr[id] < 2 ||
+		    pf_frame - pf_efr < 2))) {
+			sv.kind = 2;
+			sv.age = id < PF_SURFS ? pf_frame - pf_sfr[id] : 0;
+			return pfx_no(__LINE__, (int)t, s != NULL, (int)bytes);
+		}
+		if (drawn) {
+			/* round 168: its pixels are what these draws made of it (reading them could meet the GPU) */
+			const uint32_t v[5] = {id, pf_sver[id], IOSurfaceGetSeed(s), pf_repoch, 0x168};
+			ver = pfx_hash(1469598103934665603ull, v, sizeof(v));
+			sv.used++;
+		} else if (bytes <= 16384) {
+"""),
+    ("""			pfx.nsigf++;
+""", """			pfx.nsigf++;
+			sv.n[sv.kind][sv.age < 4 ? sv.age : sv.age < 8 ? 4 : 5]++;
+"""),
+    ("""		pfx.runs = pfx.broken = pfx.captures = pfx.replays = pfx.hidden = pfx.ncov = pfx.nsigf = 0;
+""", """		pfx.runs = pfx.broken = pfx.captures = pfx.replays = pfx.hidden = pfx.ncov = pfx.nsigf = 0;
+		if (sv.on >= 0) {
+			sweet_drm_log("sweetgl: SV %u reads of a drawn surface known; covers without a fingerprint, by frames since it was drawn "
+			    "(0 1 2 3 4-7 8+): texture %u %u %u %u %u %u, surface %u %u %u %u %u %u, other %u", sv.used, sv.n[1][0], sv.n[1][1],
+			    sv.n[1][2], sv.n[1][3], sv.n[1][4], sv.n[1][5], sv.n[2][0], sv.n[2][1], sv.n[2][2], sv.n[2][3], sv.n[2][4],
+			    sv.n[2][5], sv.n[0][0] + sv.n[0][1] + sv.n[0][2] + sv.n[0][3] + sv.n[0][4] + sv.n[0][5]);
+			memset(sv.n, 0, sizeof(sv.n));
+			sv.used = 0;
+		}
 """),
 ])

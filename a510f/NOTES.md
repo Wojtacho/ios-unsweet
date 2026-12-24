@@ -3009,3 +3009,58 @@ Commits 2a9e5f3 (round 165), and round 166 (same commit as this section). Librar
 - **Round 166** (being tested): the merged draw takes such triangles: the cells of the tile's mesh are cut along the long edge, only the outer part is multiplied by the mask. The saved corners may be off by up to 0.3 px (they were resampled twice before, now the screen itself stays).
 - The >= 58 ms frames come once per swipe (37 in ~40 swipes): the whole page drawn anew ("PFX MISSED"), a first pass of 13 draws ~14.5 ms, then 50 draws. They were not there in the short run. Round 166 logs their first 16 draws and where they differ from the last such frame.
 - PC tests: `cn` 23 cases, with the triangles in the order seen on the phone; a version that takes them for squares fails. check.sh passes.
+
+## 2026-12-24 (evening): round 166 on the phone, round 167
+Commits af2301b (round 166), and round 167 (same commit as this section). Library only, BOOT stays the r159 kernel. Round 166: script `round166.txt`, boot 214.
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r165 | 44.1 | 0 % | 35.4 | 17 % | 3 % | 25.2 / 26.9 |
+| **r166** | 42.3 | 2 % | **36.5** | 14 % | 1 % | 24.1 / 25.4 |
+
+- "CN 10 s: 321 corner copies, 318 tiles in one draw". On the panel the App Library shows 35.0 / 34.0 / 34.3 / 33.5 fps (r165 33.3 / 32.7 / 33.0 / 32.8). No panic, no ticket timeout, QCHECK 0 wrong, screenshots equal.
+- The glass boxes of a slide frame are now one screen pass (55 draws, 13.7 ms) instead of four. DRAWPROF: a box (prog 23, sgl_vcm, 410x410) takes 1.6 ms, 42 instructions in 20 bundles; an icon's program has 4 bundles, the full-screen cover (prog 72) 10 bundles and 5.6 ms.
+- Home lost 1.7 fps. Part may be the spread between runs. Seen: ~80 corner copies per 10 s on the home screen that no tile follows; round 166 held each of them, ended the page's cached run and drew it afterwards.
+- **Round 167** (being tested): copies are remembered by their sizes; one that was held for nothing is only watched until the tile followed it 4, 8, ... 64 times in a row. The frame at each swipe's start that draws the page anew is logged in full (24 draws and what cut its run).
+- PC tests: `cn` 24 cases (new: tiles, then copies that no tile follows: 1 held for nothing, before 36).
+
+### Round 167's short run (`r167a`, library only, 3 minutes) and round 168
+Round 167 as built had a first version of the shorter glass box program that needed a matrix which leaves alpha alone. The run logged
+the real ones: the App Library uses two, both make alpha from the colours as well, so it was never used (0 of 756 boxes) and nothing
+looked different. The two matrices (columns r, g, b, a, bias):
+
+| | r | g | b | a | bias |
+|---|---|---|---|---|---|
+| A | .939 -.011 -.011 .213 | -.036 .914 -.036 .715 | -.004 -.004 .946 .072 | 0 | 0 |
+| B | .8331 -.1169 -.1169 .0002 | -.3934 .5566 -.3934 .0393 | -.0397 -.0397 .9103 -.0925 | 0 0 0 1 | .8 .8 .8 -.0985 |
+
+- **Offline shader compiler:** Mesa with drm-shim (`PAN_GPU_ID=0x720`, `MIDGARD_MESA_DEBUG=shaderdb`) reports the same sizes as the
+  phone's DRAWPROF (box 42 instructions / 20 bundles, cover 21 / 10, wallpaper 20 / 10). In the workspace: `sh/sc.sh FILE.fs`.
+- **GB** (`SWEETGL_GB=0` off): box program with 14 bundles for every matrix and alpha (one division for all, the place in the
+  target's texture as a varying). 10 bundles would do if the screen behind were known to be opaque.
+- **Uniform layout** (mesa-fixup.py, no switch): Midgard reads a uniform from a register only at multiples of 16 bytes; Mesa packs
+  them without gaps, so a vec2 in front (sgl_fb_scale, sgl_rect_scale) made a load of every later one. Variables now start on vec4
+  boundaries. `uni.sh`: 578 programs with all kinds of uniforms on a patched llvmpipe; moving structure members as well fails 182.
+- **SV** (`SWEETGL_SV=0` off): surfaces the GPU draws into have a counter of their draws. Seen: 91 of 1105 covers in 10 s of the App
+  Library had no fingerprint because they show such a surface (1242x2208, prog 18), so all 54 draws of the page were made anew.
+  The old list of these surfaces held 64; from the code: after the 64th no surface at all was trusted (long use, never measured).
+- PC tests: `bx.sh` (one box over every alpha and colour against the exact result: with the real matrices never more than 1 of 255
+  from CA's program), `sv.sh`, `uni.sh`, all part of `check.sh`.
+
+### Round 168 on the phone (`r168`, script `round168.txt`, boot 216, library only)
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r166 | 42.3 | 2 % | 36.5 | 14 % | 1 % | 24.1 / 25.4 |
+| **r168** | 43.9 | 1 % | **37.2** | 14 % | 1 % | 23.8 / 25.5 |
+
+- All 988-1148 boxes per 10 s use the shorter program: 1.60 -> 1.33 ms a box (one-draw passes of DRAWPROF), 17 % and not the 30 %
+  of the bundles.
+- App Library frames with GPU >= 34 ms: 28 % -> 14 %. The share of slow frames did not follow: 92 of 170 slow frames have the
+  worker thread at >= 34 ms, 31 the GPU. THREADS: sweetgl.worker 1770-1820 ms of CPU time in 2000 ms of swiping, the display thread
+  ~800. **The worker's CPU time is the limit now** (~115 draws and ~590 calls a frame).
+- SV was used 1-5 times per 10 s. The covers without a fingerprint (93-138 per 10 s) nearly all show a texture drawn in the same
+  frame (the blurred picture), not a drawn surface: the reading of round 167's single log line above was wrong. The fix of the
+  64-surface limit stays.
+- No panic, no ticket timeout, QCHECK 0 wrong.
+

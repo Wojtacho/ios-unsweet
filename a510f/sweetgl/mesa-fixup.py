@@ -1448,3 +1448,18 @@ sweet_q_fbatt(GLenum target, GLenum att, GLenum pname, GLint *v)
 '''
 open(p, 'w', encoding='utf-8', newline='\n').write(s)
 print('mesa-fixup: src/mesa/main/get.c')
+
+# Round 168 (speed): every uniform variable starts on a vec4 boundary. Midgard reads a uniform from a register only if its
+# address is a multiple of 16 (mir_is_pushable_ubo), else with a load each time; Mesa packs them without gaps, so one vec2 or
+# float in front (sgl_fb_scale, sgl_rect_scale, noise_scale) made loads of all that follow. Only the start of a variable moves:
+# elements of arrays and matrices and members of structures keep the packing the shader's own offsets count on.
+edit('src/compiler/glsl/gl_nir_link_uniforms.c', [
+    ("""   if (consts->PackedDriverUniformStorage) {
+      for (unsigned i = 0; i < num_params; i++) {
+""", """   if (consts->PackedDriverUniformStorage) {
+      if (!glsl_type_is_struct_or_ifc(glsl_without_array(state->current_var->type))) {
+         while (params->NumParameterValues % 4 != 0)
+            params->ParameterValues[params->NumParameterValues++].u = 0;
+      }
+      for (unsigned i = 0; i < num_params; i++) {
+""")])
