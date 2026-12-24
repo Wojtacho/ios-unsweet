@@ -121,11 +121,12 @@ jobs:
       - name: ccache wrapper around Xcode's clang
         run: |
           TC=$(dirname "$(xcrun -find clang)")
+          CC=$(command -v ccache)     # full path: xcodebuild's PATH on the arm64 image lacks /usr/local/bin
           sudo mv "$TC/clang" "$TC/clang.real"
           sudo tee "$TC/clang" >/dev/null <<EOF
           #!/bin/sh
-          case "\$0" in *clang++) exec ccache "$TC/clang.real" --driver-mode=g++ "\$@";; esac
-          exec ccache "$TC/clang.real" "\$@"
+          case "\$0" in *clang++) exec "$CC" "$TC/clang.real" --driver-mode=g++ "\$@";; esac
+          exec "$CC" "$TC/clang.real" "\$@"
           EOF
           sudo chmod +x "$TC/clang"
           cat "$TC/clang"
