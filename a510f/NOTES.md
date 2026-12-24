@@ -2854,3 +2854,40 @@ the GPU side together. Each round measures before the next change.
 - Log: "LAY 1194x1164 drawn ..." (first 60 after 222 s): did the layer wait in Mesa, and the last 8 events of its entry (eagl.c line : texture / program - frames ago). "PG longer starts: N copied, N not yet seen".
 - Host tests: four short looks of 2 frames copy nothing; the rests are 7 frames long now.
 - round158.txt = round157.txt. Expect about 27-28 fps in the App Library (25-30); home the same.
+
+### Round 158 RESULT (boot 198, 2026-12-23)
+- App Library **23.4 / 23.9 / 23.5 / 23.4 fps** (r157 26.6 / 24.1 / 24.0 / 24.4), frames >= 42 ms 49-53 %, profiled phase 22.7. Home 32.5 / 32.3 fps, 4-6 % >= 42 ms. No gain, the App Library about 1 fps slower; the estimate (27-28) was wrong. No panic, screenshots right.
+- "fbfetch flushes" are 0 in the App Library: the vibrancy shader compiles natively. But GPU time per App Library swipe frame went 38.1 -> 41.6 ms.
+- The same build measured again (r158p, below): App Library 23.3 / 23.1 / 23.2 / 22.6, GPU 41.7 ms. So the slowdown is real, and **two runs of one build differ by about 0.5 fps**: smaller differences prove nothing.
+- The 4-frame rule (pfx_stays) is NOT the cause. SWEETGL_GROW=1 = the old rule, set by swapping SWEETGL_FINISH=0 (the default) in the boot-args with twrp-write/bootarg_swap.py, same script, out/r158g, boot 200: App Library 23.3 / 23.4 / 23.3 / 22.5, GPU 41.1 ms, home 33.5 / 32.1. BOOT is back to the r150 image (kernel 23e0926) since.
+- Size of the slowdown: ~+3 ms GPU per App Library frame against r156 and r157 (the kernel's GPU total of phases 3-6: 32.6 and 32.6 s, then 33.5 / 33.5 / 34.1 s). The remaining suspect is the native vibrancy shader, the only other drawing change. Not tested: SWEETGL_FBFETCH_EMUL=1 would also emulate CoreAnimation's own fetch shaders; the clean test is r158 without its #extension line.
+
+## 2026-12-24: research, what limits each screen now
+Measured with the r158 build, no new code: scripts/round158p.txt (home phase 1 = 20 swipes with `prof 15`), log out/r158p, boot 199.
+
+### Home screen: a serial CPU chain, not the GPU and not the 60 Hz tick
+- How to read "A510F OFFCPU": the kernel counts every thread whose name contains "coreanimation.disp". There are FOUR, three of them sleep all the time. Take 3 x (PROF ticks) off "blocked in the run loop". Earlier readings of these lines (r136-r151: "the display thread is in its run loop") counted the three idle ones. Ticks are also sparser while the phone rests: use shares, not ms.
+- LCD display thread during home swipes (11,765 ticks in 15 s): running 5,026, **waiting for sweetgl.worker 3,928** (glFenceSync, called from IOMFBDisplay::finish_update +0x17d8), swap 1,026, other waits for the worker ~470, run loop 1,262 (nearly all of it between the swipes).
+- Per swipe frame (~32 ms), by these shares: ~16 ms own CPU + ~13 ms waiting for the worker + ~3 ms swap. CPU per swipe frame fitted over the THREADS windows: display 18.4, worker 20.1, render thread 7.2 ms. GPU 22.9 ms, so it is idle for part of each frame.
+- Cause: every GL call that returns a value waits until the worker has run everything queued (gen-worker.py). glFenceSync is one, once per frame, just before the swap. The worker begins when the first 4 KB of calls are there and needs ~20 ms, so the display thread stands still until it is done. CoreAnimation never waits on that fence (no glClientWaitSync / glGetSynciv in the WORKER lines), it only deletes it.
+- Worker + Mesa CPU (sweetgl.dylib user code = 30 % of backboardd's samples): 22 % of that is our own bookkeeping (dp_bbox, lz_of, pfx_sig, pfx_pre, sgl_auto_scissor ...) and 9 % glGet* state queries (find_value, GetIntegerv ...), together ~3-4 ms per home frame. The rest is spread over Mesa, no hot spot.
+- CalendarWidgetExtension used 0.37 of a CPU during these swipes, SpringBoard 0.79, backboardd 1.23, the kernel 1.14; 34 % of all CPU time was idle.
+- mach_absolute_time is a system call (0114, the cores' virtual counters disagree and we enter at EL1): ~2 % of backboardd. Not a cheap fix.
+
+### App Library: the GPU
+- GPU 41.7 ms per swipe frame against a frame time of 43.5 ms: busy nearly all the time. p90 64 ms. 30 fps needs a mean of about 28 ms or less.
+- **Hidden wallpaper layer, cause found** (r158 "LAY" lines): the masked 1194x1164 layer (7.6-8.2 ms a pass) is drawn although its cached copy is used, because CA then sends a scissored clear on the same pooled texture and lz_clear() calls lz_whole() for a clear that is not full. ~30 % of App Library swipe frames, ~45 % of home swipe frames. Fix: treat a small scissored clear like a small draw (lz_draw's path: sweet_kill_writer, st = 2, lz_grow of the tile-rounded box), and handle lz_lay before it is reset. Needs a host test with a partial clear on the waiting layer's texture (hosttest/t.c has none).
+- The full-screen blur reads the finished screen: it ends the screen pass (~5.8 ms for store and load) and samples it down to 313x554 (~4.3 ms). Idea: keep the cached page start also at a small size and blur from that.
+
+### Other ports
+- danstronics/ios-s9plus-exynos (S9; the S7 port, wardevsa/ios-a5xelte branch herolte, took it over), measured there on the home screen: CoreAnimation told 120 Hz instead of 60 lost 3-9 refreshes in ~115 frames instead of 16-25 in 99; SpringBoard caps the page dots' and search pill's fade after a slide at 20-30 fps; panel threads at priority 92. Their frames take less than one refresh; ours take two, so the tick does not hold us up before the serial chain is gone.
+- QuartzCore's AppleCLCDDisplay::heartbeat_rate (0x1882dc324) reads the environment variable **CA_HEARTBEAT_RATE** (Hz; getenv + atof, checked in the phone's cache), so 120 Hz can be tried with the boot-args alone (sweetenv=backboardd:...).
+- G3D 800 MHz needs 1.20625 V on this chip (sel 0x81), not the 1.1 V set for 668; expected -12.5 % GPU time, needs a temperature limit. Not tried.
+- No fork found shows a proven stable 30 fps on a Mali-T720.
+
+### Plan (estimates from a simple pipeline model fed with r158p's frames, not measurements)
+1. **The display thread stops waiting for the worker** (kernel + sweetgl). glFenceSync returns a placeholder at once (glDeleteSync frees it on the worker); glFlush is queued with a frame number; after the real flush the worker tells SweetMali "frame N submitted" (new trap) and the kernel notes its last job number; the swap records the frame number instead of sweet_mali_seq(), the present waits for "submitted" (with a timeout), then for the jobs as now; the display guard's marks get the job number when it is known. The other calls that wait for the worker during swipes must stop waiting too, or they wait for a whole frame of backlog: glLabelObjectEXT (a debug name: drop it) and texImageIOSurface (27-48 per 10 s: queue it with the surface retained, answer YES). At most one frame ahead, so touch lags at most one frame more. Model: home 32 -> ~24 ms a frame, frames of three refreshes or more 10 % -> ~1 % (all stages 15 % slower: ~27 ms, ~5 %). App Library: no gain alone.
+2. App Library GPU: the hidden layer (~8 ms in ~30 % of the frames), r158 without the native vibrancy shader (~3 ms if that is the cause), the small blur source (not measured). Model: -8 ms gives ~28 fps, -13 ms ~30 fps on average but still ~30 % slow frames, so the worker's CPU (~28-30 ms per App Library frame) must go down too: fewer glGet* calls and less bookkeeping.
+3. Then even pacing at 30 Hz, and G3D 800 MHz with a temperature limit if the App Library still needs it.
+
+Tools added in twrp-write/hosttest: displaysplit.py (the display thread's time in a `prof` window, idle threads taken off) and profsym.py (backboardd's CPU by function, needs the unpadded dylib of the same build), pipemodel.py (the rough model behind the plan's estimates). `prof N` works once per boot.
