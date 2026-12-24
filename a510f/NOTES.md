@@ -2938,3 +2938,17 @@ Commits c6a527c, 2218b42 (round 160), f56975e (round 161). Library only, built o
 - `A53=1` is no faster (within the +-0.5 fps between two runs of one build): not used.
 - The slow frames sit in the App Library's slide in and out: GPU ~41 ms and worker 47-57 ms at once. The settled App Library runs at GPU 15-18 / worker ~20 ms.
 - Round 161 (being tested): state questions of eagl.c (~70 per draw in the test frames) answered from Mesa's context (every 1021st compared with Mesa's own answer, log "QCHECK"), fingerprint hash 8 bytes at a time, a draw's box worked out once per draw, SPIKE frame ends taken from the worker's flushes (they were missing since tickets). PC tests all pass.
+
+## 2026-12-24 (night): round 161 on the phone, round 162
+Commits f56975e (round 161), e1cf94c (round 162). Library only, BOOT stays the r159 kernel. Script `round161.txt` (same course as `round160.txt`), boot 207.
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r160 | 42.5 | 1 % | 31.9 | 26 % | 6 % | 27.1 / 29.5 |
+| **r161** | **44.7** | 1 % | **33.0** | 23 % | 3 % | 27.6 / 28.0 |
+
+- On the panel: home 42.2 / 41.8 fps, App Library 30.8 / 30.4 / 30.2 / 30.5. QCHECK: 20000 state answers compared with Mesa's, 0 wrong. No panic, no ticket timeout.
+- Worker CPU per draw 0.273 -> 0.250 ms (App Library). Frames with 38-46 ms of GPU time are as many as before (218) and their worker time hardly moved (42.5 -> 41.8 ms): the slow frames did not get cheaper.
+- SPIKE lines are back but unusable in r161: the list of frame ends held 32, job times arrive in bulk later, so several frames were told as one (e.g. "651 ms in 305 passes"). Fixed in round 162 (512 ends).
+- PASSGPU, phases 3-6: 1194x1164 targets 1.2 ms, 313x554 0.8 ms, the screen 9.0 ms, each per FRAMES entry (1526 entries, idle ones included). Averaged like this the boxes' masks are small; whether they sit in the slow frames is not known yet (DRAWPROF of one settled frame had suggested ~11 ms).
+- **Round 162** (being tested): a small target's clear plus up to 4 draws without textures is held back, its picture kept by content (4 places), readers get the kept copy (`SWEETGL_MK=0`: off; log "MK 10 s"). Anything else that touches such a target plays the held draws first. PC tests: new part `mk`, 15 cases, pixel-equal on both renderers; check.sh passes as a whole.
