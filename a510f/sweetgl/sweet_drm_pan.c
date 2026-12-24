@@ -185,6 +185,7 @@ static struct {
 	uint64_t us;
 	struct { uint16_t w, h; uint32_t draws, us; const char *why; uint16_t rw, rh; uint64_t uid; } p[SP_N];
 } spk;
+static double spk_last = -1.0;
 static double fr_now;           /* uptime at the last frame's end; round 154: from 261 s (App Library, 45-58 ms) frames over 42 ms too */
 
 /* lock held */
@@ -206,8 +207,11 @@ spike_add(const struct sweet_pass_cur *c, uint32_t us)
 	if (!(c->w == 1080 && c->h == 1920 && c->why != NULL && strcmp(c->why, "Gallium flush") == 0) && spk.n < 400) {
 		return;
 	}
-	if (spk.us >= (fr_now > 261.0 ? 42000u : 60000u) && spk.logged < (fr_now > 261.0 ? 220u : 120u)) {
+	/* round 160: spread over the run (one per 0.3 s), or the warm-up uses all of them */
+	if (spk.us >= (fr_now > 261.0 ? 42000u : 60000u) && spk.logged < (fr_now > 261.0 ? 400u : 120u) &&
+	    fr_now - spk_last >= 0.3) {
 		spk.logged++;
+		spk_last = fr_now;
 		/* by target size: passes, ms, draws; the biggest 10 */
 		struct { uint16_t w, h; uint32_t n, draws; uint64_t us; } g[24];
 		int ng = 0;
