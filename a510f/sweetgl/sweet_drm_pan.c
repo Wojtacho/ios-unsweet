@@ -188,6 +188,10 @@ static struct {
 static double spk_last = -1.0;
 static double fr_now;           /* uptime at the last frame's end; round 154: from 261 s (App Library, 45-58 ms) frames over 42 ms too */
 
+static uint64_t fe[32];         /* the last jobs of the newest frames */
+static unsigned fe_head, fe_tail;
+static void spike_end(void);
+
 /* lock held */
 static void
 spike_add(const struct sweet_pass_cur *c, uint32_t us)
@@ -204,9 +208,18 @@ spike_add(const struct sweet_pass_cur *c, uint32_t us)
 	}
 	spk.n++;
 	spk.us += us;
-	if (!(c->w == 1080 && c->h == 1920 && c->why != NULL && strcmp(c->why, "Gallium flush") == 0) && spk.n < 400) {
+	/* round 160: with the worker a frame ends where its last job does (fe): the App Library flushes several times a frame */
+	if (spk.n < 400 && (fe_head != 0 ||
+	    !(c->w == 1080 && c->h == 1920 && c->why != NULL && strcmp(c->why, "Gallium flush") == 0))) {
 		return;
 	}
+	spike_end();
+}
+
+/* lock held: the frame is complete */
+static void
+spike_end(void)
+{
 	/* round 160: spread over the run (one per 0.3 s), or the warm-up uses all of them */
 	if (spk.us >= (fr_now > 261.0 ? 42000u : 60000u) && spk.logged < (fr_now > 261.0 ? 400u : 120u) &&
 	    fr_now - spk_last >= 0.3) {
@@ -309,6 +322,10 @@ pq_harvest(void)
 		}
 		uint32_t us = qpage->job_us[pq[i].seq % QPAGE_JOBS];
 		const struct sweet_pass_cur *c = &pq[i].c;
+		while (fe_tail != fe_head && pq[i].seq > fe[fe_tail % 32]) {
+			fe_tail++;
+			spike_end();
+		}
 		spike_add(c, us);
 		if (c->tag != 0) {
 			/* round 124: one profiled draw's own pass */
@@ -638,12 +655,16 @@ sweet_drm_ticket(uint64_t k, int submitted)
 	ktrap(TRAP_FRAME, (uintptr_t)k, submitted ? 1u : 0u, 0);
 }
 
-/* the newest job this process queued */
+/* the newest job this process queued: a frame ends with it */
 uint64_t
 sweet_drm_last_job(void)
 {
 	pthread_mutex_lock(&lock);
 	uint64_t s = last_seq;
+	if (fe_head - fe_tail >= 32) {
+		fe_tail++;
+	}
+	fe[fe_head++ % 32] = s;         /* asked once a frame, right after its flush */
 	pthread_mutex_unlock(&lock);
 	return s;
 }

@@ -10776,3 +10776,114 @@ for _f, _a in (('DrawArrays', '0, NULL, first, count'), ('DrawElements', 'type, 
 		mm_post(mm_how);
 	}
 """ % (_a, _a, _a, _d))])
+
+# Round 161 (speed): eagl.c's own state questions (~70 per draw) answered straight from Mesa's context
+# (mesa-fixup.py, end of get.c) instead of through the dispatch table and the hashed parameter table.
+# SWEETGL_SLOWQ=1 at build time (-DSWEETGL_SLOWQ) keeps the old way.
+edit('eagl.c', [('#include "sgw.h"\n', """#include "sgw.h"
+
+#ifndef SWEETGL_SLOWQ
+void sweet_q_int(GLenum pname, GLint *v);
+GLboolean sweet_q_enabled(GLenum cap);
+void sweet_q_attribiv(GLuint index, GLenum pname, GLint *v);
+void sweet_q_attribptr(GLuint index, GLenum pname, void **v);
+void sweet_q_bool(GLenum pname, GLboolean *v);
+void sweet_q_fbatt(GLenum target, GLenum att, GLenum pname, GLint *v);
+#define glGetIntegerv sweet_q_int
+#define glIsEnabled sweet_q_enabled
+#define glGetVertexAttribiv sweet_q_attribiv
+#define glGetVertexAttribPointerv sweet_q_attribptr
+#define glGetBooleanv sweet_q_bool
+#define glGetFramebufferAttachmentParameteriv sweet_q_fbatt
+#endif
+""")])
+
+# Round 161 (speed): the fingerprint hash took one byte at a time (~1 KB per draw, one multiplication
+# each); now eight at a time.
+edit('eagl.c', [("""	const uint8_t *b = p;
+	for (size_t i = 0; i < n; i++) {
+		h ^= b[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+#define PFX_H(h, v)""", """	const uint8_t *b = p;
+	uint64_t w;
+	for (; n >= 8; b += 8, n -= 8) {
+		memcpy(&w, b, 8);
+		h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+		h ^= h >> 32;
+	}
+	if (n > 0) {
+		w = (uint64_t)n << 56;
+		memcpy(&w, b, n);
+		h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+		h ^= h >> 32;
+	}
+	return h;
+}
+#define PFX_H(h, v)""")])
+
+# Round 161 (speed): a draw's box on the screen is asked for up to eight times per draw (scissor, cover, run,
+# waiting batches, clean parts...); between sgl_Draw*'s start and end it is worked out once. Off outside.
+edit('eagl.c', [("""static bool
+dp_bbox(GLenum itype, const void *indices, GLint first, GLsizei count, GLint box[4])
+{
+	GLint prog = 0;
+""", """static bool
+dp_bbox_calc(GLenum itype, const void *indices, GLint first, GLsizei count, GLint box[4])
+{
+	GLint prog = 0;
+"""), ("""/* round 157: CA's scissor is much larger than the draw:""", """/* round 161: the draw being made: 0 none, 1 its box is not known yet, 2 known, 3 there is none */
+static struct {
+	int st;
+	GLint first, box[4], vp[4], prog;
+	GLsizei count;
+	const void *indices;
+	float f[4];
+} dp_mm;
+
+static bool
+dp_bbox(GLenum itype, const void *indices, GLint first, GLsizei count, GLint box[4])
+{
+	if (dp_mm.st == 0) {
+		return dp_bbox_calc(itype, indices, first, count, box);
+	}
+	GLint prog = 0, vp[4] = {0};
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (dp_mm.st == 1 || dp_mm.first != first || dp_mm.count != count || dp_mm.indices != indices || dp_mm.prog != prog ||
+	    memcmp(dp_mm.vp, vp, sizeof(vp)) != 0) {
+		GLint b[4] = {0};
+		bool ok = dp_bbox_calc(itype, indices, first, count, b);
+		dp_mm.st = ok ? 2 : 3;
+		dp_mm.first = first;
+		dp_mm.count = count;
+		dp_mm.indices = indices;
+		dp_mm.prog = prog;
+		memcpy(dp_mm.vp, vp, sizeof(vp));
+		memcpy(dp_mm.box, b, sizeof(b));
+		memcpy(dp_mm.f, dp_f, sizeof(dp_f));
+	}
+	if (dp_mm.st == 3) {
+		return false;
+	}
+	memcpy(box, dp_mm.box, sizeof(dp_mm.box));
+	memcpy(dp_f, dp_mm.f, sizeof(dp_f));
+	return true;
+}
+
+/* round 157: CA's scissor is much larger than the draw:""")])
+for _f in ('DrawArrays', 'DrawElements'):
+    _p = os.path.join(out, 'eagl.c')
+    _s = open(_p, encoding='utf-8').read()
+    _i = _s.index('\nsgl_%s(void *rctx' % _f)
+    _j = _s.index('\n}\n', _i)
+    _b = _s[_i:_j]
+    assert _b.count('\tpf_draw_note(') == 1 and _b.count('\tpfx_post(pf_on);\n') == 1
+    _b = _b.replace('\tpf_draw_note(', '\tdp_mm.st = 1;           /* round 161 */\n\tpf_draw_note(').replace(
+        '\tpfx_post(pf_on);\n', '\tpfx_post(pf_on);\n\tdp_mm.st = 0;\n')
+    _k = _b.index('dp_mm.st = 1;')
+    assert 'return' not in _b[_k:]
+    _s = _s[:_i] + _b + _s[_j:]
+    open(_p, 'w', encoding='utf-8', newline='\n').write(_s)

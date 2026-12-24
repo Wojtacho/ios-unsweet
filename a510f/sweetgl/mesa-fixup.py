@@ -1162,3 +1162,289 @@ edit('src/gallium/drivers/panfrost/pan_job.c', [
          sweetgl_layer_drawn(b->sweet_lazy, w, h, b->draw_count, sweet_why, sweet_why_w, sweet_why_h);
 """),
 ])
+
+# Round 161 (speed): eagl.c's bookkeeping asks ~70 GL state questions per
+# draw (glGet*, glIsEnabled); each goes through the dispatch table and
+# Mesa's hashed parameter table. These answer the common ones straight from
+# the context and pass everything else on. Every 1021st answer (all with
+# SWEETGL_QCHECK=1) is compared with Mesa's own; differences are logged.
+p = M + '/src/mesa/main/get.c'
+s = open(p, encoding='utf-8').read()
+assert 'sweet_q_int' not in s
+s += r'''
+/* ---- A510F round 161: cheap state queries for sweetgl's eagl.c ---- */
+#include <stdio.h>
+#include <stdlib.h>
+#include "arrayobj.h"
+
+void sweet_q_int(GLenum pname, GLint *v);
+GLboolean sweet_q_enabled(GLenum cap);
+void sweet_q_attribiv(GLuint index, GLenum pname, GLint *v);
+void sweet_q_attribptr(GLuint index, GLenum pname, void **v);
+void sweet_q_bool(GLenum pname, GLboolean *v);
+void sweet_q_fbatt(GLenum target, GLenum att, GLenum pname, GLint *v);
+
+static int sweet_q_left = 1, sweet_q_every;
+static unsigned sweet_q_bad, sweet_q_done;
+
+#ifdef __APPLE__
+extern void sweet_drm_log(const char *fmt, ...);
+#else
+#define sweet_drm_log(...) (fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
+#endif
+
+static bool
+sweet_q_due(void)
+{
+   if (sweet_q_every == 0) {
+      const char *e = getenv("SWEETGL_QCHECK");
+      sweet_q_every = e != NULL && e[0] == '1' ? 1 : 1021;
+   }
+   sweet_q_left = sweet_q_every;
+   if (++sweet_q_done == 1000 || sweet_q_done % 20000 == 0)
+      sweet_drm_log("sweetgl: QCHECK %u answers checked, %u wrong", sweet_q_done, sweet_q_bad);
+   return true;
+}
+
+static inline bool
+sweet_q_checking(void)
+{
+   return unlikely(--sweet_q_left <= 0) && sweet_q_due();
+}
+
+static void
+sweet_q_differ(const char *fn, unsigned a, unsigned b, int got, int want)
+{
+   if (sweet_q_bad++ < 40)
+      sweet_drm_log("sweetgl: QCHECK %s(0x%x, 0x%x) %d, Mesa says %d", fn, a, b, got, want);
+}
+
+/* how many values, 0: not one of ours */
+static inline int
+sweet_q_int1(const struct gl_context *ctx, GLenum pname, GLint *v)
+{
+   switch (pname) {
+   case GL_CURRENT_PROGRAM:
+      v[0] = ctx->Shader.ActiveProgram ? ctx->Shader.ActiveProgram->Name : 0;
+      return 1;
+   case GL_VIEWPORT:
+      v[0] = lroundf(ctx->ViewportArray[0].X);
+      v[1] = lroundf(ctx->ViewportArray[0].Y);
+      v[2] = lroundf(ctx->ViewportArray[0].Width);
+      v[3] = lroundf(ctx->ViewportArray[0].Height);
+      return 4;
+   case GL_SCISSOR_BOX:
+      v[0] = ctx->Scissor.ScissorArray[0].X;
+      v[1] = ctx->Scissor.ScissorArray[0].Y;
+      v[2] = ctx->Scissor.ScissorArray[0].Width;
+      v[3] = ctx->Scissor.ScissorArray[0].Height;
+      return 4;
+   case GL_TEXTURE_BINDING_2D:
+      v[0] = ctx->Texture.Unit[ctx->Texture.CurrentUnit].CurrentTex[TEXTURE_2D_INDEX]->Name;
+      return 1;
+   case GL_ACTIVE_TEXTURE:
+      v[0] = GL_TEXTURE0 + ctx->Texture.CurrentUnit;
+      return 1;
+   case GL_DRAW_FRAMEBUFFER_BINDING:
+      v[0] = ctx->DrawBuffer->Name;
+      return 1;
+   case GL_READ_FRAMEBUFFER_BINDING:
+      v[0] = ctx->ReadBuffer->Name;
+      return 1;
+   case GL_ELEMENT_ARRAY_BUFFER_BINDING:
+      v[0] = ctx->Array.VAO->IndexBufferObj ? ctx->Array.VAO->IndexBufferObj->Name : 0;
+      return 1;
+   case GL_ARRAY_BUFFER_BINDING:
+      v[0] = ctx->Array.ArrayBufferObj ? ctx->Array.ArrayBufferObj->Name : 0;
+      return 1;
+   case GL_BLEND_SRC_RGB:
+      v[0] = ctx->Color.Blend[0].SrcRGB;
+      return 1;
+   case GL_BLEND_DST_RGB:
+      v[0] = ctx->Color.Blend[0].DstRGB;
+      return 1;
+   case GL_BLEND_SRC_ALPHA:
+      v[0] = ctx->Color.Blend[0].SrcA;
+      return 1;
+   case GL_BLEND_DST_ALPHA:
+      v[0] = ctx->Color.Blend[0].DstA;
+      return 1;
+   case GL_BLEND_EQUATION_RGB:
+      v[0] = ctx->Color.Blend[0].EquationRGB;
+      return 1;
+   case GL_BLEND_EQUATION_ALPHA:
+      v[0] = ctx->Color.Blend[0].EquationA;
+      return 1;
+   default:
+      return 0;
+   }
+}
+
+void
+sweet_q_int(GLenum pname, GLint *v)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   int n = ctx != NULL ? sweet_q_int1(ctx, pname, v) : 0;
+   if (n == 0) {
+      _mesa_GetIntegerv(pname, v);
+      return;
+   }
+   if (sweet_q_checking()) {
+      GLint w[4] = {0};
+      _mesa_GetIntegerv(pname, w);
+      for (int i = 0; i < n; i++) {
+         if (w[i] != v[i])
+            sweet_q_differ("GetIntegerv", pname, i, v[i], w[i]);
+      }
+   }
+}
+
+GLboolean
+sweet_q_enabled(GLenum cap)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   GLboolean r;
+   if (ctx == NULL)
+      return _mesa_IsEnabled(cap);
+   switch (cap) {
+   case GL_SCISSOR_TEST:
+      r = ctx->Scissor.EnableFlags & 1;
+      break;
+   case GL_BLEND:
+      r = ctx->Color.BlendEnabled & 1;
+      break;
+   case GL_CULL_FACE:
+      r = ctx->Polygon.CullFlag;
+      break;
+   case GL_DEPTH_TEST:
+      r = ctx->Depth.Test;
+      break;
+   case GL_STENCIL_TEST:
+      r = ctx->Stencil.Enabled;
+      break;
+   case GL_DITHER:
+      r = ctx->Color.DitherFlag;
+      break;
+   case GL_POLYGON_OFFSET_FILL:
+      r = ctx->Polygon.OffsetFill;
+      break;
+   case GL_SAMPLE_ALPHA_TO_COVERAGE:
+      r = ctx->Multisample.SampleAlphaToCoverage;
+      break;
+   case GL_SAMPLE_COVERAGE:
+      r = ctx->Multisample.SampleCoverage;
+      break;
+   default:
+      return _mesa_IsEnabled(cap);
+   }
+   if (sweet_q_checking() && !!r != !!_mesa_IsEnabled(cap))
+      sweet_q_differ("IsEnabled", cap, 0, r, !r);
+   return r;
+}
+
+void
+sweet_q_attribiv(GLuint index, GLenum pname, GLint *v)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   if (ctx == NULL || index >= ctx->Const.Program[MESA_SHADER_VERTEX].MaxAttribs) {
+      _mesa_GetVertexAttribiv(index, pname, v);
+      return;
+   }
+   const struct gl_vertex_array_object *vao = ctx->Array.VAO;
+   const struct gl_array_attributes *a = &vao->VertexAttrib[VERT_ATTRIB_GENERIC(index)];
+   switch (pname) {
+   case GL_VERTEX_ATTRIB_ARRAY_ENABLED:
+      v[0] = !!(vao->Enabled & VERT_BIT_GENERIC(index));
+      break;
+   case GL_VERTEX_ATTRIB_ARRAY_SIZE:
+      v[0] = a->Format.User.Bgra ? GL_BGRA : a->Format.User.Size;
+      break;
+   case GL_VERTEX_ATTRIB_ARRAY_STRIDE:
+      v[0] = a->Stride;
+      break;
+   case GL_VERTEX_ATTRIB_ARRAY_TYPE:
+      v[0] = a->Format.User.Type;
+      break;
+   case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED:
+      v[0] = a->Format.User.Normalized;
+      break;
+   case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: {
+      const struct gl_buffer_object *b = vao->BufferBinding[a->BufferBindingIndex].BufferObj;
+      v[0] = b ? b->Name : 0;
+      break;
+   }
+   default:
+      _mesa_GetVertexAttribiv(index, pname, v);
+      return;
+   }
+   if (sweet_q_checking()) {
+      GLint w[4] = {0};
+      _mesa_GetVertexAttribiv(index, pname, w);
+      if (w[0] != v[0])
+         sweet_q_differ("GetVertexAttribiv", index, pname, v[0], w[0]);
+   }
+}
+
+void
+sweet_q_attribptr(GLuint index, GLenum pname, void **v)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   if (ctx == NULL || index >= ctx->Const.Program[MESA_SHADER_VERTEX].MaxAttribs ||
+       pname != GL_VERTEX_ATTRIB_ARRAY_POINTER) {
+      _mesa_GetVertexAttribPointerv(index, pname, v);
+      return;
+   }
+   *v = (void *)ctx->Array.VAO->VertexAttrib[VERT_ATTRIB_GENERIC(index)].Ptr;
+}
+
+void
+sweet_q_bool(GLenum pname, GLboolean *v)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   if (ctx == NULL || pname != GL_COLOR_WRITEMASK) {
+      _mesa_GetBooleanv(pname, v);
+      return;
+   }
+   for (int i = 0; i < 4; i++)
+      v[i] = GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, i);
+   if (sweet_q_checking()) {
+      GLboolean w[4] = {0};
+      _mesa_GetBooleanv(pname, w);
+      for (int i = 0; i < 4; i++) {
+         if (!!w[i] != !!v[i])
+            sweet_q_differ("GetBooleanv", pname, i, v[i], w[i]);
+      }
+   }
+}
+
+void
+sweet_q_fbatt(GLenum target, GLenum att, GLenum pname, GLint *v)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   const struct gl_framebuffer *fb = ctx == NULL ? NULL : target == GL_READ_FRAMEBUFFER ? ctx->ReadBuffer :
+      target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER ? ctx->DrawBuffer : NULL;
+   if (fb == NULL || fb->Name == 0 || att != GL_COLOR_ATTACHMENT0) {
+      _mesa_GetFramebufferAttachmentParameteriv(target, att, pname, v);
+      return;
+   }
+   const struct gl_renderbuffer_attachment *a = &fb->Attachment[BUFFER_COLOR0];
+   if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) {
+      v[0] = a->Type;
+   } else if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && a->Type == GL_TEXTURE) {
+      v[0] = a->Texture->Name;
+   } else if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && a->Type == GL_RENDERBUFFER) {
+      v[0] = a->Renderbuffer->Name;
+   } else {
+      _mesa_GetFramebufferAttachmentParameteriv(target, att, pname, v);
+      return;
+   }
+   if (sweet_q_checking()) {
+      GLint w = 0;
+      _mesa_GetFramebufferAttachmentParameteriv(target, att, pname, &w);
+      if (w != v[0])
+         sweet_q_differ("GetFramebufferAttachmentParameteriv", target, pname, v[0], w);
+   }
+}
+'''
+open(p, 'w', encoding='utf-8', newline='\n').write(s)
+print('mesa-fixup: src/mesa/main/get.c')
