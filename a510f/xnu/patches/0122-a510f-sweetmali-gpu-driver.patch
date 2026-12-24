@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -0,0 +1,2905 @@
+@@ -0,0 +1,3102 @@
 +/*
 + * SweetMali: kernel driver for the A510F's Mali-T720 MP2 (Exynos 7580),
 + * shaped after Linux panfrost (drivers/gpu/drm/panfrost) so that Mesa's
@@ -181,6 +181,12 @@ index 0000000..1111111
 +	 */
 +	uint32_t big, big_bin[6];
 +	uint64_t big_us;
++	/*
++	 * Round 159: frames that moved, as the panel got them: presents 1..120 ms
++	 * apart with >= 5 ms of GPU work. Gap bins <= 25 ms, < 42, < 58, longer.
++	 */
++	uint32_t mo, mo_bin[4];
++	uint64_t mo_us;
 +} g_ph;
 +/*
 + * Round 116: where the memory of a failing job came from. Every bo handed out
@@ -750,6 +756,28 @@ index 0000000..1111111
 + * display-sized imported surfaces.
 + */
 +extern "C" bool sweet_fb_surface_busy(uint32_t id, uint64_t seq);     /* SweetFramebuffer.cpp */
++extern "C" void sweet_fb_pend_ready(uint64_t ticket, uint64_t seq);     /* the same */
++/*
++ * Round 159: frame tickets. CoreAnimation's display thread no longer waits at
++ * a frame's end until sweetgl's worker has queued the frame's GPU jobs: it
++ * swaps and builds the next frame meanwhile. A swap can then come before its
++ * frame's jobs, so "the newest job" says nothing about it. sweetgl numbers its
++ * flushes, and trap 4 tells that one was issued (display thread, before the
++ * swap) and that its jobs are all queued (worker). A swap that finds the
++ * newest ticket still open keeps its number; the present waits for that
++ * ticket, then for its jobs. One client at a time (backboardd); the numbers
++ * here are base + the client's own, so they never go back. Under g_qlock.
++ */
++#define MALI_TICKETS            64
++#define MALI_TICKET_MS          5000    /* a present waits this long at most (the worker compiles shaders) */
++static struct {
++	const void *owner;              /* its user client; only compared */
++	task_t      task;
++	uint64_t    base, issued, submitted;
++	uint64_t    seq[MALI_TICKETS];  /* [ticket % 64]: the newest job when its jobs were queued */
++	uint32_t    waits, timeouts;    /* presents that came before their frame's jobs, this phase */
++	uint64_t    wait_us;
++} g_tk;
 +static IOLock *g_guard_lock;
 +static uint32_t g_guard_gen;
 +static uint32_t g_guard_n, g_guard_timeouts;
@@ -950,7 +978,14 @@ index 0000000..1111111
 +		IOLog("SWEET MALI phase %u swipe frames: %u, %llu.%llu fps (avg gap %llu ms) | gaps <=17 ms %u, <=34 %u, <=50 %u, <=67 %u, <=100 %u, <=120 %u\n",
 +		    g_ph.n, g_ph.big, fps10 / 10, fps10 % 10, g_ph.big ? g_ph.big_us / 1000 / g_ph.big : 0,
 +		    g_ph.big_bin[0], g_ph.big_bin[1], g_ph.big_bin[2], g_ph.big_bin[3], g_ph.big_bin[4], g_ph.big_bin[5]);
++		fps10 = g_ph.mo_us ? (uint64_t)g_ph.mo * 10000000ull / g_ph.mo_us : 0;
++		IOLog("SWEET MALI phase %u motion: %u frames, %llu.%llu fps on the panel | gaps <=25 ms %u, <42 %u, <58 %u, longer %u | "
++		    "presents before their jobs %u (%llu ms, %u timeouts)\n",
++		    g_ph.n, g_ph.mo, fps10 / 10, fps10 % 10, g_ph.mo_bin[0], g_ph.mo_bin[1], g_ph.mo_bin[2], g_ph.mo_bin[3],
++		    g_tk.waits, g_tk.wait_us / 1000, g_tk.timeouts);
 +	}
++	g_tk.waits = g_tk.timeouts = 0;
++	g_tk.wait_us = 0;
 +	uint32_t n = g_ph.n + 1;
 +	bzero(&g_ph, sizeof(g_ph));
 +	g_ph.n = n;
@@ -1327,6 +1362,132 @@ index 0000000..1111111
 +	return seq;
 +}
 +
++/* ---- round 159: frame tickets (g_tk) ---- */
++
++/* g_qlock held: the jobs of every ticket up to k are queued */
++static void
++mali_ticket_reach(uint64_t k)
++{
++	if (k <= g_tk.submitted) {
++		return;
++	}
++	if (k - g_tk.submitted > MALI_TICKETS) {
++		g_tk.submitted = k - MALI_TICKETS;
++	}
++	while (g_tk.submitted < k) {
++		g_tk.submitted++;
++		g_tk.seq[g_tk.submitted % MALI_TICKETS] = g_q_submitted;
++	}
++	IOLockWakeup(g_qlock, &g_tk.submitted, false);
++}
++
++/* ticket n of client: issued (stage 0), or its jobs are all queued (1); 2 asks whether there are tickets */
++static bool
++mali_ticket(const void *client, task_t task, uint64_t n, uint32_t stage)
++{
++	if (!g_q_on || stage > 2 || n > UINT32_MAX) {
++		return false;
++	}
++	if (stage == 2) {
++		return true;
++	}
++	IOLockLock(g_qlock);
++	if (g_tk.owner != client) {
++		mali_ticket_reach(g_tk.issued);         /* nobody submits the old owner's any more */
++		g_tk.owner = client;
++		g_tk.task = task;
++		g_tk.base = g_tk.issued;
++	}
++	uint64_t k = g_tk.base + n, seq = g_q_submitted;
++	if (k > g_tk.issued) {
++		g_tk.issued = k;
++	}
++	if (stage == 1) {
++		mali_ticket_reach(k);
++	}
++	IOLockUnlock(g_qlock);
++	if (stage == 1) {
++		sweet_fb_pend_ready(k, seq);
++	}
++	return true;
++}
++
++/* the client goes away (or died): a present may be waiting for its frame */
++static void
++mali_ticket_close(const void *client)
++{
++	if (g_qlock == NULL) {
++		return;
++	}
++	IOLockLock(g_qlock);
++	if (g_tk.owner == client) {
++		mali_ticket_reach(g_tk.issued);
++		g_tk.owner = NULL;
++		g_tk.task = NULL;
++	}
++	IOLockUnlock(g_qlock);
++}
++
++extern "C" uint64_t sweet_mali_swap_ticket(uint64_t *seq);
++extern "C" bool sweet_mali_ticket_seq(uint64_t ticket, uint64_t *seq);
++extern "C" uint64_t sweet_mali_ticket_wait(uint64_t ticket);
++
++/* a swap: the ticket whose jobs are still to come, or 0 and the newest job (then all of the frame is queued) */
++extern "C" uint64_t
++sweet_mali_swap_ticket(uint64_t *seq)
++{
++	uint64_t k = 0;
++	*seq = 0;
++	if (!g_q_on) {
++		return 0;
++	}
++	IOLockLock(g_qlock);
++	if (g_tk.owner != NULL && g_tk.task == current_task() && g_tk.submitted < g_tk.issued) {
++		k = g_tk.issued;
++	} else {
++		*seq = g_q_submitted;
++	}
++	IOLockUnlock(g_qlock);
++	return k;
++}
++
++/* false while the ticket's jobs are not all queued; else the last of them (or a later job) */
++extern "C" bool
++sweet_mali_ticket_seq(uint64_t ticket, uint64_t *seq)
++{
++	IOLockLock(g_qlock);
++	bool ok = g_tk.submitted >= ticket;
++	*seq = !ok ? 0 : g_tk.submitted - ticket < MALI_TICKETS ? g_tk.seq[ticket % MALI_TICKETS] : g_q_submitted;
++	IOLockUnlock(g_qlock);
++	return ok;
++}
++
++/* the same, waiting for them */
++extern "C" uint64_t
++sweet_mali_ticket_wait(uint64_t ticket)
++{
++	uint64_t t0 = mach_absolute_time(), deadline = 0, seq = 0, ns = 0;
++	bool waited = false;
++	clock_interval_to_deadline(MALI_TICKET_MS, kMillisecondScale, &deadline);
++	IOLockLock(g_qlock);
++	while (g_tk.submitted < ticket) {
++		waited = true;
++		if (IOLockSleepDeadline(g_qlock, &g_tk.submitted, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
++		    g_tk.submitted < ticket) {
++			g_tk.timeouts++;
++			break;
++		}
++	}
++	seq = g_tk.submitted >= ticket && g_tk.submitted - ticket < MALI_TICKETS ? g_tk.seq[ticket % MALI_TICKETS] : g_q_submitted;
++	if (waited) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		g_tk.waits++;
++		g_tk.wait_us += ns / 1000;
++	}
++	IOLockUnlock(g_qlock);
++	return seq;
++}
++
 +/* Every queued job done (before GPU memory goes away, or a synchronous submit). */
 +static void
 +mali_queue_idle(void)
@@ -1435,6 +1596,12 @@ index 0000000..1111111
 +		g_ph.big++;
 +		g_ph.big_us += gap / 1000;
 +		g_ph.big_bin[ms <= 17 ? 0 : ms <= 34 ? 1 : ms <= 50 ? 2 : ms <= 67 ? 3 : ms <= 100 ? 4 : 5]++;
++	}
++	if (gap > 0 && gap <= 120ull * 1000000 && v[FR_GPU] >= 5000) {         /* round 159 */
++		uint64_t us = gap / 1000;
++		g_ph.mo++;
++		g_ph.mo_us += us;
++		g_ph.mo_bin[us <= 25000 ? 0 : us < 42000 ? 1 : us < 58000 ? 2 : 3]++;
 +	}
 +	if (gap < 60ull * 1000000 || gap > 250ull * 1000000 || g_slow_lock == NULL) {
 +		return;                                 /* fast, or idle (not a frame of an animation) */
@@ -2001,6 +2168,7 @@ index 0000000..1111111
 +	IOReturn trapWait(void *seq, void *block, void *, void *, void *, void *);
 +	IOReturn trapFree(void *handle, void *, void *, void *, void *, void *);
 +	IOReturn trapHello(void *, void *, void *, void *, void *, void *);
++	IOReturn trapFrame(void *ticket, void *stage, void *, void *, void *, void *);
 +};
 +
 +OSDefineMetaClassAndStructors(SweetMaliUserClient, IOUserClient);
@@ -2154,6 +2322,7 @@ index 0000000..1111111
 +IOReturn
 +SweetMaliUserClient::clientClose(void)
 +{
++	mali_ticket_close(this);        /* round 159 */
 +	if (fBOs != NULL) {
 +		fBOs->flushCollection();
 +	}
@@ -2382,6 +2551,7 @@ index 0000000..1111111
 +	{ NULL, (IOTrap) & SweetMaliUserClient::trapWait },
 +	{ NULL, (IOTrap) & SweetMaliUserClient::trapFree },
 +	{ NULL, (IOTrap) & SweetMaliUserClient::trapHello },
++	{ NULL, (IOTrap) & SweetMaliUserClient::trapFrame },
 +};
 +
 +IOExternalTrap *
@@ -2446,6 +2616,13 @@ index 0000000..1111111
 +SweetMaliUserClient::trapHello(void *, void *, void *, void *, void *, void *)
 +{
 +	return g_shared != NULL ? kIOReturnSuccess : kIOReturnUnsupported;
++}
++
++/* trap 4: (ticket, stage), round 159: see mali_ticket */
++IOReturn
++SweetMaliUserClient::trapFrame(void *ticket, void *stage, void *, void *, void *, void *)
++{
++	return mali_ticket(this, fTask, (uint64_t)ticket, (uint32_t)(uintptr_t)stage) ? kIOReturnSuccess : kIOReturnUnsupported;
 +}
 +
 +/* type 0: the read-only MaliShared page (job queue sequence numbers) */
@@ -2901,6 +3078,26 @@ index 0000000..1111111
 +extern "C" void
 +sweet_mali_wait_seq(uint64_t)
 +{
++}
++extern "C" uint64_t sweet_mali_swap_ticket(uint64_t *seq);
++extern "C" bool sweet_mali_ticket_seq(uint64_t ticket, uint64_t *seq);
++extern "C" uint64_t sweet_mali_ticket_wait(uint64_t ticket);
++extern "C" uint64_t
++sweet_mali_swap_ticket(uint64_t *seq)
++{
++	*seq = 0;
++	return 0;
++}
++extern "C" bool
++sweet_mali_ticket_seq(uint64_t, uint64_t *seq)
++{
++	*seq = 0;
++	return true;
++}
++extern "C" uint64_t
++sweet_mali_ticket_wait(uint64_t)
++{
++	return 0;
 +}
 +extern "C" void sweet_mali_guard_wake(void);
 +extern "C" void

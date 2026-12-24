@@ -1,8 +1,8 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 0f8e61a..cf00b06 100644
+index 0f8e61a..86bb4ea 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -82,6 +82,42 @@ enum {
+@@ -82,6 +82,46 @@ enum {
  #define SWEET_FB_LOGICAL_W              1242
  #define SWEET_FB_LOGICAL_H              2208
  #define SWEET_FB_FORMAT_BGRA            0x42475241
@@ -41,11 +41,15 @@ index 0f8e61a..cf00b06 100644
 +extern "C" void sweet_mali_bo_stats(uint64_t *bytes, uint32_t *count);     /* SweetMali.cpp */
 +extern "C" uint64_t sweet_mali_seq(void);                                   /* SweetMali.cpp */
 +extern "C" void sweet_mali_wait_seq(uint64_t seq);
++/* round 159: 0 and the newest job, or the ticket of a frame whose jobs are still to come */
++extern "C" uint64_t sweet_mali_swap_ticket(uint64_t *seq);
++extern "C" bool sweet_mali_ticket_seq(uint64_t ticket, uint64_t *seq);
++extern "C" uint64_t sweet_mali_ticket_wait(uint64_t ticket);
 +extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
-@@ -124,13 +160,56 @@ public:
+@@ -124,13 +164,57 @@ public:
  	bool          fDirty;
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -98,12 +102,13 @@ index 0f8e61a..cf00b06 100644
  	void removeClient(IOMobileFramebufferUserClient *client);
  	void swap(const uint8_t *rec);
 -	void present(const uint8_t *rec);
-+	void present(const uint8_t *rec, uint64_t seq = 0);
++	void present(const uint8_t *rec, uint64_t seq = 0, uint64_t ticket = 0);
 +	uint64_t      fPendingSeq;    /* GPU job number at the pending swap */
++	uint64_t      fPendingTicket; /* round 159: or, not 0: its frame ticket */
  	void presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx, int32_t sy,
  	    int32_t dx, int32_t dy, int32_t w, int32_t h);
  };
-@@ -174,6 +253,360 @@ public:
+@@ -174,6 +258,388 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
@@ -142,20 +147,40 @@ index 0f8e61a..cf00b06 100644
 + * the GPU job number of their swap. SweetMali's worker asks before a
 + * fragment job that uses one: a job queued after that swap draws the NEXT
 + * frame into the surface and waits until the copy is done.
++ * Round 159: a swap that came before its frame's jobs has a ticket and seq 0;
++ * the seq follows when the ticket is submitted (sweet_fb_pend_ready).
 + */
 +#define SWEET_FB_PEND 4
-+static struct { uint32_t id; uint64_t seq; } sweet_fb_pend[SWEET_FB_PEND];
++static struct { uint32_t id; uint64_t seq, ticket; } sweet_fb_pend[SWEET_FB_PEND];
 +static IOSimpleLock *sweet_fb_pend_lock;
 +extern "C" void sweet_mali_guard_wake(void);                                /* SweetMali.cpp */
 +static uint32_t get32(const uint8_t *p, uint32_t off);
 +
-+static void
-+sweet_fb_pend_mark(const uint8_t *rec, uint64_t seq)
++/* the jobs of ticket (and of older ones) are queued, the last one is seq */
++extern "C" void sweet_fb_pend_ready(uint64_t ticket, uint64_t seq);
++extern "C" void
++sweet_fb_pend_ready(uint64_t ticket, uint64_t seq)
 +{
-+	if (sweet_fb_pend_lock == NULL || seq == 0) {
++	if (sweet_fb_pend_lock == NULL) {
++		return;
++	}
++	IOSimpleLockLock(sweet_fb_pend_lock);
++	for (int k = 0; k < SWEET_FB_PEND; k++) {
++		if (sweet_fb_pend[k].id != 0 && sweet_fb_pend[k].seq == 0 && sweet_fb_pend[k].ticket <= ticket) {
++			sweet_fb_pend[k].seq = seq;
++		}
++	}
++	IOSimpleLockUnlock(sweet_fb_pend_lock);
++}
++
++static void
++sweet_fb_pend_mark(const uint8_t *rec, uint64_t seq, uint64_t ticket)
++{
++	if (sweet_fb_pend_lock == NULL || (seq == 0 && ticket == 0)) {
 +		return;
 +	}
 +	uint32_t mask = get32(rec, 0x104);
++	bool again = false;
 +	IOSimpleLockLock(sweet_fb_pend_lock);
 +	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
 +		uint32_t id = get32(rec, 0x54 + 4 * l);
@@ -170,17 +195,22 @@ index 0f8e61a..cf00b06 100644
 +			slot = sweet_fb_pend[k].id == 0 ? k : -1;
 +		}
 +		if (slot >= 0) {
++			again |= sweet_fb_pend[slot].id == id;
 +			sweet_fb_pend[slot].id = id;
-+			sweet_fb_pend[slot].seq = seq > sweet_fb_pend[slot].seq ? seq : sweet_fb_pend[slot].seq;
++			sweet_fb_pend[slot].seq = ticket != 0 || seq > sweet_fb_pend[slot].seq ? seq : sweet_fb_pend[slot].seq;
++			sweet_fb_pend[slot].ticket = ticket;
 +		}
 +	}
 +	IOSimpleLockUnlock(sweet_fb_pend_lock);
++	if (again) {
++		sweet_mali_guard_wake();        /* its frame was dropped: whoever waits for it looks again */
++	}
 +}
 +
 +static void
-+sweet_fb_pend_clear(const uint8_t *rec, uint64_t seq)
++sweet_fb_pend_clear(const uint8_t *rec, uint64_t seq, uint64_t ticket)
 +{
-+	if (sweet_fb_pend_lock == NULL || seq == 0) {
++	if (sweet_fb_pend_lock == NULL || (seq == 0 && ticket == 0)) {
 +		return;
 +	}
 +	uint32_t mask = get32(rec, 0x104);
@@ -189,9 +219,11 @@ index 0f8e61a..cf00b06 100644
 +	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
 +		uint32_t id = get32(rec, 0x54 + 4 * l);
 +		for (int k = 0; k < SWEET_FB_PEND && (mask & (1u << l)) && id != 0; k++) {
-+			if (sweet_fb_pend[k].id == id && sweet_fb_pend[k].seq <= seq) {
++			if (sweet_fb_pend[k].id == id && (ticket != 0 && sweet_fb_pend[k].ticket != 0 ?
++			    sweet_fb_pend[k].ticket <= ticket : sweet_fb_pend[k].seq != 0 && sweet_fb_pend[k].seq <= seq)) {
 +				sweet_fb_pend[k].id = 0;
 +				sweet_fb_pend[k].seq = 0;
++				sweet_fb_pend[k].ticket = 0;
 +				any = true;
 +			}
 +		}
@@ -214,6 +246,7 @@ index 0f8e61a..cf00b06 100644
 +		any |= sweet_fb_pend[k].id != 0;
 +		sweet_fb_pend[k].id = 0;
 +		sweet_fb_pend[k].seq = 0;
++		sweet_fb_pend[k].ticket = 0;
 +	}
 +	IOSimpleLockUnlock(sweet_fb_pend_lock);
 +	if (any) {
@@ -464,7 +497,7 @@ index 0f8e61a..cf00b06 100644
  bool
  AppleCLCD::start(IOService *provider)
  {
-@@ -244,8 +677,53 @@ AppleCLCD::start(IOService *provider)
+@@ -244,8 +710,53 @@ AppleCLCD::start(IOService *provider)
  	uint32_t hz = 10;
  	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
  	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
@@ -518,7 +551,7 @@ index 0f8e61a..cf00b06 100644
  	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
  	setProperty("external", false);
  	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
-@@ -272,6 +750,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -272,6 +783,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  	AppleCLCD *fb = (AppleCLCD *)owner;
  	uint64_t now = mach_absolute_time();
  	uint64_t count = ++fb->fVsyncCount;
@@ -526,7 +559,7 @@ index 0f8e61a..cf00b06 100644
  	uint64_t values[6] = {
  		(uint32_t)count, (uint32_t)(count >> 32),
  		(uint32_t)now, (uint32_t)(now >> 32),
-@@ -285,6 +764,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -285,6 +797,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -555,7 +588,7 @@ index 0f8e61a..cf00b06 100644
  		/* Fade out: halve every channel each vsync, then black, then idle. */
  		uint32_t step = fb->fFadeStep;
  		if (step <= 6) {
-@@ -293,7 +794,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -293,7 +827,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		IOLockUnlock(fb->fLock);
  		if (step <= 6) {
  			for (uint32_t y = 0; y < fb->fHeight; y++) {
@@ -564,7 +597,7 @@ index 0f8e61a..cf00b06 100644
  				for (uint32_t x = 0; x < fb->fWidth; x++) {
  					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
  				}
-@@ -302,21 +803,114 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -302,21 +836,115 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
  		return;
  	}
@@ -596,13 +629,13 @@ index 0f8e61a..cf00b06 100644
 +	 */
 +	bool flush = fb->fDirty && !fb->fPresentBusy && fb->fPresentTimer != NULL &&
 +	    now - fb->fLastPresent >= fb->fMinGap;
-+	if (flush) {
+ 	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
 +		fb->fLastPresent = now;
 +		fb->fPresentBusy = true;
 +	}
 +	IOLockUnlock(fb->fLock);
- 	if (flush) {
--		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++	if (flush) {
 +		fb->fPresentTimer->setTimeoutUS(1);
 +	}
 +	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
@@ -648,18 +681,19 @@ index 0f8e61a..cf00b06 100644
 +	}
 +	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
 +	for (;;) {
-+		uint64_t seq = 0;
++		uint64_t seq = 0, ticket = 0;
 +		IOLockLock(fb->fLock);
  		if (rec != NULL) {
  			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
 +			seq = fb->fPendingSeq;
++			ticket = fb->fPendingTicket;
  			fb->fDirty = false;
  		}
 +		fb->fQueued = false;
 +		IOLockWakeup(fb->fLock, &fb->fPresentBusy, false);      /* a swap waiting for the queue slot */
 +		IOLockUnlock(fb->fLock);
 +		if (rec != NULL) {
-+			fb->present(rec, seq);
++			fb->present(rec, seq, ticket);
 +		} else {
 +			sweet_fb_pend_clear_all();
 +		}
@@ -685,7 +719,7 @@ index 0f8e61a..cf00b06 100644
  }
  
  void
-@@ -347,6 +941,8 @@ get32(const uint8_t *p, uint32_t off)
+@@ -347,6 +975,8 @@ get32(const uint8_t *p, uint32_t off)
  }
  
  static uint32_t sweet_fb_swaps_logged;
@@ -694,7 +728,7 @@ index 0f8e61a..cf00b06 100644
  
  /*
   * A510F: layer pixel formats. Every 4-byte format used to be copied as if it
-@@ -412,24 +1008,165 @@ static uint64_t sweet_fb_swap_count;
+@@ -412,24 +1042,170 @@ static uint64_t sweet_fb_swap_count;
  void
  AppleCLCD::swap(const uint8_t *rec)
  {
@@ -704,7 +738,8 @@ index 0f8e61a..cf00b06 100644
 +	 * otherwise leave it for the vsync timer.
 +	 */
 +	uint64_t now = mach_absolute_time();
-+	uint64_t seq = sweet_mali_seq();                /* this frame's GPU jobs are all queued */
++	uint64_t seq = 0;
++	uint64_t ticket = sweet_mali_swap_ticket(&seq); /* round 159: 0: this frame's GPU jobs are all queued */
  	IOLockLock(fLock);
 +	if (!fWakeSkip && !fPowerOff && sweet_fb_async && fPresentTimer != NULL && now - fLastPresent >= fMinGap) {
 +		/* round 120: wait only while a present runs AND another frame already waits behind it */
@@ -718,6 +753,7 @@ index 0f8e61a..cf00b06 100644
 -	fDirty = true;
 -	IOLockUnlock(fLock);
 +	fPendingSeq = seq;
++	fPendingTicket = ticket;
 +	if (fWakeSkip || now - fWakeAt < fWakeWait * 4) {
 +		static uint32_t wake_logged;
 +		if (wake_logged < 200) {
@@ -748,13 +784,13 @@ index 0f8e61a..cf00b06 100644
 +		 * next into the other; only the next swap waits for this copy
 +		 * (before CA can draw into this surface again).
 +		 */
-+		sweet_fb_pend_mark(rec, seq);
-+		bool start = !fPresentBusy;
-+		if (start) {
-+			fPresentBusy = true;
-+		} else {
-+			fQueued = true;         /* presentFired takes it when the running present ends */
++		sweet_fb_pend_mark(rec, seq, ticket);
++		if (ticket != 0 && sweet_mali_ticket_seq(ticket, &seq)) {
++			sweet_fb_pend_ready(ticket, seq);       /* submitted before the mark was there */
 +		}
++		bool start = !fPresentBusy;
++		fPresentBusy = true;
++		fQueued = true;         /* until presentFired takes it: at once, or when the running present ends */
 +		fDirty = true;
 +		fLastPresent = mach_absolute_time();
 +		IOLockUnlock(fLock);
@@ -770,7 +806,7 @@ index 0f8e61a..cf00b06 100644
 +		IOLockUnlock(fLock);
 +	}
 +	if (due) {
-+		present(rec, seq);
++		present(rec, seq, ticket);
 +	}
  	if ((++sweet_fb_swap_count % 1000) == 0) {
  		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
@@ -786,8 +822,7 @@ index 0f8e61a..cf00b06 100644
 +	__asm__ volatile ("dsb sy" : : : "memory");
 +}
 +
- void
--AppleCLCD::present(const uint8_t *rec)
++void
 +AppleCLCD::flipTo(uint32_t idx)
 +{
 +	volatile uint32_t *shadow = (volatile uint32_t *)(fDecon + A510F_DECON_SHADOWCON);
@@ -822,10 +857,14 @@ index 0f8e61a..cf00b06 100644
 +	return false;
 +}
 +
-+void
-+AppleCLCD::present(const uint8_t *rec, uint64_t seq)
+ void
+-AppleCLCD::present(const uint8_t *rec)
++AppleCLCD::present(const uint8_t *rec, uint64_t seq, uint64_t ticket)
  {
  	uint32_t mask = get32(rec, 0x104);
++	if (ticket != 0) {
++		seq = sweet_mali_ticket_wait(ticket);   /* round 159: until this frame's jobs are queued */
++	}
 +	/* the jobs of this frame (queued before its swap), or every job so far */
 +	sweet_mali_wait_seq(seq != 0 && !sweet_fb_allwait ? seq : sweet_mali_seq());
 +	uint64_t t0 = mach_absolute_time();
@@ -863,7 +902,7 @@ index 0f8e61a..cf00b06 100644
  		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
  			/* Not PE_initialize_console(kPEDisableScreen): its console switch
  			 * writes the read-only-late cons_ops_index and panics. */
-@@ -448,8 +1185,35 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -448,8 +1224,35 @@ AppleCLCD::present(const uint8_t *rec)
  		if (!(mask & (1u << layer)) || id == 0) {
  			continue;
  		}
@@ -901,7 +940,7 @@ index 0f8e61a..cf00b06 100644
  			sweet_fb_swaps_logged++;
  			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
  			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
-@@ -460,7 +1224,16 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -460,7 +1263,16 @@ AppleCLCD::present(const uint8_t *rec)
  			OSSafeReleaseNULL(s);
  			continue;
  		}
@@ -919,7 +958,7 @@ index 0f8e61a..cf00b06 100644
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  		sweet_fb_note_format(s->pixelFormat, bpe, s->width, s->height);
  		if (w <= 0 || h <= 0) {
-@@ -473,8 +1246,38 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -473,8 +1285,38 @@ AppleCLCD::present(const uint8_t *rec)
  		if (dx < 0 || dy < 0) {
  			dx = dy = 0;
  		}
@@ -958,7 +997,7 @@ index 0f8e61a..cf00b06 100644
  			s->release();
  			continue;
  		}
-@@ -511,13 +1314,42 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -511,13 +1353,42 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  		if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
@@ -971,7 +1010,7 @@ index 0f8e61a..cf00b06 100644
 +		OSSafeReleaseNULL(rmap);
  		s->release();
  	}
-+	sweet_fb_pend_clear(rec, seq);  /* round 120: copied; the GPU may draw into these surfaces again */
++	sweet_fb_pend_clear(rec, seq, ticket);  /* round 120: copied; the GPU may draw into these surfaces again */
 +	if (fFlip && fDraw != fBufVA[fShown]) {
 +		flipTo(fShown ^ 1);
 +	}
@@ -1002,7 +1041,7 @@ index 0f8e61a..cf00b06 100644
  }
  
  /*
-@@ -547,7 +1379,7 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
+@@ -547,7 +1418,7 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
  	if (!fFitCleared) {
  		/* Black pillarbox (the console text was there). */
  		for (uint32_t y = 0; y < fHeight; y++) {
@@ -1011,7 +1050,7 @@ index 0f8e61a..cf00b06 100644
  		}
  		fFitCleared = true;
  	}
-@@ -570,19 +1402,53 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
+@@ -570,19 +1441,53 @@ AppleCLCD::presentFit(SweetSurface *s, uintptr_t src, uint32_t bpe, int32_t sx,
  	const uint8_t *base = (const uint8_t *)(src + s->offset);
  	const uint32_t fmt = s->pixelFormat;
  	const bool convert = fmt == SWEET_FMT_L10R || fmt == SWEET_FMT_W30R;
@@ -1067,7 +1106,7 @@ index 0f8e61a..cf00b06 100644
  	}
  }
  
-@@ -737,7 +1603,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -737,7 +1642,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			if (off != fFB->fPowerOff) {
  				fFB->fPowerOff = off;
  				fFB->fFadeStep = 0;

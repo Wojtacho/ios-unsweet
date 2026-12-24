@@ -9958,3 +9958,191 @@ sweetgl_layer_drawn(int lazy, unsigned w, unsigned h, unsigned draws, const char
 		pg.taken = pg.waited = 0;
 		sweet_drm_log("sweetgl: LZ layers: %u entries back"""),
 ])
+
+# Round 159 (speed).
+# 1. texImageIOSurface waited for the worker, only for its YES: 3-5 a second
+#    while swiping. A kind of surface that worked before is queued now, with
+#    the surface retained; if it ever fails, the log says so.
+# 2. The home screen's masked wallpaper layer (1194x1164) waits in Mesa and is
+#    never drawn when nobody reads it (rounds 137/144). But CoreAnimation
+#    reuses its texture for the blur's source right after, with a clear of
+#    only that part, and lz_clear gave the layer up: it was drawn whole
+#    (7.6-8.2 ms, in ~30 % of the App Library's and ~45 % of the home screen's
+#    swipe frames, "LAY" lines of round 158). Now, as for a small draw
+#    (lz_draw): the waiting batch is dropped and only the clear's box is
+#    right; the rest comes from the layer's copy if anybody asks for it.
+#    SWEETGL_LZPART=0: as before.
+# 3. Round 158's native framebuffer fetch for sgl_vcm made the screen's passes
+#    ~3 ms a frame slower in the App Library (GPU 39.5 against 36 ms): the
+#    emulation again. SWEETGL_VCM=1: native.
+edit('eagl.c', [
+    # 1
+    ("""static id
+m_init(id self, SEL cmd, NSUInteger api, id props)
+{""", """bool sgw_ahead(void);
+void sgw_post(void (*fn)(uint64_t), uint64_t a);
+
+static void
+gw_surface_late(uint64_t p)
+{
+	struct gw_surf *a = (struct gw_surf *)(uintptr_t)p;
+	gw_surface(a);
+	if (!a->ok) {
+		static unsigned told;
+		if (told++ < 20) {
+			sweet_drm_log("sweetgl: %s queued, but surface %u (fmt %#x/%#x) failed", a->why, IOSurfaceGetID(a->s), a->format,
+			    a->type);
+		}
+	}
+	CFRelease(a->s);
+	free(a);
+}
+
+/* queue a's work if this kind of surface has worked before (then the answer is YES); or run it and note the kind */
+static bool
+gw_surface_go(struct gw_surf *a)
+{
+	static struct { uint32_t fourcc, bpe, planes, plane; GLenum target, format, type; } ok[24];
+	static int n;
+	static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+	if (a->s == NULL || a->attach || !sgw_ahead()) {
+		sgw_call(gw_surface, a);
+		return a->ok;
+	}
+	uint32_t fourcc = IOSurfaceGetPixelFormat(a->s), planes = (uint32_t)IOSurfaceGetPlaneCount(a->s);
+	uint32_t bpe = (uint32_t)IOSurfaceGetBytesPerElementOfPlane(a->s, a->plane);
+	bool known = false;
+	pthread_mutex_lock(&m);
+	for (int i = 0; i < n && !known; i++) {
+		known = ok[i].fourcc == fourcc && ok[i].bpe == bpe && ok[i].planes == planes && ok[i].plane == a->plane &&
+		    ok[i].target == a->target && ok[i].format == a->format && ok[i].type == a->type;
+	}
+	pthread_mutex_unlock(&m);
+	struct gw_surf *q = known ? malloc(sizeof(*q)) : NULL;
+	if (q != NULL) {
+		*q = *a;
+		CFRetain(q->s);
+		sgw_post(gw_surface_late, (uint64_t)(uintptr_t)q);
+		return true;
+	}
+	sgw_call(gw_surface, a);
+	if (a->ok && !known) {
+		pthread_mutex_lock(&m);
+		if (n < 24) {
+			ok[n].fourcc = fourcc;
+			ok[n].bpe = bpe;
+			ok[n].planes = planes;
+			ok[n].plane = a->plane;
+			ok[n].target = a->target;
+			ok[n].format = a->format;
+			ok[n++].type = a->type;
+		}
+		pthread_mutex_unlock(&m);
+	}
+	return a->ok;
+}
+
+static id
+m_init(id self, SEL cmd, NSUInteger api, id props)
+{"""),
+    ("""	struct gw_surf a = {c, s, (GLenum)target, (GLenum)format, (GLenum)type, plane, "texImageIOSurface", false, false};
+	sgw_call(gw_surface, &a);
+	return a.ok;
+""", """	struct gw_surf a = {c, s, (GLenum)target, (GLenum)format, (GLenum)type, plane, "texImageIOSurface", false, false};
+	return gw_surface_go(&a);
+"""),
+    # 2
+    ("""/* the bound draw framebuffer gets a clear (sc_on: inside sc): true when it is held here */
+static bool
+lz_clear(""", """/* round 159: clears of a part; whole: of so much that all was put back first */
+static struct { int on; unsigned n, killed, whole, refused; GLint last[4]; } lz_pt = {.on = -1};
+
+/* e's target gets a clear of all channels inside sc: true when e's box holds it now, the rest stays as e says */
+static bool
+lz_clear_part(struct lz *e, const GLint sc[4])
+{
+	if (lz_pt.on < 0) {
+		const char *v = getenv("SWEETGL_LZPART");
+		lz_pt.on = !(v != NULL && v[0] == '0');
+	}
+	int cx0 = sc[0] < 0 ? 0 : sc[0], cy0 = sc[1] < 0 ? 0 : sc[1];
+	int cx1 = sc[0] + sc[2] > e->w ? e->w : sc[0] + sc[2], cy1 = sc[1] + sc[3] > e->h ? e->h : sc[1] + sc[3];
+	if (!lz_pt.on || cx1 <= cx0 || cy1 <= cy0 || e->base == 2 || (e->st == 1 && e->base != 0)) {
+		return false;
+	}
+	lz_pt.n++;
+	memcpy(lz_pt.last, sc, sizeof(lz_pt.last));
+	/* whole 16x16 tiles, as lz_draw */
+	int x0 = cx0 & ~15, y0 = cy0 & ~15, x1 = (cx1 + 15) & ~15, y1 = (cy1 + 15) & ~15;
+	x1 = x1 > e->w ? e->w : x1;
+	y1 = y1 > e->h ? e->h : y1;
+	if (e->st == 1) {
+		if (!pfx_m.valid || pfx_m.h64 != e->h64 || !sweet_kill_writer(e->tex, 1)) {
+			lz_pt.refused++;
+			return false;           /* its batch has everything */
+		}
+		lz_pt.killed++;
+		lz_ms.layers++;
+		e->st = 2;
+		e->key = 0;
+		e->x0 = e->y0 = e->x1 = e->y1 = 0;
+	}
+	if (e->x1 <= e->x0) {
+		if ((long)(x1 - x0) * (y1 - y0) * 4 <= (long)e->w * e->h * 3) {
+			/* the clear itself covers its box but for the edge tiles */
+			lz_fill(e, x0, y0, x1, cy0);
+			lz_fill(e, x0, cy1, x1, y1);
+			lz_fill(e, x0, cy0, cx0, cy1);
+			lz_fill(e, cx1, cy0, x1, cy1);
+			e->x0 = x0;
+			e->y0 = y0;
+			e->x1 = x1;
+			e->y1 = y1;
+			return true;
+		}
+	} else if (x0 >= e->x0 && y0 >= e->y0 && x1 <= e->x1 && y1 <= e->y1) {
+		return true;                    /* it was right there already */
+	} else {
+		int ux0 = e->x0 < x0 ? e->x0 : x0, uy0 = e->y0 < y0 ? e->y0 : y0;
+		int ux1 = e->x1 > x1 ? e->x1 : x1, uy1 = e->y1 > y1 ? e->y1 : y1;
+		if ((long)(ux1 - ux0) * (uy1 - uy0) * 2 <= (long)e->w * e->h) {
+			lz_grow(e, x0, y0, x1, y1);
+			return true;
+		}
+	}
+	lz_pt.whole++;
+	lz_grow(e, 0, 0, e->w, e->h);
+	lz_free(e);
+	return true;
+}
+
+/* the bound draw framebuffer gets a clear (sc_on: inside sc): true when it is held here */
+static bool
+lz_clear("""),
+    ("""	if (!full) {
+		if (e != NULL) {
+			lz_whole(e);
+		}
+		return false;
+	}
+""", """	if (!full) {
+		if (e != NULL && !(sc_on && cm[0] && cm[1] && cm[2] && cm[3] && lz_clear_part(e, sc))) {
+			lz_whole(e);
+		}
+		return false;
+	}
+"""),
+    ("""		sweet_drm_log("sweetgl: LZ layers: %u entries back""", """		sweet_drm_log("sweetgl: LZ part: %u clears of a part, %u waiting layers dropped by one, %u put back whole, %u refused; "
+		    "the last %d,%d %dx%d", lz_pt.n, lz_pt.killed, lz_pt.whole, lz_pt.refused, lz_pt.last[0], lz_pt.last[1],
+		    lz_pt.last[2], lz_pt.last[3]);
+		sweet_drm_log("sweetgl: LZ layers: %u entries back"""),
+    # 3
+    ("""	bool vb = strstr(src, "sgl_vblur(") != NULL, vc = strstr(src, "sgl_vcm(") != NULL;
+""", """	static int vcm = -1;
+	if (vcm < 0) {
+		const char *e = getenv("SWEETGL_VCM");
+		vcm = e != NULL && e[0] == '1';
+	}
+	bool vb = strstr(src, "sgl_vblur(") != NULL, vc = vcm && strstr(src, "sgl_vcm(") != NULL;
+"""),
+])

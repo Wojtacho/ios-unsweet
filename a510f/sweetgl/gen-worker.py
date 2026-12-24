@@ -30,12 +30,15 @@ direct = re.findall(r'\(void \*\)(\w+),', table_src)
 
 BY_HAND = {'glDrawArrays', 'glDrawElements', 'glVertexAttribPointerARB', 'glEnableVertexAttribArrayARB',
            'glDisableVertexAttribArrayARB', 'glBindBuffer', 'glDeleteBuffers', 'glBindVertexArray', 'glGenTextures',
-           'glGenFramebuffersEXT', 'glTexImage2D', 'glGetError'}
+           'glGenFramebuffersEXT', 'glTexImage2D', 'glGetError',
+           # round 159: a frame's end does not wait
+           'glFlush', 'glFenceSync', 'glDeleteSync', 'glClientWaitSync', 'glWaitSync', 'glGetSynciv', 'glIsSync'}
+NOTHING = {'glLabelObjectEXT'}          # round 159: does nothing (worker.h), whether Mesa has it or not
 # client pointers these keep are read at a later draw: such contexts draw synchronously
 ODD = re.compile(r'gl(Vertex|Color|TexCoord|Normal|PointSize|Weight|MatrixIndex)Pointer|glVertexAttribIPointer|glVertexAttribDivisor')
 # other draws: the real vertex pointers first
 DRAWS = {'glDrawRangeElements', 'glDrawArraysInstanced', 'glDrawElementsInstanced'}
-WAIT = {'glFlush', 'glFinish', 'glFinishFenceAPPLE', 'glFinishObjectAPPLE', 'glWaitSync'}
+WAIT = {'glFinish', 'glFinishFenceAPPLE', 'glFinishObjectAPPLE'}
 
 
 def split(p):
@@ -64,6 +67,10 @@ def copied(name, params):
 body, table, stat = [], [], {'queued': 0, 'copied': 0, 'by hand': 0, 'waits': 0, 'unsupported': 0}
 for i, fn in enumerate(direct):
     name = slots.get(i)
+    if name in NOTHING:
+        table.append('(void *)sgw_%s' % name[2:])
+        stat['by hand'] += 1
+        continue
     if fn.startswith('unsupported_'):
         table.append('(void *)0')               # filled from sgl_dispatch (they only log)
         stat['unsupported'] += 1

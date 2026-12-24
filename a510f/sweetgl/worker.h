@@ -10,6 +10,15 @@
  * Client vertex data and indices are copied when a draw is queued: CA's
  * vertex ring is reused before the worker gets there. Client vertex pointers
  * are therefore only kept here (struct sgw_ctx) and set by each draw.
+ *
+ * Round 159: at a frame's end the caller waited in glFenceSync and glFlush
+ * until the worker had run the whole frame (~13 of ~32 ms on the home
+ * screen), only so that the swap found the frame's jobs queued. With the
+ * kernel's frame tickets (sweet_drm_pan.c) it goes on at once, and the
+ * present waits in the kernel for what is still to come. It is at most one
+ * frame ahead of the worker. CoreAnimation ends a frame for the display with
+ * a fence and a flush; a flush without a fence (snapshots: somebody reads
+ * the result) waits as before. SWEETGL_AHEAD=0: everything waits.
  */
 #include <pthread.h>
 #include <stdatomic.h>
@@ -46,13 +55,25 @@ static pthread_cond_t sgw_work = PTHREAD_COND_INITIALIZER, sgw_ready = PTHREAD_C
 static __thread bool sgw_self;
 
 static struct {
-	unsigned cmds, draws, waits, wakes, full, frames, by_slot[SGL_SLOTS + 1];
+	unsigned cmds, draws, waits, wakes, full, frames, ahead, by_slot[SGL_SLOTS + 1];
 	uint64_t bytes;
 	double flush, next;
 } sgw_st;
 static struct { double t0; unsigned ahead; } sgw_fr;             /* round 148: this frame's first call; under sgw_lock */
 unsigned sweet_frame_ahead(void);
-void sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr);
+void sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr, unsigned ahead1, uint64_t to, double busy);
+int sweet_drm_tickets(void);
+void sweet_drm_ticket(uint64_t k, int submitted);
+uint64_t sweet_drm_last_job(void);
+/*
+ * Round 159: flushes sweet_frame_mark has not been told about, oldest first;
+ * under sgw_lock, but the worker fills in job and busy before sgw_done passes end.
+ */
+#define SGW_FRAMES 8
+static struct sgw_frame { double t0, tf, tr; unsigned q0, q1; uint64_t end, job; double busy; } sgw_fq[SGW_FRAMES];
+static unsigned sgw_fh, sgw_ft;         /* put in, told */
+static uint64_t sgw_tk, sgw_fl_end;     /* tickets given out; where the last flush ends in the queue */
+static double sgw_dry, sgw_fl_t;        /* the worker's: time without work since its last flush, that flush's end */
 
 static double
 sgw_now(void)
@@ -90,6 +111,7 @@ sgw_main(void *arg)
 	uint64_t pos = 0;
 	for (;;) {
 		uint64_t end = atomic_load(&sgw_pub);
+		double dry = end == pos ? sgw_now() : 0;
 		for (int i = 0; end == pos && i < SGW_SPIN; i++) {
 			sgw_relax();
 			end = atomic_load(&sgw_pub);
@@ -103,6 +125,7 @@ sgw_main(void *arg)
 			atomic_store(&sgw_asleep, 0);
 			pthread_mutex_unlock(&sgw_mx);
 		}
+		sgw_dry += dry != 0 ? sgw_now() - dry : 0;
 		while (pos != end) {
 			struct sgw_cmd *c = (struct sgw_cmd *)(void *)(sgw_ring + pos % SGW_RING);
 			uint32_t size = c->size;        /* its caller may reuse the bytes once done moves */
@@ -217,7 +240,7 @@ sgw_put(void (*fn)(void *), size_t size)
 	pthread_mutex_lock(&sgw_lock);
 	if (sgw_fr.t0 == 0) {
 		sgw_fr.t0 = sgw_now();
-		sgw_fr.ahead = sweet_frame_ahead();
+		sgw_fr.ahead = sweet_frame_ahead() + (sgw_fh - sgw_ft);
 	}
 	return sgw_put_locked(fn, size);
 }
@@ -251,8 +274,8 @@ sgw_log(double t)
 			snprintf(top + l, sizeof(top) - l, " %s %u", b == SGL_SLOTS ? "EAGL" : sgl_slot_names[b], sgw_st.by_slot[b]);
 			sgw_st.by_slot[b] = 0;
 		}
-		sweet_drm_log("sweetgl: WORKER 10 s: %u flushes (waited %.1f ms), %u calls %u draws %llu KB, %u waits:%s; %u wakes, "
-		    "%u ring full", sgw_st.frames, sgw_st.flush * 1e3, sgw_st.cmds, sgw_st.draws,
+		sweet_drm_log("sweetgl: WORKER 10 s: %u flushes (%u ahead, waited %.1f ms), %u calls %u draws %llu KB, %u waits:%s; "
+		    "%u wakes, %u ring full", sgw_st.frames, sgw_st.ahead, sgw_st.flush * 1e3, sgw_st.cmds, sgw_st.draws,
 		    (unsigned long long)(sgw_st.bytes >> 10), sgw_st.waits, top, sgw_st.wakes, sgw_st.full);
 	}
 	memset(&sgw_st, 0, sizeof(sgw_st));
@@ -267,8 +290,6 @@ sgw_wait_call(int slot, void (*fn)(void *), void *arg)
 		fn(&arg);
 		return;
 	}
-	bool flush = slot >= 0 && slot < SGL_SLOTS && strcmp(sgl_slot_names[slot], "glFlush") == 0;
-	double t0 = flush ? sgw_now() : 0;
 	*(void **)sgw_put(fn, sizeof(void *)) = arg;
 	sgw_st.waits++;
 	sgw_st.by_slot[slot]++;
@@ -276,16 +297,23 @@ sgw_wait_call(int slot, void (*fn)(void *), void *arg)
 	sgw_publish();
 	pthread_mutex_unlock(&sgw_lock);
 	sgw_wait(target);
-	if (flush) {
-		double t = sgw_now();
-		pthread_mutex_lock(&sgw_lock);
-		sgw_st.flush += t - t0;
-		sgw_st.frames++;
-		sweet_frame_mark(sgw_fr.t0, sgw_fr.ahead, t0, t);
-		sgw_fr.t0 = 0;
-		sgw_log(t);
-		pthread_mutex_unlock(&sgw_lock);
+}
+
+/* round 159: may the caller go on before the worker is through with a frame? */
+bool
+sgw_ahead(void)
+{
+	static _Atomic int st = -1;
+	int a = atomic_load_explicit(&st, memory_order_relaxed);
+	if (a < 0) {
+		const char *e = getenv("SWEETGL_AHEAD");
+		a = !sgw_on() || (e != NULL && e[0] == '0') ? 0 : sweet_drm_tickets();
+		if (a >= 0) {           /* else: asked too early, the GPU service is not up */
+			atomic_store(&st, a);
+			sweet_drm_log("sweetgl: AHEAD %s", a ? "on: the caller goes on at a frame's end" : "off: glFlush waits for the worker");
+		}
 	}
+	return a > 0;
 }
 
 /* eagl.c, round 154: fn(a) on the worker, in its place among the calls; does not wait */
@@ -337,7 +365,10 @@ static struct sgw_ctx {
 	GLuint abuf, ebuf;
 	bool odd;               /* vertex state not followed here: draws wait */
 	struct sgw_attr a[SGW_ATTRS];
-	struct { GLuint name[SGW_POOL]; int n; } gen[2];        /* textures, framebuffers */
+	struct { GLuint name[SGW_POOL + SGW_POOL / 2]; int n; } gen[2]; /* textures, framebuffers */
+	/* round 159: the next ones; st 0 none, 1 the worker makes them, 2 there */
+	struct sgw_more { _Atomic int st; GLuint name[SGW_POOL]; } more[2];
+	bool fenced;            /* round 159: glFenceSync came, no draw since */
 } sgw_ctxs[32];
 
 /* under sgw_lock */
@@ -469,6 +500,7 @@ sgw_draw(void *rctx, GLenum mode, GLint first, GLsizei count, GLenum type, const
 	struct sgw_ptr pt[SGW_ATTRS];
 	pthread_mutex_lock(&sgw_lock);
 	struct sgw_ctx *s = sgw_ctx_of(rctx);
+	s->fenced = false;
 	sgw_st.draws++;
 	size_t isz = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4, ibytes = 0;
 	uint64_t lo = 0, hi = 0;
@@ -655,16 +687,41 @@ sgw_DeleteBuffers(void *rctx, GLsizei n, const GLuint *names)
 	sgw_wait_call(SLOT_DeleteBuffers, sgw_x_names, &c);
 }
 
+/* round 159: the worker fills the next stock */
+struct sgw_fill_c { void *rctx; int slot; struct sgw_more *m; };
+
+static void
+sgw_x_more(void *p)
+{
+	struct sgw_fill_c *c = p;
+	((void (*)(void *, GLsizei, GLuint *))sgl_dispatch[c->slot])(c->rctx, SGW_POOL, c->m->name);
+	atomic_store(&c->m->st, 2);
+}
+
 /* new names come from a stock: CA makes offscreen targets all the time */
 static void
 sgw_gen(void *rctx, int kind, int slot, GLsizei n, GLuint *names)
 {
+	bool ahead = sgw_ahead();
 	pthread_mutex_lock(&sgw_lock);
 	struct sgw_ctx *s = sgw_ctx_of(rctx);
 	bool have = s->rctx == rctx && n > 0 && n <= SGW_POOL && names != NULL;
+	if (have && atomic_load(&s->more[kind].st) == 2 && s->gen[kind].n <= SGW_POOL / 2) {
+		for (int i = 0; i < SGW_POOL; i++) {
+			if (s->more[kind].name[i] != 0) {
+				s->gen[kind].name[s->gen[kind].n++] = s->more[kind].name[i];
+			}
+		}
+		atomic_store(&s->more[kind].st, 0);
+	}
 	if (have && s->gen[kind].n >= n) {
 		for (GLsizei i = 0; i < n; i++) {
 			names[i] = s->gen[kind].name[--s->gen[kind].n];
+		}
+		if (ahead && s->gen[kind].n <= SGW_POOL / 2 && atomic_load(&s->more[kind].st) == 0) {
+			atomic_store(&s->more[kind].st, 1);
+			*(struct sgw_fill_c *)sgw_put_locked(sgw_x_more, sizeof(struct sgw_fill_c)) =
+			    (struct sgw_fill_c){rctx, slot, &s->more[kind]};
 		}
 		pthread_mutex_unlock(&sgw_lock);
 		return;
@@ -737,4 +794,240 @@ sgw_GetError(void *rctx)
 	((struct sgw_rc *)sgw_put(sgw_x_err, sizeof(struct sgw_rc)))->rctx = rctx;
 	sgw_end();
 	return atomic_exchange(&sgw_err, GL_NO_ERROR);
+}
+
+/* ---- round 159: a frame's end ---- */
+
+/* sgw_lock held: tell about the flushes the worker is through with */
+static void
+sgw_tell(void)
+{
+	uint64_t done = atomic_load(&sgw_done);
+	while (sgw_ft != sgw_fh && sgw_fq[sgw_ft % SGW_FRAMES].tr != 0 && sgw_fq[sgw_ft % SGW_FRAMES].end <= done) {
+		const struct sgw_frame *f = &sgw_fq[sgw_ft++ % SGW_FRAMES];
+		sweet_frame_mark(f->t0, f->q0, f->tf, f->tr, f->q1, f->job, f->busy);
+	}
+}
+
+struct sgw_fl { void *rctx; uint64_t k; struct sgw_frame *f; };
+
+static void
+sgw_x_flush(void *p)
+{
+	struct sgw_fl *c = p;
+	((void (*)(void *))sgl_dispatch[SLOT_Flush])(c->rctx);
+	if (c->k != 0) {
+		sweet_drm_ticket(c->k, 1);              /* its jobs are all queued */
+	}
+	double t = sgw_now();
+	if (c->f != NULL) {
+		c->f->job = sweet_drm_last_job();
+		c->f->busy = sgw_fl_t != 0 ? t - sgw_fl_t - sgw_dry : 0;
+	}
+	sgw_fl_t = t;
+	sgw_dry = 0;
+}
+
+static void
+sgw_Flush(void *rctx)
+{
+	if (sgw_self) {
+		((void (*)(void *))sgl_dispatch[SLOT_Flush])(rctx);
+		return;
+	}
+	bool on = sgw_ahead();
+	struct sgw_fl *c = sgw_put(sgw_x_flush, sizeof(*c));
+	double tf = sgw_now();
+	struct sgw_ctx *s = sgw_ctx_of(rctx);
+	bool go = on && s->fenced;
+	s->fenced = false;
+	uint64_t before = sgw_fl_end, mine = sgw_head, k = on ? ++sgw_tk : 0;
+	struct sgw_frame *f = sgw_fh - sgw_ft < SGW_FRAMES ? &sgw_fq[sgw_fh++ % SGW_FRAMES] : NULL;
+	if (f != NULL) {
+		*f = (struct sgw_frame){.t0 = sgw_fr.t0, .q0 = sgw_fr.ahead, .tf = tf, .end = mine};
+	}
+	*c = (struct sgw_fl){rctx, k, f};
+	sgw_fr.t0 = 0;
+	sgw_fl_end = mine;
+	sgw_st.frames++;
+	sgw_st.ahead += go;
+	if (!go) {
+		sgw_st.waits++;
+		sgw_st.by_slot[SLOT_Flush]++;
+	}
+	sgw_publish();          /* now: the swap that follows may wait for these jobs */
+	pthread_mutex_unlock(&sgw_lock);
+	sgw_wait(go ? before : mine);
+	if (k != 0) {
+		sweet_drm_ticket(k, 0);
+	}
+	double tr = sgw_now();
+	pthread_mutex_lock(&sgw_lock);
+	sgw_st.flush += tr - tf;
+	sgw_tell();
+	if (f != NULL) {
+		f->q1 = sweet_frame_ahead() + (sgw_fh - sgw_ft) - 1;
+		f->tr = tr;
+		sgw_tell();
+	}
+	sgw_log(tr);
+	pthread_mutex_unlock(&sgw_lock);
+}
+
+/*
+ * Fences: the caller gets one of these at once, the worker makes the real
+ * one. A pointer from elsewhere is Mesa's own (AHEAD off, or none was free).
+ */
+#define SGW_SYNCS 256
+#define SGW_SYNC_FAILED ((GLsync)(uintptr_t)1)
+static struct sgw_sync { _Atomic(GLsync) real; _Atomic int used; } sgw_syncs[SGW_SYNCS];
+
+static struct sgw_sync *
+sgw_sync_of(GLsync y)
+{
+	uintptr_t at = (uintptr_t)y - (uintptr_t)sgw_syncs;
+	return at < sizeof(sgw_syncs) && at % sizeof(sgw_syncs[0]) == 0 ? &sgw_syncs[at / sizeof(sgw_syncs[0])] : NULL;
+}
+
+struct sgw_fence { void *rctx; GLenum cond; GLbitfield flags; struct sgw_sync *y; GLsync r; };
+
+static void
+sgw_run_fence(struct sgw_fence *c)
+{
+	c->r = ((GLsync (*)(void *, GLenum, GLbitfield))sgl_dispatch[SLOT_FenceSync])(c->rctx, c->cond, c->flags);
+	if (c->y != NULL) {
+		atomic_store(&c->y->real, c->r != NULL ? c->r : SGW_SYNC_FAILED);
+	}
+}
+
+static void sgw_x_fence(void *p) { sgw_run_fence(p); }
+static void sgw_x_fence_wait(void *p) { sgw_run_fence(*(struct sgw_fence **)p); }
+
+static GLsync
+sgw_FenceSync(void *rctx, GLenum cond, GLbitfield flags)
+{
+	struct sgw_fence a = {rctx, cond, flags, NULL, NULL};
+	if (sgw_ahead() && !sgw_self) {
+		static unsigned next;
+		struct sgw_fence *c = sgw_put(sgw_x_fence, sizeof(*c));
+		for (int i = 0; i < SGW_SYNCS && a.y == NULL; i++) {
+			struct sgw_sync *y = &sgw_syncs[next++ % SGW_SYNCS];
+			a.y = atomic_load(&y->used) == 0 ? y : NULL;
+		}
+		*c = a;
+		if (a.y != NULL) {
+			atomic_store(&a.y->real, NULL);
+			atomic_store(&a.y->used, 1);
+			sgw_ctx_of(rctx)->fenced = true;
+			sgw_end();
+			return (GLsync)a.y;
+		}
+		((struct sgw_cmd *)(void *)c)[-1].fn = NULL;    /* none free: no command after all */
+		sgw_end();
+	}
+	sgw_wait_call(SLOT_FenceSync, sgw_x_fence_wait, &a);
+	return a.r;
+}
+
+struct sgw_syn { void *rctx; GLsync y; GLbitfield flags; GLuint64 timeout; GLenum pname; GLsizei size, *len; GLint *val; int op; GLenum r; };
+enum { SGW_DELETE, SGW_CLIENT_WAIT, SGW_SERVER_WAIT, SGW_GET, SGW_IS };
+
+/* on the worker: every fence made before this call has its real one */
+static void
+sgw_run_sync(struct sgw_syn *c)
+{
+	struct sgw_sync *y = sgw_sync_of(c->y);
+	GLsync g = y != NULL ? atomic_load(&y->real) : c->y;
+	bool none = y != NULL && (g == NULL || g == SGW_SYNC_FAILED);   /* could not be made: as if it had passed */
+	switch (c->op) {
+	case SGW_DELETE:
+		if (!none) {
+			((void (*)(void *, GLsync))sgl_dispatch[SLOT_DeleteSync])(c->rctx, g);
+		}
+		if (y != NULL) {
+			atomic_store(&y->used, 0);
+		}
+		break;
+	case SGW_CLIENT_WAIT:
+		c->r = none ? GL_ALREADY_SIGNALED : ((GLenum (*)(void *, GLsync, GLbitfield, GLuint64))
+		    sgl_dispatch[SLOT_ClientWaitSync])(c->rctx, g, c->flags, c->timeout);
+		break;
+	case SGW_SERVER_WAIT:
+		if (!none) {
+			((void (*)(void *, GLsync, GLbitfield, GLuint64))sgl_dispatch[SLOT_WaitSync])(c->rctx, g, c->flags, c->timeout);
+		}
+		break;
+	case SGW_GET:
+		if (!none) {
+			((void (*)(void *, GLsync, GLenum, GLsizei, GLsizei *, GLint *))sgl_dispatch[SLOT_GetSynciv])(c->rctx, g,
+			    c->pname, c->size, c->len, c->val);
+		} else if (c->size > 0 && c->val != NULL) {
+			c->val[0] = c->pname == GL_SYNC_STATUS ? GL_SIGNALED : 0;
+			if (c->len != NULL) {
+				*c->len = 1;
+			}
+		}
+		break;
+	default:
+		c->r = none ? GL_TRUE : ((GLboolean (*)(void *, GLsync))sgl_dispatch[SLOT_IsSync])(c->rctx, g);
+	}
+}
+
+static void sgw_x_sync(void *p) { sgw_run_sync(p); }
+static void sgw_x_sync_wait(void *p) { sgw_run_sync(*(struct sgw_syn **)p); }
+
+static void
+sgw_DeleteSync(void *rctx, GLsync y)
+{
+	*(struct sgw_syn *)sgw_put(sgw_x_sync, sizeof(struct sgw_syn)) = (struct sgw_syn){.rctx = rctx, .y = y, .op = SGW_DELETE};
+	sgw_end();
+}
+
+static GLenum
+sgw_ClientWaitSync(void *rctx, GLsync y, GLbitfield flags, GLuint64 timeout)
+{
+	struct sgw_sync *q = sgw_sync_of(y);
+	if (q != NULL && timeout == 0 && atomic_load(&q->real) == NULL) {
+		/* only asks, and the worker has not come to it */
+		pthread_mutex_lock(&sgw_lock);
+		sgw_publish();
+		pthread_mutex_unlock(&sgw_lock);
+		return GL_TIMEOUT_EXPIRED;
+	}
+	struct sgw_syn a = {.rctx = rctx, .y = y, .flags = flags, .timeout = timeout, .op = SGW_CLIENT_WAIT};
+	sgw_wait_call(SLOT_ClientWaitSync, sgw_x_sync_wait, &a);
+	return a.r;
+}
+
+static void
+sgw_WaitSync(void *rctx, GLsync y, GLbitfield flags, GLuint64 timeout)
+{
+	struct sgw_syn a = {.rctx = rctx, .y = y, .flags = flags, .timeout = timeout, .op = SGW_SERVER_WAIT};
+	sgw_wait_call(SLOT_WaitSync, sgw_x_sync_wait, &a);
+}
+
+static void
+sgw_GetSynciv(void *rctx, GLsync y, GLenum pname, GLsizei size, GLsizei *len, GLint *val)
+{
+	struct sgw_syn a = {.rctx = rctx, .y = y, .pname = pname, .size = size, .len = len, .val = val, .op = SGW_GET};
+	sgw_wait_call(SLOT_GetSynciv, sgw_x_sync_wait, &a);
+}
+
+static GLboolean
+sgw_IsSync(void *rctx, GLsync y)
+{
+	struct sgw_syn a = {.rctx = rctx, .y = y, .op = SGW_IS};
+	sgw_wait_call(SLOT_IsSync, sgw_x_sync_wait, &a);
+	return (GLboolean)a.r;
+}
+
+/* names for a debugger, and each one waited for the worker (3-5 a second) */
+static void
+sgw_LabelObjectEXT(void *rctx, GLenum type, GLuint object, GLsizei length, const GLchar *label)
+{
+	(void)rctx;
+	(void)type;
+	(void)object;
+	(void)length;
+	(void)label;
 }

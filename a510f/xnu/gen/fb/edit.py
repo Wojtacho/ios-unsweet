@@ -1528,3 +1528,177 @@ rep("""	PE_parse_boot_argn("sweetfb_async", &sweet_fb_async, sizeof(sweet_fb_asy
 	sweet_fb_pend_lock = IOSimpleLockAlloc();""")
 open(p, 'w', encoding='utf-8', newline='\n').write(s)
 print('ok round 120 display guard')
+
+# --- round 159: a swap may come before its frame's GPU jobs are queued (frame tickets, SweetMali.cpp)
+# CoreAnimation's display thread spent ~13 of its ~32 ms per home screen
+# frame waiting for sweetgl's worker, only so that the swap finds the
+# frame's jobs in the queue. It goes on now; a swap that comes first keeps
+# the frame's ticket: its present waits for the ticket, then for the jobs,
+# and the display guard learns the job number when the ticket is submitted
+# (until then no job of a later frame can be queued: the worker goes in order).
+s = open(p, encoding='utf-8').read()
+rep("""extern "C" void sweet_mali_wait_seq(uint64_t seq);
+""", """extern "C" void sweet_mali_wait_seq(uint64_t seq);
+/* round 159: 0 and the newest job, or the ticket of a frame whose jobs are still to come */
+extern "C" uint64_t sweet_mali_swap_ticket(uint64_t *seq);
+extern "C" bool sweet_mali_ticket_seq(uint64_t ticket, uint64_t *seq);
+extern "C" uint64_t sweet_mali_ticket_wait(uint64_t ticket);
+""")
+rep("""	void present(const uint8_t *rec, uint64_t seq = 0);
+	uint64_t      fPendingSeq;    /* GPU job number at the pending swap */""", """	void present(const uint8_t *rec, uint64_t seq = 0, uint64_t ticket = 0);
+	uint64_t      fPendingSeq;    /* GPU job number at the pending swap */
+	uint64_t      fPendingTicket; /* round 159: or, not 0: its frame ticket */""")
+rep("""AppleCLCD::present(const uint8_t *rec, uint64_t seq)
+{
+	uint32_t mask = get32(rec, 0x104);
+""", """AppleCLCD::present(const uint8_t *rec, uint64_t seq, uint64_t ticket)
+{
+	uint32_t mask = get32(rec, 0x104);
+	if (ticket != 0) {
+		seq = sweet_mali_ticket_wait(ticket);   /* round 159: until this frame's jobs are queued */
+	}
+""")
+rep("""	uint64_t seq = sweet_mali_seq();                /* this frame's GPU jobs are all queued */
+	IOLockLock(fLock);""", """	uint64_t seq = 0;
+	uint64_t ticket = sweet_mali_swap_ticket(&seq); /* round 159: 0: this frame's GPU jobs are all queued */
+	IOLockLock(fLock);""")
+rep("""	fPendingSeq = seq;
+""", """	fPendingSeq = seq;
+	fPendingTicket = ticket;
+""")
+rep("""		sweet_fb_pend_mark(rec, seq);
+		bool start = !fPresentBusy;""", """		sweet_fb_pend_mark(rec, seq, ticket);
+		if (ticket != 0 && sweet_mali_ticket_seq(ticket, &seq)) {
+			sweet_fb_pend_ready(ticket, seq);       /* submitted before the mark was there */
+		}
+		bool start = !fPresentBusy;""")
+rep("""	if (due) {
+		present(rec, seq);
+	}""", """	if (due) {
+		present(rec, seq, ticket);
+	}""")
+rep("""		uint64_t seq = 0;
+		IOLockLock(fb->fLock);
+		if (rec != NULL) {
+			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+			seq = fb->fPendingSeq;
+""", """		uint64_t seq = 0, ticket = 0;
+		IOLockLock(fb->fLock);
+		if (rec != NULL) {
+			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+			seq = fb->fPendingSeq;
+			ticket = fb->fPendingTicket;
+""")
+rep("""			fb->present(rec, seq);
+""", """			fb->present(rec, seq, ticket);
+""")
+rep("""	sweet_fb_pend_clear(rec, seq);  /* round 120""", """	sweet_fb_pend_clear(rec, seq, ticket);  /* round 120""")
+rep(""" * frame into the surface and waits until the copy is done.
+ */
+#define SWEET_FB_PEND 4
+static struct { uint32_t id; uint64_t seq; } sweet_fb_pend[SWEET_FB_PEND];""", """ * frame into the surface and waits until the copy is done.
+ * Round 159: a swap that came before its frame's jobs has a ticket and seq 0;
+ * the seq follows when the ticket is submitted (sweet_fb_pend_ready).
+ */
+#define SWEET_FB_PEND 4
+static struct { uint32_t id; uint64_t seq, ticket; } sweet_fb_pend[SWEET_FB_PEND];""")
+rep("""static void
+sweet_fb_pend_mark(const uint8_t *rec, uint64_t seq)
+{
+	if (sweet_fb_pend_lock == NULL || seq == 0) {""", """/* the jobs of ticket (and of older ones) are queued, the last one is seq */
+extern "C" void sweet_fb_pend_ready(uint64_t ticket, uint64_t seq);
+extern "C" void
+sweet_fb_pend_ready(uint64_t ticket, uint64_t seq)
+{
+	if (sweet_fb_pend_lock == NULL) {
+		return;
+	}
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (int k = 0; k < SWEET_FB_PEND; k++) {
+		if (sweet_fb_pend[k].id != 0 && sweet_fb_pend[k].seq == 0 && sweet_fb_pend[k].ticket <= ticket) {
+			sweet_fb_pend[k].seq = seq;
+		}
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+}
+
+static void
+sweet_fb_pend_mark(const uint8_t *rec, uint64_t seq, uint64_t ticket)
+{
+	if (sweet_fb_pend_lock == NULL || (seq == 0 && ticket == 0)) {""")
+rep("""			sweet_fb_pend[slot].id = id;
+			sweet_fb_pend[slot].seq = seq > sweet_fb_pend[slot].seq ? seq : sweet_fb_pend[slot].seq;
+""", """			sweet_fb_pend[slot].id = id;
+			sweet_fb_pend[slot].seq = ticket != 0 || seq > sweet_fb_pend[slot].seq ? seq : sweet_fb_pend[slot].seq;
+			sweet_fb_pend[slot].ticket = ticket;
+""")
+rep("""sweet_fb_pend_clear(const uint8_t *rec, uint64_t seq)
+{
+	if (sweet_fb_pend_lock == NULL || seq == 0) {""", """sweet_fb_pend_clear(const uint8_t *rec, uint64_t seq, uint64_t ticket)
+{
+	if (sweet_fb_pend_lock == NULL || (seq == 0 && ticket == 0)) {""")
+rep("""			if (sweet_fb_pend[k].id == id && sweet_fb_pend[k].seq <= seq) {
+				sweet_fb_pend[k].id = 0;
+				sweet_fb_pend[k].seq = 0;
+""", """			if (sweet_fb_pend[k].id == id && (ticket != 0 && sweet_fb_pend[k].ticket != 0 ?
+			    sweet_fb_pend[k].ticket <= ticket : sweet_fb_pend[k].seq != 0 && sweet_fb_pend[k].seq <= seq)) {
+				sweet_fb_pend[k].id = 0;
+				sweet_fb_pend[k].seq = 0;
+				sweet_fb_pend[k].ticket = 0;
+""")
+rep("""		any |= sweet_fb_pend[k].id != 0;
+		sweet_fb_pend[k].id = 0;
+		sweet_fb_pend[k].seq = 0;
+""", """		any |= sweet_fb_pend[k].id != 0;
+		sweet_fb_pend[k].id = 0;
+		sweet_fb_pend[k].seq = 0;
+		sweet_fb_pend[k].ticket = 0;
+""")
+# a second swap before presentFired had taken the first frame wrote over it: that frame was lost, and
+# its surface stayed marked, so the next frame's jobs on it waited for the guard's timeout (found on the PC)
+rep("""		bool start = !fPresentBusy;
+		if (start) {
+			fPresentBusy = true;
+		} else {
+			fQueued = true;         /* presentFired takes it when the running present ends */
+		}
+""", """		bool start = !fPresentBusy;
+		fPresentBusy = true;
+		fQueued = true;         /* until presentFired takes it: at once, or when the running present ends */
+""")
+rep("""		if (slot >= 0) {
+			sweet_fb_pend[slot].id = id;
+""", """		if (slot >= 0) {
+			again |= sweet_fb_pend[slot].id == id;
+			sweet_fb_pend[slot].id = id;
+""")
+rep("""	uint32_t mask = get32(rec, 0x104);
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+		uint32_t id = get32(rec, 0x54 + 4 * l);
+		if (!(mask & (1u << l)) || id == 0) {
+			continue;
+		}
+		int slot = -1;""", """	uint32_t mask = get32(rec, 0x104);
+	bool again = false;
+	IOSimpleLockLock(sweet_fb_pend_lock);
+	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+		uint32_t id = get32(rec, 0x54 + 4 * l);
+		if (!(mask & (1u << l)) || id == 0) {
+			continue;
+		}
+		int slot = -1;""")
+rep("""			sweet_fb_pend[slot].ticket = ticket;
+		}
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+}""", """			sweet_fb_pend[slot].ticket = ticket;
+		}
+	}
+	IOSimpleLockUnlock(sweet_fb_pend_lock);
+	if (again) {
+		sweet_mali_guard_wake();        /* its frame was dropped: whoever waits for it looks again */
+	}
+}""")
+open(p, 'w', encoding='utf-8', newline='\n').write(s)
+print('ok round 159 frame tickets')

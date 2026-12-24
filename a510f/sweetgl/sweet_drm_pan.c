@@ -67,6 +67,7 @@
 #define TRAP_WAIT       1       /* (seq, block) */
 #define TRAP_FREE       2       /* (handle) */
 #define TRAP_HELLO      3
+#define TRAP_FRAME      4       /* round 159: (ticket, 0 issued / 1 its jobs are all queued / 2 are there tickets?) */
 #define QPAGE_MAGIC     0x4d515753u
 
 #define QPAGE_JOBS      1024
@@ -592,8 +593,12 @@ static void connect_dev(void);
  * f = glFlush waits for the worker, g = GPU time of its jobs, q = frames the
  * GPU had not finished when it began / when it was submitted. From 183 s
  * (the measured phases) to 330 s. All callers hold the worker's lock.
+ * Round 159: f = glFlush waits for the worker to end the frame BEFORE this
+ * one, w = the worker's time for this frame, without its waiting for calls;
+ * q0 and q1 count the frames the worker still has, too. `to`: the frame's
+ * last job (the worker noted it).
  */
-static struct { uint64_t from, to; float i, r, f; uint8_t q0, q1; } fr_p[16];
+static struct { uint64_t from, to; float i, r, f, w; uint8_t q0, q1; } fr_p[16];
 static unsigned fr_head, fr_tail;       /* frames put in / told */
 static char fr_line[240];
 
@@ -608,15 +613,45 @@ sweet_frame_ahead(void)
 	return n;
 }
 
+/* round 159: frame tickets: 1 this kernel has them, 0 it does not, -1 no GPU service yet */
+int
+sweet_drm_tickets(void)
+{
+	pthread_mutex_lock(&lock);
+	if (!conn) {
+		connect_dev();
+	}
+	int r = !conn ? -1 : traps && ktrap(TRAP_FRAME, 0, 2, 0) == KERN_SUCCESS;
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+/* flush k was issued (the display thread, before its swap), or its jobs are all queued (the worker) */
 void
-sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr)
+sweet_drm_ticket(uint64_t k, int submitted)
+{
+	ktrap(TRAP_FRAME, (uintptr_t)k, submitted ? 1u : 0u, 0);
+}
+
+/* the newest job this process queued */
+uint64_t
+sweet_drm_last_job(void)
+{
+	pthread_mutex_lock(&lock);
+	uint64_t s = last_seq;
+	pthread_mutex_unlock(&lock);
+	return s;
+}
+
+void
+sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr, unsigned ahead1, uint64_t to, double busy)
 {
 	static double last_tr;
 	static uint64_t last_to;
 	double idle = last_tr != 0 ? (t0 - last_tr) * 1e3 : 0;
 	last_tr = tr;
 	fr_now = tr;
-	uint64_t to = last_seq, from = last_to;
+	uint64_t from = last_to;
 	last_to = to;
 	if (qpage == NULL || qpage->version < 2 || tr < 183.0 || tr > 330.0) {
 		fr_tail = fr_head;
@@ -635,14 +670,13 @@ sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr)
 			snprintf(fr_line, sizeof(fr_line), "sweetgl: FRAMES %.2f s:", tr);
 			l = strlen(fr_line);
 		}
-		snprintf(fr_line + l, sizeof(fr_line) - l, " i%.0fr%.0ff%.0fg%.0fq%u%u", fr_p[k].i, fr_p[k].r, fr_p[k].f,
-		    us * 1e-3, fr_p[k].q0, fr_p[k].q1);
-		if (l > 190) {
+		snprintf(fr_line + l, sizeof(fr_line) - l, " i%.0fr%.0ff%.0fg%.0fq%u%uw%.0f", fr_p[k].i, fr_p[k].r, fr_p[k].f,
+		    us * 1e-3, fr_p[k].q0, fr_p[k].q1, fr_p[k].w);
+		if (l > 185) {
 			sweet_drm_log("%s", fr_line);
 			fr_line[0] = 0;
 		}
 	}
-	unsigned q1 = sweet_frame_ahead();
 	unsigned k = fr_head++ % 16;
 	fr_p[k].from = from;
 	fr_p[k].to = to;
@@ -650,7 +684,8 @@ sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr)
 	fr_p[k].r = (float)((tf - t0) * 1e3);
 	fr_p[k].f = (float)((tr - tf) * 1e3);
 	fr_p[k].q0 = ahead0 > 9 ? 9 : (uint8_t)ahead0;
-	fr_p[k].q1 = q1 > 9 ? 9 : (uint8_t)q1;
+	fr_p[k].q1 = ahead1 > 9 ? 9 : (uint8_t)ahead1;
+	fr_p[k].w = busy > 0.999 ? 999 : (float)(busy * 1e3);
 }
 
 void
