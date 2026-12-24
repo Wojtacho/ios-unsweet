@@ -10146,3 +10146,633 @@ lz_clear("""),
 	bool vb = strstr(src, "sgl_vblur(") != NULL, vc = vcm && strstr(src, "sgl_vcm(") != NULL;
 """),
 ])
+
+# Round 160 (speed, App Library).
+# 1. CoreAnimation ends every frame with a draw without a GL program (6
+#    vertices, 1080x1920, blend off). In an ES 2 context Mesa draws nothing
+#    for it (host test: no sample, no pixel in 32 states), but the pass covers
+#    the whole screen: the App Library's last pass, its header, took 5.5-7 ms
+#    of GPU instead of ~2. Such draws are left out. SWEETGL_PROG0=1: kept.
+# 2. While the App Library slides in, the page behind it stands still, and so
+#    does its blurred picture, but every frame drew the page (4.6-9 ms),
+#    shrank it to 313x554 for the blur (4.3 ms, reading the screen: its pass
+#    ends there) and then covered it. The shrinking draw's result is kept by
+#    what it reads: the run's draws so far (PFX), which say what the screen
+#    holds, and its own state. Seen in two frames, it is copied; from then on
+#    a draw of that copy takes its place, the page's pass stays open, and an
+#    opaque cover hides the page in Mesa before it is drawn. SWEETGL_MM=0: off.
+edit('eagl.c', [
+    # 1
+    ("""void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
+{
+	SGL_CUR(rctx);
+""", """/* round 160: a draw without a program paints nothing, but costs its target's pass the whole viewport */
+static bool
+p0_skip(GLenum mode, GLsizei count)
+{
+	static int on = -1;
+	static unsigned n, told;
+	static double next;
+	if (on < 0) {
+		const char *e = getenv("SWEETGL_PROG0");
+		on = !(e != NULL && e[0] == '1');
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (on == 0 || prog != 0) {
+		return false;
+	}
+	n++;
+	if (told < 6) {
+		GLint vp[4] = {0}, sc[4] = {0}, fb = 0;
+		told++;
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+		sweet_drm_log("sweetgl: P0 a draw without a program left out: mode %#x n %d fb %d vp %d,%d %dx%d scissor %d %d,%d %dx%d "
+		    "blend %d", mode, count, fb, vp[0], vp[1], vp[2], vp[3], glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2], sc[3],
+		    glIsEnabled(GL_BLEND));
+	}
+	double t = pfx_now();
+	if (t >= next) {
+		next = t + 10.0;
+		sweet_drm_log("sweetgl: P0 %u draws without a program left out", n);
+		n = 0;
+	}
+	return true;
+}
+
+void
+sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
+{
+	SGL_CUR(rctx);
+	if (p0_skip(mode, count)) {
+		SGL_POST(65);
+		return;
+	}
+"""),
+    ("""sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+	SGL_CUR(rctx);
+""", """sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+	SGL_CUR(rctx);
+	if (p0_skip(mode, count)) {
+		SGL_POST(67);
+		return;
+	}
+"""),
+    # 2: what the run's screen holds, for a draw that reads it
+    ("""/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
+static bool
+pfx_tex(uint64_t *h, GLint unit)
+{""", """/* round 160: while key is not 0, tex (the run's screen) holds what the run's draws so far made (key) */
+static struct { GLuint tex; uint64_t key; bool used; } mm_scr;
+static struct { GLuint tex; uint32_t rver, tver, epoch; } mm_at;        /* the screen's counters before the run's first draw */
+
+/* a sampled texture: identity, content, sampling parameters (false: its content cannot be told) */
+static bool
+pfx_tex(uint64_t *h, GLint unit)
+{"""),
+    ("""	struct pfx_rec *rec = t < 8192 && pf_rt[t] ? pfx_rec_of(t) : NULL;
+""", """	const bool scr = mm_scr.key != 0 && t == mm_scr.tex;
+	mm_scr.used |= scr;
+	struct pfx_rec *rec = !scr && t < 8192 && pf_rt[t] ? pfx_rec_of(t) : NULL;
+"""),
+    ("""	bool byver = rec == NULL && pf_rv.on > 0""", """	bool byver = !scr && rec == NULL && pf_rv.on > 0"""),
+    ("""	if (t >= 8192 || t >= TEXSZ_MAX || (rec == NULL && !byver && (pf_rt[t] || pf_tbad[t]))) {""",
+     """	if (t >= 8192 || t >= TEXSZ_MAX || (!scr && rec == NULL && !byver && (pf_rt[t] || pf_tbad[t]))) {"""),
+    ("""	char kind = rec != NULL ? 'r' : tex_src[t].kind;
+""", """	char kind = scr ? 'S' : rec != NULL ? 'r' : tex_src[t].kind;
+"""),
+    ("""	if (cts > 0) {
+		kind = 'c';             /* whichever texture holds it */
+	}""", """	if (scr) {
+		ver = mm_scr.key;       /* whichever surface the frame goes to */
+	} else if (cts > 0) {
+		kind = 'c';             /* whichever texture holds it */
+	}"""),
+    ("""	uint32_t surf = tex_src[t].surf;
+	uint16_t w = tex_src[t].w, hh = tex_src[t].h;
+""", """	uint32_t surf = scr ? 0 : tex_src[t].surf;
+	uint16_t w = scr ? 0 : tex_src[t].w, hh = scr ? 0 : tex_src[t].h;
+"""),
+    # the run's screen drawn on through another framebuffer (or context): the run is no longer the whole story
+    ("""static GLuint
+pf_drawn(GLint fb)
+{
+	GLuint t = pf_fb_tex(fb);
+""", """static void pfx_alien(GLint fb, GLuint t);
+static GLuint
+pf_drawn(GLint fb)
+{
+	GLuint t = pf_fb_tex(fb);
+	pfx_alien(fb, t);               /* round 160 */
+"""),
+    # the quad anywhere on the target
+    ("""static void
+pfx_quad(GLuint tex, int w, int h, const GLint *sc)
+{""", """static void
+pfx_quad_at(GLuint tex, int x, int y, int w, int h, const GLint *sc, bool cover)
+{"""),
+    ("""	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glViewport(0, 0, w, h);
+	sweet_cover.x0 = 0.0f;""", """	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glViewport(x, y, w, h);
+	sweet_cover.x0 = 0.0f;"""),
+    ("""	sweet_cover.valid = sc == NULL || pc.region;
+""", """	sweet_cover.valid = cover && (sc == NULL || pc.region);
+"""),
+    ("""static void
+pfx_blit(void)
+{""", """static void
+pfx_quad(GLuint tex, int w, int h, const GLint *sc)
+{
+	pfx_quad_at(tex, 0, 0, w, h, sc, true);
+}
+
+static void
+pfx_blit(void)
+{"""),
+    ("""	pfx_e[e].tl0 = pfx_e[e].tl;
+""", """	pfx_e[e].tl0 = pfx_e[e].tl;     /* (mm: below) */
+"""),
+    ("""	pfx.cur[pfx.n++] = s;
+""", """	if (pfx.n == 0) {
+		mm_at.tex = pf_fb_tex(fbo);             /* (pf_draw_note has counted this draw) */
+		mm_at.rver = mm_at.tex < 8192 ? pf_rver[mm_at.tex] - 1 : 0;
+		mm_at.tver = mm_at.tex < 8192 ? pf_tver[mm_at.tex] : 0;
+		mm_at.epoch = pf_repoch;
+	}
+	pfx.cur[pfx.n++] = s;
+"""),
+    ("""		if (pfx.replayed && i == pfx.qn && ++pfx.ends > 6 && pfx.ends % 8 != 0) {
+""", """		if (pfx.replayed && i == pfx.qn && !mm_wanted() && ++pfx.ends > 6 && pfx.ends % 8 != 0) {
+"""),
+    ("""/* before a draw: true when it ends the cached start of the frame (pfx_post then draws the copy) */
+""", """/* round 160: was the run's screen read by such a draw in the last frames? then its runs are followed to their end */
+static uint32_t mm_last;
+static bool
+mm_wanted(void)
+{
+	return mm_last != 0 && pf_frame - mm_last <= 3;
+}
+
+static void
+pfx_alien(GLint fb, GLuint t)
+{
+	if (pfx.active && t != 0 && t == mm_at.tex && (fb != pfx.fbo || sgl_current != pfx.ctx)) {
+		static unsigned told;
+		if (told++ < 8) {
+			sweet_drm_log("sweetgl: PFX run of %d draws ends: its screen is drawn on through fbo %d (not %d)", pfx.n, fb, pfx.fbo);
+		}
+		pfx_end(false);
+	}
+}
+
+/* something else than a draw is about to write into texture t: a run of the screen in it ends here */
+static void
+pfx_tex_change(GLuint t)
+{
+	if (pfx.active && pfx.ctx == sgl_current && t != 0 && t == mm_at.tex) {
+		pfx_fb_change(pfx.fbo, 1);
+	}
+}
+
+/* before a draw: true when it ends the cached start of the frame (pfx_post then draws the copy) */
+"""),
+    ("""		sgl_bd_copy("copy", dt, x, y, width, height, 0);
+""", """		pfx_tex_change(dt > 0 ? (GLuint)dt : 0);        /* round 160 */
+		sgl_bd_copy("copy", dt, x, y, width, height, 0);
+"""),
+    ("""/*
+ * Round 134 (adapt.py): per render target""", """/*
+ * Round 160 (adapt.py): the pixels of an opaque draw that shrinks the whole
+ * screen, kept by all it depends on (mm_scr: the run's draws for the screen).
+ */
+#define MM_N 6
+#define MM_MINPX 100000
+#define MM_MAXPX 400000
+static struct mm_ent {
+	uint64_t s;             /* 0: free */
+	GLuint tex;
+	int x, y, w, h, tw, th; /* its box on the target; the copy's own size */
+	bool have;
+	uint32_t frame, stamp;
+} mm_e[MM_N];
+static struct {
+	int on;
+	GLuint fb;
+	void *ctx;
+	uint32_t stamp;
+	int k, why[4];
+	unsigned asked, nokey[8], shape, nosig, hits, copies, fresh, told, ndiff, differs;
+	int n;                  /* the last such draw's run, to tell what changed */
+	uint64_t cur[PFX_MAX];
+	int prog[PFX_MAX];
+	uint64_t part[PFX_MAX][3];
+} mm = {.on = -1};
+
+/* the draw is made of upright rectangles that leave no hole in their common box: its pixels into b (x y w h) */
+static bool
+mm_solid(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count, GLint b[4])
+{
+	GLint d[4], vp[4] = {0}, sc[4] = {0};
+	if (mode != GL_TRIANGLES || count % 6 != 0 || count > 96 || !dp_bbox(itype, indices, first, count, d)) {
+		return false;
+	}
+	float all[4], r[16][4], xs[32], ys[32];
+	memcpy(all, dp_f, sizeof(all));
+	int nx = 0, ny = 0, nr = count / 6;
+	for (int q = 0; q < nr; q++) {
+		/* the six vertices one by one: each on a corner of their box, all four corners taken, no triangle flat */
+		const void *ix = indices == NULL ? NULL : (const uint8_t *)indices +
+		    (size_t)(q * 6) * (itype == GL_UNSIGNED_SHORT ? 2 : itype == GL_UNSIGNED_BYTE ? 1 : 4);
+		int base = indices == NULL ? first + q * 6 : first, id[6];
+		if (!dp_bbox(itype, ix, base, 6, d)) {
+			return false;
+		}
+		memcpy(r[q], dp_f, sizeof(r[q]));
+		if (!(r[q][2] - r[q][0] > 0.0f && r[q][3] - r[q][1] > 0.0f)) {
+			return false;
+		}
+		for (int v = 0; v < 6; v++) {
+			const void *iv = indices == NULL ? NULL : (const uint8_t *)ix +
+			    (size_t)v * (itype == GL_UNSIGNED_SHORT ? 2 : itype == GL_UNSIGNED_BYTE ? 1 : 4);
+			if (!dp_bbox(itype, iv, indices == NULL ? base + v : first, 1, d)) {
+				return false;
+			}
+			const float e = 0.002f;
+			bool l = __builtin_fabsf(dp_f[0] - r[q][0]) < e, rt = __builtin_fabsf(dp_f[0] - r[q][2]) < e;
+			bool lo = __builtin_fabsf(dp_f[1] - r[q][1]) < e, hi = __builtin_fabsf(dp_f[1] - r[q][3]) < e;
+			if (l == rt || lo == hi) {
+				return false;
+			}
+			id[v] = (rt ? 1 : 0) | (hi ? 2 : 0);
+		}
+		/* two triangles that share a diagonal: each has three corners, together all four */
+		int a = 1 << id[0] | 1 << id[1] | 1 << id[2], c = 1 << id[3] | 1 << id[4] | 1 << id[5];
+		if (__builtin_popcount((unsigned)a) != 3 || __builtin_popcount((unsigned)c) != 3 || (a | c) != 15 ||
+		    ((a ^ 15) | (c ^ 15)) == 3 || ((a ^ 15) | (c ^ 15)) == 5 || ((a ^ 15) | (c ^ 15)) == 10 || ((a ^ 15) | (c ^ 15)) == 12) {
+			return false;
+		}
+		for (int i = 0; i < 4; i++) {
+			float v = r[q][i], *s = i & 1 ? ys : xs;
+			int *n = i & 1 ? &ny : &nx, k = 0;
+			while (k < *n && __builtin_fabsf(s[k] - v) >= 0.002f) {
+				k++;
+			}
+			if (k == *n) {
+				s[(*n)++] = v;
+			}
+		}
+	}
+	for (int i = 0; i < nx; i++) {
+		for (int j = 0; j < ny; j++) {
+			/* the cell up and right of (xs[i], ys[j]) */
+			float x1 = 1e30f, y1 = 1e30f;
+			for (int k = 0; k < nx; k++) {
+				x1 = xs[k] > xs[i] && xs[k] < x1 ? xs[k] : x1;
+			}
+			for (int k = 0; k < ny; k++) {
+				y1 = ys[k] > ys[j] && ys[k] < y1 ? ys[k] : y1;
+			}
+			if (x1 > 1e29f || y1 > 1e29f) {
+				continue;
+			}
+			float cx = (xs[i] + x1) * 0.5f, cy = (ys[j] + y1) * 0.5f;
+			bool in = false;
+			for (int q = 0; q < nr && !in; q++) {
+				in = cx > r[q][0] && cx < r[q][2] && cy > r[q][1] && cy < r[q][3];
+			}
+			if (!in) {
+				return false;
+			}
+		}
+	}
+	/* pixels whose centre lies inside; a side on a centre could go either way */
+	GLint e[4];
+	for (int i = 0; i < 4; i++) {
+		float f = all[i] - 0.5f, c = __builtin_ceilf(f);
+		if (!(f > -1e5f && f < 1e5f) || __builtin_fabsf(f - __builtin_roundf(f)) < 0.01f) {
+			return false;
+		}
+		e[i] = (GLint)c;
+	}
+	glGetIntegerv(GL_VIEWPORT, vp);
+	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	bool son = glIsEnabled(GL_SCISSOR_TEST);
+	for (int i = 0; i < 2; i++) {
+		e[i] = e[i] > vp[i] ? e[i] : vp[i];
+		e[i + 2] = e[i + 2] < vp[i] + vp[i + 2] ? e[i + 2] : vp[i] + vp[i + 2];
+		if (son) {
+			e[i] = e[i] > sc[i] ? e[i] : sc[i];
+			e[i + 2] = e[i + 2] < sc[i] + sc[i + 2] ? e[i + 2] : sc[i] + sc[i + 2];
+		}
+		e[i] = e[i] > 0 ? e[i] : 0;
+	}
+	b[0] = e[0];
+	b[1] = e[1];
+	b[2] = e[2] - e[0];
+	b[3] = e[3] - e[1];
+	return b[2] > 0 && b[3] > 0;
+}
+
+/* what the run's screen (into tex) holds now, 0: it cannot be told (mm.nokey) */
+static uint64_t
+mm_run(GLuint *tex)
+{
+	int why = 0;
+	GLuint *s = NULL;
+	if (pfx.on <= 0 || pfx.ctx != sgl_current) {
+		why = 1;
+	} else if (!pfx.active) {
+		why = 2;                /* cut by a draw that has no fingerprint, or never begun */
+	} else if (!pfx.track) {
+		why = 3;
+	} else if (pc.clip) {
+		why = 4;
+	} else if (pfx.n <= 0) {
+		why = 5;
+	} else if ((s = pf_fb_slot(pfx.fbo)) == NULL || *s == 0 || *s >= 8192 || *s >= TEXSZ_MAX || tex_argb[*s]) {
+		why = 6;
+	} else if (*s != mm_at.tex || pf_rver[*s] - mm_at.rver != (uint32_t)pfx.n || pf_tver[*s] != mm_at.tver ||
+	    pf_repoch != mm_at.epoch) {
+		why = 7;                /* something else was drawn there, or somewhere unknown */
+	}
+	if (why != 0) {
+		mm.nokey[why]++;
+		mm.k = why;
+		return 0;
+	}
+	*tex = *s;
+	uint64_t h = pfx_hash(1469598103934665603ull, pfx.cur, sizeof(pfx.cur[0]) * (size_t)pfx.n);
+	return h != 0 ? h : 1;
+}
+
+/* the page such a draw reads is not the last one's: at which draw, and why (some of them told) */
+static void
+mm_diff(void)
+{
+	int n = pfx.n < mm.n ? pfx.n : mm.n, i = 0;
+	while (i < n && pfx.cur[i] == mm.cur[i]) {
+		i++;
+	}
+	if (i < pfx.n || i < mm.n) {
+		mm.differs++;
+		double t = dp_now();
+		if (mm.n > 0 && t > 183.0 && mm.ndiff < 60) {
+			mm.ndiff++;
+			bool both = i < n;
+			sweet_drm_log("sweetgl: MM page at %.2f s: %d draws (last %d), unlike it from draw %d: prog %d (last %d)%s%s%s", t, pfx.n,
+			    mm.n, i, i < pfx.n ? pfx.cprog[i] : -1, i < mm.n ? mm.prog[i] : -1,
+			    both && pfx.cpart[i][0] != mm.part[i][0] ? " vertices" : "",
+			    both && pfx.cpart[i][1] != mm.part[i][1] ? " uniforms or textures" : "",
+			    both && pfx.cpart[i][2] != mm.part[i][2] ? " state" : "");
+		}
+	}
+	mm.n = pfx.n;
+	memcpy(mm.cur, pfx.cur, sizeof(pfx.cur[0]) * (size_t)pfx.n);
+	for (int k = 0; k < pfx.n; k++) {
+		mm.prog[k] = pfx.cprog[k];
+		memcpy(mm.part[k], pfx.cpart[k], sizeof(mm.part[k]));
+	}
+}
+
+static void
+mm_tell(void)
+{
+	static double next;
+	double t = pfx_now();
+	if (t < next) {
+		return;
+	}
+	if (next != 0.0 && mm.asked != 0) {
+		sweet_drm_log("sweetgl: MM %u draws shrank the screen: %u from the kept copy, %u copied, %u new; %u of another page than "
+		    "the last; no key %u (context %u, no run %u, not followed %u, clipped %u, empty %u, target %u, other draws %u), %u no rectangle, "
+		    "%u no fingerprint", mm.asked, mm.hits, mm.copies, mm.fresh, mm.differs, mm.nokey[1] + mm.nokey[2] + mm.nokey[3] +
+		    mm.nokey[4] + mm.nokey[5] + mm.nokey[6] + mm.nokey[7], mm.nokey[1], mm.nokey[2], mm.nokey[3], mm.nokey[4],
+		    mm.nokey[5], mm.nokey[6], mm.nokey[7], mm.shape, mm.nosig);
+		mm.asked = mm.hits = mm.copies = mm.fresh = mm.differs = mm.shape = mm.nosig = 0;
+		memset(mm.nokey, 0, sizeof(mm.nokey));
+	}
+	next = t + 10.0;
+}
+
+/* before a draw into a target that is not the screen: 2: it is drawn from the kept copy, 1: mm_post copies its pixels */
+static int
+mm_pre(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if (mm.on < 0) {
+		const char *e = getenv("SWEETGL_MM");
+		mm.on = !(e != NULL && e[0] == '0');
+	}
+	if (mm.on <= 0 || pfx.on <= 0 || count < 6 || glIsEnabled(GL_BLEND)) {
+		return 0;
+	}
+	GLint fb = 0, prog = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	struct pfx_pinfo *pi = fb != 0 && fb != pfx.fbo ? pfx_info(prog) : NULL;
+	if (pi == NULL || pi->bad || pi->ok != 1) {
+		return 0;
+	}
+	/* a sampler of the program holds a surface as large as the screen */
+	GLuint scr = 0;
+	for (int i = 0; i < pi->nu && scr == 0; i++) {
+		GLint un = -1;
+		if (pi->u[i].ty == GL_SAMPLER_2D) {
+			glGetUniformiv((GLuint)prog, pi->u[i].loc, &un);
+			GLuint t = un >= 0 && un < UNITS ? unit_held[un] : 0;
+			scr = t > 0 && t < TEXSZ_MAX && nat_tex[t] ? t : 0;
+		}
+	}
+	GLint d[4], b[4];
+	if (scr == 0 || !dp_bbox(itype, indices, first, count, d) || (long)d[2] * d[3] < MM_MINPX || (long)d[2] * d[3] > MM_MAXPX) {
+		return 0;
+	}
+	GLboolean cm[4] = {0};
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	mm_tell();
+	mm.asked++;
+	mm_last = pf_frame;
+	GLuint run = 0;
+	uint64_t key = mm_run(&run);
+	if (key != 0 && run != scr) {
+		mm.nokey[mm.k = 6]++;
+		key = 0;
+	}
+	if (key == 0) {
+		if (mm.told < 40 && dp_now() > 183.0) {
+			mm.told++;
+			sweet_drm_log("sweetgl: MM no key (%d) at %.2f s: run of %d, active %d, followed %d, last reason eagl.c line %d (%d %d %d)",
+			    mm.k, dp_now(), pfx.n, pfx.active, pfx.track, pfx_why[0], pfx_why[1], pfx_why[2], pfx_why[3]);
+		}
+		mm.n = 0;
+		return 0;
+	}
+	mm_diff();
+	if (!(cm[0] && cm[1] && cm[2] && cm[3]) || !mm_solid(mode, itype, indices, first, count, b)) {
+		mm.shape++;
+		return 0;
+	}
+	mm_scr.tex = scr;
+	mm_scr.key = key;
+	mm_scr.used = false;
+	uint64_t s = pfx_sig(mode, itype, indices, first, count, prog);
+	mm_scr.key = 0;
+	GLuint tg = pf_fb_tex(fb);
+	if (s == 0 || !mm_scr.used || tg == 0 || tg >= TEXSZ_MAX || tex_w[tg] == 0) {
+		mm.nosig++;
+		return 0;
+	}
+	int tw = tex_w[tg], th = tex_h[tg];
+	if (b[0] + b[2] > tw || b[1] + b[3] > th) {
+		mm.shape++;
+		return 0;
+	}
+	PFX_H(s, tw);
+	PFX_H(s, th);
+	if (mm.ctx != sgl_current) {
+		memset(mm_e, 0, sizeof(mm_e));          /* another context's names */
+		mm.fb = 0;
+		mm.ctx = sgl_current;
+	}
+	int o = 0;
+	for (int i = 0; i < MM_N; i++) {
+		if (mm_e[i].s == s) {
+			o = i;
+			break;
+		}
+		if (mm_e[i].stamp < mm_e[o].stamp) {
+			o = i;
+		}
+	}
+	struct mm_ent *e = &mm_e[o];
+	mm.k = o;
+	if (e->s != s) {
+		e->s = s;
+		e->have = false;
+		e->frame = pf_frame;
+		e->stamp = ++mm.stamp;
+		e->x = b[0];
+		e->y = b[1];
+		e->w = b[2];
+		e->h = b[3];
+		mm.fresh++;
+		return 0;
+	}
+	e->stamp = ++mm.stamp;
+	bool again = pf_frame - e->frame <= 8;
+	e->frame = pf_frame;
+	if (e->w != b[2] || e->h != b[3] || e->x != b[0] || e->y != b[1]) {
+		e->s = 0;               /* cannot be: the state is in the fingerprint */
+		return 0;
+	}
+	if (e->have) {
+		pfx_quad_at(e->tex, e->x, e->y, e->w, e->h, NULL, e->x == 0 && e->y == 0 && e->w == tw && e->h == th);
+		mm.hits++;
+		return 2;
+	}
+	return again ? 1 : 0;
+}
+
+/* the draw mm_pre asked for has been made: a copy of its pixels */
+static void
+mm_post(int how)
+{
+	if (how != 1) {
+		return;
+	}
+	struct mm_ent *e = &mm_e[mm.k];
+	GLint rfb = 0, dfb = 0, active = GL_TEXTURE0, bound = 0, bits[2] = {0, 0};
+	GLboolean cm[4] = {1, 1, 1, 1};
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	(void)glGetError();
+	glBindTexture(GL_TEXTURE_2D, pf_fb_tex(dfb));
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_RED_SIZE, &bits[0]);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_ALPHA_SIZE, &bits[1]);
+	GLenum err = GL_NO_ERROR;
+	if (bits[0] == 8 && bits[1] == 8) {
+		if (e->tex == 0) {
+			glGenTextures(1, &e->tex);
+			e->tw = e->th = 0;
+		}
+		glBindTexture(GL_TEXTURE_2D, e->tex);
+		if (e->tw != e->w || e->th != e->h) {
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e->w, e->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			e->tw = e->w;
+			e->th = e->h;
+		}
+		if (mm.fb == 0) {
+			glGenFramebuffers(1, &mm.fb);
+		}
+		bool sc_on = glIsEnabled(GL_SCISSOR_TEST);
+		glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+		if (sc_on) {
+			glDisable(GL_SCISSOR_TEST);
+		}
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)dfb);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mm.fb);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->tex, 0);
+		glBlitFramebuffer(e->x, e->y, e->x + e->w, e->y + e->h, 0, 0, e->w, e->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		err = glGetError();
+		glColorMask(cm[0], cm[1], cm[2], cm[3]);
+		if (sc_on) {
+			glEnable(GL_SCISSOR_TEST);
+		}
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
+	}
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glActiveTexture((GLenum)active);
+	if (bits[0] != 8 || bits[1] != 8 || err != GL_NO_ERROR) {
+		sweet_drm_log("sweetgl: MM off: no copy of %dx%d (%d/%d bits, error %#x)", e->w, e->h, bits[0], bits[1], err);
+		mm.on = 0;
+		return;
+	}
+	e->have = true;
+	mm.copies++;
+	static unsigned told;
+	if (told++ < 12) {
+		sweet_drm_log("sweetgl: MM kept %d,%d %dx%d: the screen after %d draws, shrunk", e->x, e->y, e->w, e->h, pfx.n);
+	}
+}
+
+/*
+ * Round 134 (adapt.py): per render target"""),
+])
+
+for _f, _a in (('DrawArrays', '0, NULL, first, count'), ('DrawElements', 'type, indices, 0, count')):
+    _d = 'mode, first, count, 0, NULL, false' if _f == 'DrawArrays' else 'mode, 0, count, type, indices, true'
+    edit('eagl.c', [("""	unsigned pc_on = pfx_c_bind(%s);
+	GLint shs[4];
+	bool sh_on = sc_shrink(as_set, %s, shs);
+	fm_draw(%s);
+	if (sh_on) {
+		glScissor(shs[0], shs[1], shs[2], shs[3]);
+	}
+	pfx_c_unbind(pc_on);
+""" % (_a, _a, _d), """	int mm_how = mm_pre(mode, %s);     /* round 160 */
+	if (mm_how != 2) {
+		unsigned pc_on = pfx_c_bind(%s);
+		GLint shs[4];
+		bool sh_on = sc_shrink(as_set, %s, shs);
+		fm_draw(%s);
+		if (sh_on) {
+			glScissor(shs[0], shs[1], shs[2], shs[3]);
+		}
+		pfx_c_unbind(pc_on);
+		mm_post(mm_how);
+	}
+""" % (_a, _a, _a, _d))])
