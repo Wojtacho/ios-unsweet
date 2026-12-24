@@ -2995,3 +2995,17 @@ Commits 805b24a (round 164), and round 165 (same commit as this section). Librar
 - Guess, not yet seen in a log: CA turns one corner of the mask for all four corners. On the PC a turned mask makes round 164's code fail in the same way (check 9 every time). Round 165 takes any turned or mirrored texture and logs the first refused draws in full ("CN odd draw", "CN check N failed").
 - **Round 165** (being tested), second part: in r163's log 39 of 60 "MM page unlike it" lines name draw 0, the same program, and only its settings. The fingerprint held settings that do nothing (blend mode without blending, unused blend colour, side to cull without culling, a scissor around the whole viewport), which a frame's first draw inherits from the last frame. They are left out now (`SWEETGL_DS=0`: as before); the log line "DS first draw of the page, settings that differ" names what still differs.
 - PC tests: `mm` 15 and 16 (leftover settings that do nothing: 6 of 6 kept copies used, 0 of 6 with SWEETGL_DS=0; settings that matter: none used, pixels equal), `cn` 20 (turned mask). check.sh passes.
+
+## 2026-12-24 (night): round 165 on the phone, round 166
+Commits 2a9e5f3 (round 165), and round 166 (same commit as this section). Library only, BOOT stays the r159 kernel. Round 165: script `round165.txt`, boot 211; short runs with `libshort.txt` (App Library only, ~3 min, the whole log fits into the ring): boots 212 and 213.
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r163 | 44.0 | 1 % | 35.6 | 18 % | 2 % | 25.0 / 25.7 |
+| r165 | 44.1 | 0 % | 35.4 | 17 % | 3 % | 25.2 / 26.9 |
+
+- The leftover settings were real: "MM page unlike it from draw 0: prog 16 state" 39 -> 0. No measurable gain in frame rate from it.
+- No tile was merged in r165 either. The guess about turned masks was wrong. Seen in the log now: CA puts back only the outer triangle of each corner (24 indices, every second triangle without area; the mask is one corner, mirrored), and it saves the corners at 1.15 times the panel's scale.
+- **Round 166** (being tested): the merged draw takes such triangles: the cells of the tile's mesh are cut along the long edge, only the outer part is multiplied by the mask. The saved corners may be off by up to 0.3 px (they were resampled twice before, now the screen itself stays).
+- The >= 58 ms frames come once per swipe (37 in ~40 swipes): the whole page drawn anew ("PFX MISSED"), a first pass of 13 draws ~14.5 ms, then 50 draws. They were not there in the short run. Round 166 logs their first 16 draws and where they differ from the last such frame.
+- PC tests: `cn` 23 cases, with the triangles in the order seen on the phone; a version that takes them for squares fails. check.sh passes.

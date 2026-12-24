@@ -11864,7 +11864,10 @@ static int cn_st;               /* 1: a corner copy was seen, 2: it is held, 3: 
  * fit, and A and B are drawn as CA made them (cn_flush).
  */
 #define CN_LEARN 8              /* so many of them unread afterwards before the first one is left out */
-struct cn_q { float p[4], o[2], t[2][2][3]; };  /* x0 y0 x1 y1 in window pixels; texture k's u, v: at o, change per pixel right, up */
+struct cn_q {
+	float p[4], r[4], t[2][2][3];           /* x0 y0 x1 y1 in window pixels: what is left of it, all of it; texture k's u, v: at r, change per pixel right, up */
+	int half;                               /* 0: all of r, else only the triangle with its right angle at corner half - 1 (1: right, 2: up) */
+};
 static struct {
 	int live, clean, na, nb;
 	void *ctx;
@@ -11946,21 +11949,15 @@ cn_array(GLint l, GLint *size, size_t *st, const uint8_t **ptr)
 
 /* round 165: a draw that cn_quads refuses, the first ones told in full */
 static int
-cn_odd(int line, GLint prog, int nt, const float (*xy)[2], const float (*uv)[6][2])
+cn_odd(int line, GLint prog, int nt, int count, float (*xy)[2], float (*uv)[24][2])
 {
 	static int told;
-	if (told >= 6) {
+	if (told >= 4) {
 		return 0;
 	}
 	told++;
 	char l[420] = "";
 	int o = 0;
-	for (int v = 0; xy != NULL && v < 6; v++) {
-		o += snprintf(l + o, sizeof(l) - (size_t)o, " | %.3f %.3f", xy[v][0], xy[v][1]);
-		for (int k = 0; k < nt; k++) {
-			o += snprintf(l + o, sizeof(l) - (size_t)o, " %.5f %.5f", uv[k][v][0], uv[k][v][1]);
-		}
-	}
 	struct lz_prog *pi = lz_info(prog);
 	for (int k = 0; xy == NULL && pi != NULL && k < nt; k++) {
 		GLint sz = 0, on = 0, buf = 0, type = 0;
@@ -11974,10 +11971,21 @@ cn_odd(int line, GLint prog, int nt, const float (*xy)[2], const float (*uv)[6][
 		    pi->attr[k], on, buf, type, sz, pi->noff);
 	}
 	sweet_drm_log("sweetgl: CN odd draw of prog %d, eagl.c line %d%s", prog, line, l);
+	/* every corner, short lines: the log cuts them at ~250 characters */
+	for (int k = -1; xy != NULL && k < nt; k++) {
+		for (int v = 0; v < count; v += 12) {
+			o = 0;
+			for (int w = v; w < v + 12 && w < count; w++) {
+				o += k < 0 ? snprintf(l + o, sizeof(l) - (size_t)o, "%s%.1f %.1f", w % 3 ? "," : " | ", xy[w][0], xy[w][1]) :
+				    snprintf(l + o, sizeof(l) - (size_t)o, "%s%.3f %.3f", w % 3 ? "," : " | ", uv[k][w][0], uv[k][w][1]);
+			}
+			sweet_drm_log("sweetgl: CN odd %s %d%s", k < 0 ? "xy" : k == 0 ? "tex0" : "tex1", v, l);
+		}
+	}
 	return 0;
 }
 
-/* the draw's upright rectangles, 6 vertices each: how many, 0: not such a draw. Textures may be turned, mirrored, sheared */
+/* the draw's upright rectangles (or halves of them), 6 vertices each: how many, 0: not such a draw. Textures may be turned, mirrored, sheared */
 static int
 cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLsizei count, struct cn_q *q, int max)
 {
@@ -11988,23 +11996,23 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 	GLfloat m[16], tm[2][4];
 	if (pi == NULL || count <= 0 || count % 6 != 0 || count / 6 > max || !dp_bbox(itype, indices, first, count, box) ||
 	    as_posloc[prog] <= 0 || !cn_array(as_posloc[prog] - 1, &sz[0], &st[0], &p[0])) {
-		return cn_odd(__LINE__, prog, nt, NULL, NULL);
+		return cn_odd(__LINE__, prog, nt, count, NULL, NULL);
 	}
 	if (indices != NULL) {
 		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
 	}
 	for (int k = 0; k < nt; k++) {
 		if (ebuf != 0 || !pi->ok[k] || pi->noff > 0 || !cn_array(pi->attr[k], &sz[k + 1], &st[k + 1], &p[k + 1])) {
-			return cn_odd(__LINE__, prog, nt, NULL, NULL);
+			return cn_odd(__LINE__, prog, nt, count, NULL, NULL);
 		}
 		glGetUniformfv((GLuint)prog, pi->mat[k], tm[k]);
 	}
 	glGetUniformfv((GLuint)prog, as_matloc[prog] - 1, m);
 	glGetIntegerv(GL_VIEWPORT, vp);
 	int n = 0;
+	float xya[24][2], uva[2][24][2];
 	for (GLsizei i = 0; i < count; i += 6) {
-		float xy[6][2], uv[2][6][2];
-		struct cn_q *d = &q[n];
+		float (*xy)[2] = &xya[i];
 		for (int v = 0; v < 6; v++) {
 			size_t x = indices == NULL ? (size_t)(first + i + v) : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[i + v] :
 			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[i + v] : ((const GLuint *)indices)[i + v];
@@ -12012,14 +12020,24 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 			float z = sz[0] > 2 ? e[2] : 0.0f, w = sz[0] > 3 ? e[3] : 1.0f;
 			float cw = m[3] * e[0] + m[7] * e[1] + m[11] * z + m[15] * w;
 			if (!(cw > 0.0f)) {
-				return cn_odd(__LINE__, prog, nt, NULL, NULL);
+				return cn_odd(__LINE__, prog, nt, count, NULL, NULL);
 			}
 			xy[v][0] = (float)vp[0] + ((m[0] * e[0] + m[4] * e[1] + m[8] * z + m[12] * w) / cw + 1.0f) * 0.5f * (float)vp[2];
 			xy[v][1] = (float)vp[1] + ((m[1] * e[0] + m[5] * e[1] + m[9] * z + m[13] * w) / cw + 1.0f) * 0.5f * (float)vp[3];
 			for (int k = 0; k < nt; k++) {
 				const float *t = (const float *)(const void *)(p[k + 1] + x * st[k + 1]);
-				uv[k][v][0] = t[0] * tm[k][0] + tm[k][2];
-				uv[k][v][1] = t[1] * tm[k][1] + tm[k][3];
+				uva[k][i + v][0] = t[0] * tm[k][0] + tm[k][2];
+				uva[k][i + v][1] = t[1] * tm[k][1] + tm[k][3];
+			}
+		}
+	}
+	for (GLsizei i = 0; i < count; i += 6) {
+		float (*xy)[2] = &xya[i], uv[2][6][2];
+		struct cn_q *d = &q[n];
+		for (int v = 0; v < 6; v++) {
+			for (int k = 0; k < nt; k++) {
+				uv[k][v][0] = uva[k][i + v][0];
+				uv[k][v][1] = uva[k][i + v][1];
 			}
 			for (int c = 0; c < 2; c++) {
 				d->p[c] = v == 0 || xy[v][c] < d->p[c] ? xy[v][c] : d->p[c];
@@ -12027,7 +12045,7 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 			}
 		}
 		if (!(d->p[0] > -1e5f && d->p[1] > -1e5f && d->p[2] < 1e5f && d->p[3] < 1e5f)) {
-			return cn_odd(__LINE__, prog, nt, xy, uv);
+			return cn_odd(__LINE__, prog, nt, count, xya, uva);
 		}
 		if (d->p[2] - d->p[0] < 0.01f || d->p[3] - d->p[1] < 0.01f) {
 			continue;               /* no pixels */
@@ -12038,14 +12056,14 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 			for (int c = 0; c < 2; c++) {
 				bool far = xy[v][c] - d->p[c] > d->p[c + 2] - xy[v][c];
 				if ((far ? d->p[c + 2] - xy[v][c] : xy[v][c] - d->p[c]) > 0.01f) {
-					return cn_odd(__LINE__, prog, nt, xy, uv);      /* not upright */
+					return cn_odd(__LINE__, prog, nt, count, xya, uva);      /* not upright */
 				}
 				at[v] |= far << c;
 			}
 			for (int k = 0; k < nt && (have >> at[v] & 1); k++) {
 				float e0 = uv[k][v][0] - uv[k][of[at[v]]][0], e1 = uv[k][v][1] - uv[k][of[at[v]]][1];
 				if (!(e0 > -1e-4f && e0 < 1e-4f && e1 > -1e-4f && e1 < 1e-4f)) {
-					return cn_odd(__LINE__, prog, nt, xy, uv);      /* its two triangles do not fit together */
+					return cn_odd(__LINE__, prog, nt, count, xya, uva);      /* its two triangles do not fit together */
 				}
 			}
 			if (!(have >> at[v] & 1)) {
@@ -12053,34 +12071,57 @@ cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLs
 			}
 			have |= 1 << at[v];
 		}
-		/* two triangles that make the whole rectangle: each has three different corners, the ones they lack lie across */
-		int l0 = 6 - at[0] - at[1] - at[2], l1 = 6 - at[3] - at[4] - at[5];
-		if (have != 15 || at[0] == at[1] || at[1] == at[2] || at[0] == at[2] || at[3] == at[4] || at[4] == at[5] || at[3] == at[5] ||
-		    l0 + l1 != 3) {
-			return cn_odd(__LINE__, prog, nt, xy, uv);
+		/* two triangles that make the whole rectangle, the corners they lack lie across; or one of them has no pixels: CA puts
+		 * back only the outer triangle of each corner */
+		bool g[2];
+		int lack[2];
+		for (int k = 0; k < 2; k++) {
+			const int *a = &at[k * 3];
+			g[k] = a[0] != a[1] && a[1] != a[2] && a[0] != a[2];
+			lack[k] = 6 - a[0] - a[1] - a[2];
 		}
-		d->o[0] = d->p[0];
-		d->o[1] = d->p[1];
+		if (g[0] && g[1] ? lack[0] + lack[1] != 3 : !(g[0] || g[1]) || have != (15 & ~(1 << lack[g[0] ? 0 : 1]))) {
+			return cn_odd(__LINE__, prog, nt, count, xya, uva);
+		}
+		int no = g[0] && g[1] ? -1 : lack[g[0] ? 0 : 1];
+		d->half = no < 0 ? 0 : 4 - no;
+		memcpy(d->r, d->p, sizeof(d->r));
 		for (int k = 0; k < nt; k++) {
 			for (int c = 0; c < 2; c++) {
-				float a = uv[k][of[0]][c], b = uv[k][of[1]][c], e = uv[k][of[2]][c], bend = b + e - a - uv[k][of[3]][c];
-				if (!(bend > -1e-4f && bend < 1e-4f)) {
-					return cn_odd(__LINE__, prog, nt, xy, uv);
+				float e[4];
+				for (int w = 0; w < 4; w++) {
+					e[w] = w != no ? uv[k][of[w]][c] : 0.0f;
 				}
-				d->t[k][c][0] = a;
-				d->t[k][c][1] = (b - a) / (d->p[2] - d->p[0]);
-				d->t[k][c][2] = (e - a) / (d->p[3] - d->p[1]);
+				if (no >= 0) {
+					e[no] = e[no ^ 1] + e[no ^ 2] - e[no ^ 3];
+				}
+				float bend = e[1] + e[2] - e[0] - e[3];
+				if (!(bend > -1e-4f && bend < 1e-4f)) {
+					return cn_odd(__LINE__, prog, nt, count, xya, uva);
+				}
+				d->t[k][c][0] = e[0];
+				d->t[k][c][1] = (e[1] - e[0]) / (d->p[2] - d->p[0]);
+				d->t[k][c][2] = (e[2] - e[0]) / (d->p[3] - d->p[1]);
 			}
 		}
 		n++;
 	}
-	return n > 0 ? n : cn_odd(__LINE__, prog, nt, NULL, NULL);
+	return n > 0 ? n : cn_odd(__LINE__, prog, nt, count, NULL, NULL);
 }
 
 static float
 cn_at(const struct cn_q *q, int k, int c, float x, float y)
 {
-	return q->t[k][c][0] + q->t[k][c][1] * (x - q->o[0]) + q->t[k][c][2] * (y - q->o[1]);
+	return q->t[k][c][0] + q->t[k][c][1] * (x - q->r[0]) + q->t[k][c][2] * (y - q->r[1]);
+}
+
+/* above 0: inside q's triangle, were its corner's two sides endless */
+static float
+cn_side(const struct cn_q *q, float x, float y)
+{
+	int c = q->half - 1;
+	float a = (x - q->r[0]) / (q->r[2] - q->r[0]), b = (y - q->r[1]) / (q->r[3] - q->r[1]);
+	return 1.0f - (c & 1 ? 1.0f - a : a) - (c & 2 ? 1.0f - b : b);
 }
 
 /* q cut to s (x0 y0 x1 y1), false: nothing is left */
@@ -12242,7 +12283,7 @@ cn_line(float *l, int n, float v, float lo, float hi)
 static bool
 cn_merge(const struct cn_q *c, int nc, GLuint mask)
 {
-	static GLfloat v[CN_CUTS * CN_CUTS * 6][7];
+	static GLfloat v[CN_CUTS * CN_CUTS * 12][7];
 	GLuint p = cn_program();
 	struct cn_q b = cn.b;
 	float s[4] = {(float)cn.bsc[0], (float)cn.bsc[1], (float)(cn.bsc[0] + cn.bsc[2]), (float)(cn.bsc[1] + cn.bsc[3])};
@@ -12274,16 +12315,44 @@ cn_merge(const struct cn_q *c, int nc, GLuint mask)
 					m = &c[i];
 				}
 			}
-			static const uint8_t cx[6] = {0, 2, 0, 0, 2, 2}, cy[6] = {1, 1, 3, 3, 1, 3};
-			for (int i = 0; i < 6; i++, n++) {
-				float px = r[cx[i]], py = r[cy[i]];
-				v[n][0] = (px - (float)cn.vp[0]) / (float)cn.vp[2] * 2.0f - 1.0f;
-				v[n][1] = (py - (float)cn.vp[1]) / (float)cn.vp[3] * 2.0f - 1.0f;
-				v[n][2] = cn_at(&b, 0, 0, px, py);
-				v[n][3] = cn_at(&b, 0, 1, px, py);
-				v[n][4] = m != NULL ? cn_at(m, 0, 0, px, py) : 0.0f;
-				v[n][5] = m != NULL ? cn_at(m, 0, 1, px, py) : 0.0f;
-				v[n][6] = m != NULL ? 1.0f : 0.0f;
+			/* side 0: under the mask, 1: the rest of the cell beyond a triangle's long edge */
+			for (int side = 0; side < (m != NULL && m->half ? 2 : 1); side++) {
+				const float rx[4] = {r[0], r[2], r[2], r[0]}, ry[4] = {r[1], r[1], r[3], r[3]};
+				float g[6][2];
+				int ng = 0;
+				for (int i = 0; i < 4; i++) {
+					if (m == NULL || !m->half) {
+						g[ng][0] = rx[i];
+						g[ng++][1] = ry[i];
+						continue;
+					}
+					int e = (i + 1) & 3;
+					float a = cn_side(m, rx[i], ry[i]), z = cn_side(m, rx[e], ry[e]);
+					a = a > -1e-4f && a < 1e-4f ? 0.0f : a;
+					z = z > -1e-4f && z < 1e-4f ? 0.0f : z;
+					if (side == 0 ? a >= 0.0f : a <= 0.0f) {
+						g[ng][0] = rx[i];
+						g[ng++][1] = ry[i];
+					}
+					if ((a > 0.0f && z < 0.0f) || (a < 0.0f && z > 0.0f)) {
+						g[ng][0] = rx[i] + (rx[e] - rx[i]) * (a / (a - z));
+						g[ng++][1] = ry[i] + (ry[e] - ry[i]) * (a / (a - z));
+					}
+				}
+				bool in = m != NULL && side == 0;
+				for (int i = 1; i + 1 < ng; i++) {
+					const int f[3] = {0, i, i + 1};
+					for (int k = 0; k < 3; k++, n++) {
+						float px = g[f[k]][0], py = g[f[k]][1];
+						v[n][0] = (px - (float)cn.vp[0]) / (float)cn.vp[2] * 2.0f - 1.0f;
+						v[n][1] = (py - (float)cn.vp[1]) / (float)cn.vp[3] * 2.0f - 1.0f;
+						v[n][2] = cn_at(&b, 0, 0, px, py);
+						v[n][3] = cn_at(&b, 0, 1, px, py);
+						v[n][4] = in ? cn_at(m, 0, 0, px, py) : 0.0f;
+						v[n][5] = in ? cn_at(m, 0, 1, px, py) : 0.0f;
+						v[n][6] = in ? 1.0f : 0.0f;
+					}
+				}
 			}
 		}
 	}
@@ -12426,6 +12495,7 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		return false;
 	}
 	bool hold = cn_st >= 2, live = cn.clean >= CN_LEARN;
+	float off[2] = {0};
 	int why = 0, step = cn_st == 0 ? 0 : kind == 1 ? 1 : 2;
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
 	glGetIntegerv(GL_VIEWPORT, vp);
@@ -12468,6 +12538,9 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 			}
 		}
 		why = cn.na == 0 ? 4 : why;
+		for (int i = 0; i < cn.na; i++) {
+			why = cn.a[i].half ? 4 : why;
+		}
 		for (int i = 0; i < cn.nlost; i++) {
 			if (cn.lost[i].t == to) {
 				cn.lost[i] = cn.lost[--cn.nlost];       /* overwritten now, unread */
@@ -12505,7 +12578,7 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		if (bl[0] != GL_ONE || bl[1] != GL_ONE_MINUS_SRC_ALPHA || bl[2] != GL_ONE || bl[3] != GL_ONE_MINUS_SRC_ALPHA ||
 		    bl[4] != GL_FUNC_ADD || bl[5] != GL_FUNC_ADD) {
 			why = 7;
-		} else if (t0 == cn.cap || t0 == cn.scr || cn_quads(prog, 1, itype, indices, first, count, &cn.b, 1) != 1) {
+		} else if (t0 == cn.cap || t0 == cn.scr || cn_quads(prog, 1, itype, indices, first, count, &cn.b, 1) != 1 || cn.b.half) {
 			why = 8;
 		} else if (hold && !mk_take(&cn.db, prog, mode, itype, indices, first, count)) {
 			why = 5;
@@ -12531,6 +12604,7 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		for (int i = 0; i < n && why == 0; i++) {
 			/* what C reads there is what A had copied from the same place, at all four corners */
 			float q[4][2];
+			int no = c[i].half ? 4 - c[i].half : -1;                /* a triangle has no such corner */
 			for (int e = 0; e < 4; e++) {
 				float x = c[i].p[(e & 1) * 2], y = c[i].p[1 + (e >> 1) * 2];
 				q[e][0] = cn_at(&c[i], 1, 0, x, y) * cw;
@@ -12541,7 +12615,8 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 				const float *p = cn.a[k].p;
 				bool in = true;
 				for (int e = 0; e < 4; e++) {
-					in = in && q[e][0] > p[0] - 0.05f && q[e][0] < p[2] + 0.05f && q[e][1] > p[1] - 0.05f && q[e][1] < p[3] + 0.05f;
+					in = in && (e == no || (q[e][0] > p[0] - 0.3f && q[e][0] < p[2] + 0.3f && q[e][1] > p[1] - 0.3f &&
+					    q[e][1] < p[3] + 0.3f));
 				}
 				if (in) {
 					break;
@@ -12554,8 +12629,10 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 			for (int e = 0; e < 4; e++) {
 				float dx = cn_at(&cn.a[k], 0, 0, q[e][0], q[e][1]) * sw - c[i].p[(e & 1) * 2];
 				float dy = cn_at(&cn.a[k], 0, 1, q[e][0], q[e][1]) * sh - c[i].p[1 + (e >> 1) * 2];
-				if (!(dx > -0.05f && dx < 0.05f && dy > -0.05f && dy < 0.05f)) {
+				if (e != no && !(dx > -0.3f && dx < 0.3f && dy > -0.3f && dy < 0.3f)) {
 					why = 13;
+					off[0] = dx;
+					off[1] = dy;
 				}
 			}
 			for (int j = 0; j < i && why == 0; j++) {
@@ -12599,8 +12676,8 @@ cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei cou
 		told++;
 		const float *a = cn.a[0].p, *b = cn.b.p;
 		sweet_drm_log("sweetgl: CN check %d failed: prog %d, %d + %d rectangles, copy %.2f,%.2f-%.2f,%.2f tex %u, tile %.2f,%.2f-%.2f,%.2f "
-		    "tex %u, now tex %u and %u", why, prog, cn.na, cn.nb, a[0], a[1], a[2], a[3], cn.cap, b[0], b[1], b[2], b[3], cn.tile, t0,
-		    kind == 2 && u[1] >= 0 && u[1] < UNITS ? unit_held[u[1]] : 0);
+		    "tex %u, now tex %u and %u, off by %.2f %.2f", why, prog, cn.na, cn.nb, a[0], a[1], a[2], a[3], cn.cap, b[0], b[1], b[2], b[3], cn.tile, t0,
+		    kind == 2 && u[1] >= 0 && u[1] < UNITS ? unit_held[u[1]] : 0, off[0], off[1]);
 	}
 	cn_flush();
 	return false;
@@ -12708,4 +12785,44 @@ static uint64_t pfx_part[3];            /*"""),
 	memcpy(ds_first[1], ds_first[0], sizeof(ds_first[1]));
 	mm.n = pfx.n;
 	memcpy(mm.cur, pfx.cur,"""),
+])
+
+# Round 166: the tiles' corners are put back as triangles (round 164's section). Measurement: the frame of every swipe that draws the whole page anew (13 draws, ~14.5 ms, then the page
+# again): its first draws in lines short enough for the log, and at which draw it differs from the last such frame.
+edit('eagl.c', [('#define PN_N 7\n', '#define PN_N 16\n'),
+    ('		if (t > 183.0 && t - pn.last > 0.12) {        /* the measured phases start at ~184 s */',
+     '		if (t > 100.0 && t - pn.last > 0.12) {        /* a short run\'s swipes start at ~130 s */'),
+    ("""			sweet_drm_log("sweetgl: PFX MISSED frame at %.1f s: %d screen draws, %d runs, %d draws of a kept start, %d in "
+			    "another context%s", t, pn.draws, pn.runs, pn.best, pn.other, l);
+""", """			char *cut = strstr(l, " | ");
+			if (cut != NULL) {
+				*cut = 0;
+			}
+			sweet_drm_log("sweetgl: PFX MISSED frame at %.1f s: %d screen draws, %d runs, %d draws of a kept start, %d in "
+			    "another context%s", t, pn.draws, pn.runs, pn.best, pn.other, l);
+			static struct { int n; uint64_t cur[PFX_MAX], part[PFX_MAX][3]; GLint prog[PFX_MAX]; } was;
+			int n = pfx.n < was.n ? pfx.n : was.n, i = 0;
+			while (i < n && pfx.cur[i] == was.cur[i]) {
+				i++;
+			}
+			bool both = i < n;
+			sweet_drm_log("sweetgl: PFX MISSED run of %d (missed before: %d), unlike that one from draw %d: prog %d (then %d)%s%s%s", pfx.n,
+			    was.n, i, i < pfx.n ? pfx.cprog[i] : -1, i < was.n ? was.prog[i] : -1,
+			    both && pfx.cpart[i][0] != was.part[i][0] ? " vertices" : "",
+			    both && pfx.cpart[i][1] != was.part[i][1] ? " uniforms or textures" : "",
+			    both && pfx.cpart[i][2] != was.part[i][2] ? " state" : "");
+			was.n = pfx.n;
+			memcpy(was.cur, pfx.cur, sizeof(was.cur[0]) * (size_t)pfx.n);
+			memcpy(was.part, pfx.cpart, sizeof(was.part[0]) * (size_t)pfx.n);
+			memcpy(was.prog, pfx.cprog, sizeof(was.prog[0]) * (size_t)pfx.n);
+			for (int a = 0; a < pn.n && (pn.told <= 12 || (t > 225.0 && pn.told <= 40)); a += 4) {
+				char m[230] = "";
+				for (int k = a, o = 0; k < a + 4 && k < pn.n && o < 180; k++) {
+					o += snprintf(m + o, sizeof(m) - (size_t)o, " | %d: p%d n%d b%d c%d %d,%d %dx%d%s", k, pn.d[k].prog, pn.d[k].count,
+					    pn.d[k].blend, pn.d[k].cover, pn.d[k].box[0], pn.d[k].box[1], pn.d[k].box[2], pn.d[k].box[3],
+					    pn.d[k].sc[4] ? " sc" : "");
+				}
+				sweet_drm_log("sweetgl: PFX MISSED draws%s", m);
+			}
+"""),
 ])
