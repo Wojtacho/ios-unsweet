@@ -46,6 +46,10 @@ if [ "$CMD" = setup ]; then
 fi
 
 O=$A3; B=$I/mesa-ios; M=$I/mesa
+# A53=1: code made for the phone's Cortex-A53 cores (in order, 32 KB of instruction cache; r0p3: multiply erratum
+# 835769) instead of the iPhone's, Mesa at -O2 instead of -O3; its own build folder, use another OUT_DIR too
+CPU=(); MOPT=()
+if [ "${A53:-0}" = 1 ]; then CPU=(-mcpu=cortex-a53 -mfix-cortex-a53-835769); MOPT=(-Doptimization=2); B=$I/mesa-ios-a53; fi
 export PATH="$I/bin:$PATH"
 # Mesa sources: only files that mesa-fixup.py or a header changed are touched (short rebuilds)
 N=$I/mesa.new; rm -rf "$N"; mkdir -p "$N"
@@ -54,7 +58,7 @@ python3 -I "$H/mesa-fixup.py" "$N" > /dev/null
 rsync -rlc --delete "$N/" "$M/"; rm -rf "$N"
 python3 -I "$H/adapt.py" "$SAILFISH" "$O/src"
 XT=(-target arm64-apple-ios16.0 -isysroot "$SDK")
-q() { printf "'%s', " "$@"; }
+q() { [ $# = 0 ] || printf "'%s', " "$@"; }
 cat > "$O/ios-cross.txt" <<EOF
 [binaries]
 c = ['clang', $(q "${XT[@]}")]
@@ -68,8 +72,8 @@ strip = 'llvm-strip'
 pkg-config = 'false'
 
 [built-in options]
-c_args = ['-I$H/include']
-cpp_args = ['-I$H/include', '-fno-sized-deallocation']
+c_args = [$(q "${CPU[@]}")'-I$H/include']
+cpp_args = [$(q "${CPU[@]}")'-I$H/include', '-fno-sized-deallocation']
 
 [host_machine]
 system = 'darwin'
@@ -80,7 +84,7 @@ endian = 'little'
 EOF
 # the option list of build.sh, so both builds stay the same
 OPT=$(sed -n '/meson setup "$B" "$M"/,/^fi/p' "$H/build.sh" | tr -d '\\' | tr '\n\t' '  ' | sed 's/.*ios-cross.txt"//; s/ fi *$//')
-[ -f "$B/build.ninja" ] || "$MESON" setup "$B" "$M" --cross-file "$O/ios-cross.txt" $OPT > "$O/setup.log"
+[ -f "$B/build.ninja" ] || "$MESON" setup "$B" "$M" --cross-file "$O/ios-cross.txt" $OPT "${MOPT[@]}" > "$O/setup.log"
 ninja -C "$B" -j "$JOBS" $(ninja -C "$B" -t targets all | grep -o '^src/[^:]*[.]a' | sort -u) > "$O/mesa.log"
 # ld64.lld takes the first library that has a symbol: libmesa before the compilers' stand-ins for it
 LIBS=$( { find "$B/src/mesa" -name '*.a' | sort; find "$B/src" -name '*.a' ! -name '*_standalone.a' ! -path "$B/src/mesa/*" | sort; } )
@@ -98,7 +102,7 @@ INC="-I$H/include -I$H -I$O/src -I$M/include -I$M/src -I$M/src/mesa -I$M/src/map
 	-I$M/src/gallium/winsys -I$B/src -I$B/src/mesa -I$B/src/mapi"
 PIDS=()
 for f in "$O/src/sweetgl" "$O/src/eagl" "$O/src/layerdump" "$O/src/dispatch" "$O/src/worker" "$H/sweet_drm_pan"; do
-	clang "${XT[@]}" -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o" 2> "$O/$(basename "$f").err" &
+	clang "${XT[@]}" "${CPU[@]}" -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o" 2> "$O/$(basename "$f").err" &
 	PIDS+=($!)
 done
 for p in "${PIDS[@]}"; do wait "$p" || { cat "$O"/*.err | grep -A3 error | head -40; exit 1; }; done

@@ -2905,3 +2905,21 @@ Measured with the r158 build, no new code: scripts/round158p.txt (home phase 1 =
 3. Then even pacing at 30 Hz, and G3D 800 MHz with a temperature limit if the App Library still needs it.
 
 Tools added in twrp-write/hosttest: displaysplit.py (the display thread's time in a `prof` window, idle threads taken off) and profsym.py (backboardd's CPU by function, needs the unpadded dylib of the same build), pipemodel.py (the rough model behind the plan's estimates). `prof N` works once per boot.
+
+## 2026-12-24 (evening): round 159, library builds on Linux
+Commits 617b6d6, 4112b35 (round 159), 3c870a5 (Linux build, ticket check), 358be52 on branch a510f-arm64ci (kernel workflow on arm64 runners). Kernel: CI run 51622157662 (macos-15, arm64); the Intel run 51611414264 never got a runner and was cancelled. Phone: BOOT = r159 kernel, `/mnt/dane2/Claude/a510f-ios-boot-r159.tar`; the way back is `a510f-ios-boot-r150.tar`.
+
+- **sweetgl builds on the PC**: `a510f/sweetgl/build-linux.sh` (clang + lld against the iOS 16 SDK, `adhoc-sign.py` signs like `codesign -s -`), 58 s for everything, ~10 s after a change. twrp-write/ci-tools/localround.sh flashes and runs such a build, kernelonly.sh waits for a kernel from CI. Only the kernel needs GitHub now. `A53=1` builds for Cortex-A53.
+- **Round 159** (frame tickets: the display thread does not wait for the GL worker at a frame's end; partial clears of a waiting layer; no native vibrancy shader):
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|
+| r158 | 32.4 | 5 % | 23.5 | 51 % | 39.5 / - |
+| r159b: new library, old kernel (no tickets) | 34.7 | 3 % | 26.1 | 40 % | 32.6 / 28.1 |
+| **r159: new library and kernel** | **42.3** | **1 %** | **28.2** | **32 %** | 33.0 / 32.1 |
+
+  On the panel (kernel "phase N motion" lines): home 40.8 / 40.5 fps, App Library 25.7-27.0. No panic, no ticket timeout, guard and job-fault lines as in r159b.
+- **A trap an old kernel does not know returns success** (iokit_user_client_trap). The first r159 build therefore took the r150 kernel for one with tickets (run r159lib, its numbers do not count). sweet_drm_tickets() now also needs a refusal of stage 3.
+- App Library frames over 42 ms of GPU time also keep the worker busy for ~50 ms (r159: 258 frames, GPU 42-58 ms, worker 50.4): the GPU and the worker's CPU both have to come down.
+- App switcher: black background in all runs from r148 to r159b, only r159lib showed the wallpaper. Old and intermittent (see round 99-105), still open.
+- PC tests: check.sh passes. New part `mm` for round 160 (14 cases). It showed that the page cache missed a copy into the screen and draws through a second framebuffer; both fixed in round 160, neither seen on the phone.
