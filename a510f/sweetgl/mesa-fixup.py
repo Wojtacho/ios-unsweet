@@ -6,6 +6,7 @@ usage: mesa-fixup.py MESA_DIR
 Each change is a literal replacement that must match exactly once, so a
 different Mesa version fails here instead of building something unexpected.
 """
+import os
 import sys
 
 M = sys.argv[1]
@@ -1463,3 +1464,126 @@ edit('src/compiler/glsl/gl_nir_link_uniforms.c', [
       }
       for (unsigned i = 0; i < num_params; i++) {
 """)])
+
+# round 169, test builds only (SGL_DEFS=-DSGL_MEMLAT): what Mesa's part of a draw goes to ("sweetgl: WM", printed by memlat.h), and
+# what writes to a buffer of the GPU cost (its memory is not cached)
+if 'SGL_MEMLAT' in os.environ.get('SGL_DEFS', ''):
+    edit('src/mesa/state_tracker/st_draw.c', [
+        ("""void
+st_prepare_draw(struct gl_context *ctx, const st_state_bitset state_mask)
+{
+   struct st_context *st = ctx->st;
+""", """extern void ml_mark(int i);
+void
+st_prepare_draw(struct gl_context *ctx, const st_state_bitset state_mask)
+{
+   struct st_context *st = ctx->st;
+   ml_mark(0);
+"""),
+        ("""   st_validate_state(st, state_mask);
+   st_context_add_work(st);
+""", """   st_validate_state(st, state_mask);
+   st_context_add_work(st);
+   ml_mark(1);
+""")])
+    p = M + '/src/gallium/drivers/panfrost/pan_cmdstream.c'
+    s = open(p, encoding='utf-8').read()
+    def one(a, b, n=1):
+        global s
+        assert s.count(a) == n, (s.count(a), a)
+        s = s.replace(a, b)
+    one("""   ctx->draw_calls++;
+
+   if (indirect && indirect->buffer) {""", """   ctx->draw_calls++;
+   ml_mark(2);
+
+   if (indirect && indirect->buffer) {""")
+    one("""   panfrost_update_active_prim(ctx, info);
+
+   /* Take into account a negative bias */""", """   ml_mark(3);
+#if PAN_ARCH == 4
+   {
+      extern uint64_t ml_ticks(void);
+      extern double ml_nc[4];
+      static unsigned k;
+      if (++k % 4096 == 0) {
+         struct pan_ptr t = pan_pool_alloc_aligned(&batch->pool.base, 4096, 64);
+         volatile uint32_t *w = t.cpu;
+         volatile uint64_t *d = t.cpu;
+         uint64_t a = ml_ticks(), x = 0;
+         for (int i = 0; i < 1024; i++) w[i] = i;
+         uint64_t b = ml_ticks();
+         for (int i = 0; i < 1024; i++) w[(i * 5) & 1023] = i;
+         uint64_t c = ml_ticks();
+         for (int i = 0; i < 256; i++) x += d[i * 2];
+         uint64_t e = ml_ticks();
+         memset(t.cpu, (int)x, 4096);
+         __asm__ volatile("" ::: "memory");
+         uint64_t f = ml_ticks();
+         ml_nc[0] = (b - a) / 26.0; ml_nc[1] = (c - b) / 26.0; ml_nc[2] = (e - c) / 26.0; ml_nc[3] = (f - e) / 26.0;
+         ml_mark(31);
+      }
+   }
+#endif
+   panfrost_update_active_prim(ctx, info);
+
+   /* Take into account a negative bias */""")
+    one("""   panfrost_statistics_record(ctx, info, draw);
+
+   panfrost_update_state_3d(batch);
+   panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+   panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
+   panfrost_clean_state_3d(ctx);
+""", """   panfrost_statistics_record(ctx, info, draw);
+
+   ml_mark(4);
+   panfrost_update_state_3d(batch);
+   ml_mark(5);
+   panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+   ml_mark(6);
+   panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
+   panfrost_clean_state_3d(ctx);
+   ml_mark(7);
+""")
+    one("""                                    info->mode == MESA_PRIM_POINTS);
+#endif
+""", """                                    info->mode == MESA_PRIM_POINTS);
+#endif
+   ml_mark(8);
+""")
+    one("""      JOBX(launch_draw)(batch, info, drawid_offset, draw, vertex_count);
+""", """      JOBX(launch_draw)(batch, info, drawid_offset, draw, vertex_count);
+   ml_mark(9);
+""")
+    one("""      batch->textures[st] = panfrost_emit_texture_descriptors(batch, st);
+   }
+""", """      batch->textures[st] = panfrost_emit_texture_descriptors(batch, st);
+   }
+   ml_mark(11 + (st == MESA_SHADER_FRAGMENT ? 5 : 0));
+""")
+    one("""      batch->samplers[st] = panfrost_emit_sampler_descriptors(batch, st);
+   }
+""", """      batch->samplers[st] = panfrost_emit_sampler_descriptors(batch, st);
+   }
+   ml_mark(12 + (st == MESA_SHADER_FRAGMENT ? 5 : 0));
+""")
+    one("""         &batch->nr_push_uniforms[st]);
+   }
+
+#if PAN_ARCH <= 7
+""", """         &batch->nr_push_uniforms[st]);
+   }
+   ml_mark(13 + (st == MESA_SHADER_FRAGMENT ? 5 : 0));
+
+#if PAN_ARCH <= 7
+""")
+    one("""      batch->rsd[st] = panfrost_emit_frag_shader_meta(batch);
+   }
+""", """      batch->rsd[st] = panfrost_emit_frag_shader_meta(batch);
+   }
+   ml_mark(14 + (st == MESA_SHADER_FRAGMENT ? 5 : 0));
+""")
+    i = s.index('\nstatic', s.rindex('#include "'))
+    s = s[:i] + '\nextern void ml_mark(int i);\n' + s[i:]
+    open(p, 'w', encoding='utf-8', newline='\n').write(s)
+

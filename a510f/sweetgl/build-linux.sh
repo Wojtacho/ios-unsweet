@@ -102,7 +102,7 @@ INC="-I$H/include -I$H -I$O/src -I$M/include -I$M/src -I$M/src/mesa -I$M/src/map
 	-I$M/src/gallium/winsys -I$B/src -I$B/src/mesa -I$B/src/mapi"
 PIDS=()
 for f in "$O/src/sweetgl" "$O/src/eagl" "$O/src/layerdump" "$O/src/dispatch" "$O/src/worker" "$H/sweet_drm_pan"; do
-	clang "${XT[@]}" "${CPU[@]}" -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o" 2> "$O/$(basename "$f").err" &
+	clang "${XT[@]}" "${CPU[@]}" -O2 -Wall -fvisibility=hidden ${SGL_DEFS:-} @"$O/mesa-defines.rsp" $INC -c "$f.c" -o "$O/$(basename "$f").o" 2> "$O/$(basename "$f").err" &
 	PIDS+=($!)
 done
 for p in "${PIDS[@]}"; do wait "$p" || { cat "$O"/*.err | grep -A3 error | head -40; exit 1; }; done

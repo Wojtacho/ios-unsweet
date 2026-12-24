@@ -58,6 +58,7 @@ static struct {
 	unsigned cmds, draws, waits, wakes, full, frames, ahead, by_slot[SGL_SLOTS + 1];
 	uint64_t bytes;
 	double flush, next;
+	unsigned hops, far;                     /* round 169: the worker went on on another core, on one of the other four */
 } sgw_st;
 static struct { double t0; unsigned ahead; } sgw_fr;             /* round 148: this frame's first call; under sgw_lock */
 unsigned sweet_frame_ahead(void);
@@ -93,10 +94,30 @@ sgw_relax(void)
 #endif
 }
 
+/* round 169: the core this runs on (iOS keeps its number in TPIDR_EL0); 0-3 and 4-7 share a cache each */
+static inline unsigned
+sgw_cpu(void)
+{
+#ifdef __APPLE__
+	uint64_t c;
+	__asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(c));
+	return (unsigned)(c & 0xfff);
+#else
+	return 0;
+#endif
+}
+#ifdef SGL_MEMLAT
+_Atomic int sgw_ca_cpu;
+#include "memlat.h"
+#else
+#define ML_CMD(fn, call) call
+#endif
+
 static void *
 sgw_main(void *arg)
 {
 	(void)arg;
+	unsigned cpu = 0;
 	sgw_self = true;
 #ifdef __APPLE__
 	pthread_setname_np("sweetgl.worker");
@@ -129,8 +150,14 @@ sgw_main(void *arg)
 		while (pos != end) {
 			struct sgw_cmd *c = (struct sgw_cmd *)(void *)(sgw_ring + pos % SGW_RING);
 			uint32_t size = c->size;        /* its caller may reuse the bytes once done moves */
+			unsigned now = sgw_cpu();
+			if (now != cpu) {
+				sgw_st.hops++;
+				sgw_st.far += (now ^ cpu) >> 2 & 1;
+				cpu = now;
+			}
 			if (c->fn != NULL) {
-				c->fn(c + 1);
+				ML_CMD(c->fn, c->fn(c + 1));
 			}
 			pos += size;
 			atomic_store(&sgw_done, pos);
@@ -158,6 +185,10 @@ sgw_start(void)
 	pthread_attr_setstacksize(&a, 4u << 20);        /* Mesa compiles shaders on it */
 	sgw_state = !(e != NULL && e[0] == '0') && pthread_create(&th, &a, sgw_main, NULL) == 0;
 	pthread_attr_destroy(&a);
+#if defined(SGL_MEMLAT) && SGL_MEMLAT > 1
+	pthread_t ml;
+	pthread_create(&ml, NULL, ml_main, NULL);
+#endif
 }
 
 bool
@@ -172,6 +203,9 @@ sgw_on(void)
 static void
 sgw_publish(void)
 {
+#ifdef SGL_MEMLAT
+	atomic_store_explicit(&sgw_ca_cpu, (int)sgw_cpu(), memory_order_relaxed);
+#endif
 	if (atomic_load_explicit(&sgw_pub, memory_order_relaxed) == sgw_head) {
 		return;
 	}
@@ -277,6 +311,7 @@ sgw_log(double t)
 		sweet_drm_log("sweetgl: WORKER 10 s: %u flushes (%u ahead, waited %.1f ms), %u calls %u draws %llu KB, %u waits:%s; "
 		    "%u wakes, %u ring full", sgw_st.frames, sgw_st.ahead, sgw_st.flush * 1e3, sgw_st.cmds, sgw_st.draws,
 		    (unsigned long long)(sgw_st.bytes >> 10), sgw_st.waits, top, sgw_st.wakes, sgw_st.full);
+		sweet_drm_log("sweetgl: WORKER cores: %u changes, %u to the other four, in %u flushes", sgw_st.hops, sgw_st.far, sgw_st.frames);
 	}
 	memset(&sgw_st, 0, sizeof(sgw_st));
 	sgw_st.next = t + 10.0;

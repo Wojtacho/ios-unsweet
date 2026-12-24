@@ -13208,3 +13208,63 @@ sv_enabled(void)
 		}
 """),
 ])
+
+# round 169: marks for the worker's test build (SGL_DEFS=-DSGL_MEMLAT): what a draw's time goes to, by step, and how often each line
+# asks Mesa for its state ("sweetgl: WS", "sweetgl: WQ", every 10 s)
+if os.environ.get('SGL_DEFS', '').find('SGL_MEMLAT') >= 0:
+    s = open(os.path.join(out, 'eagl.c')).read()
+    for q, args in (('glGetIntegerv', 'sweet_q_int'), ('glIsEnabled', 'sweet_q_enabled'), ('glGetVertexAttribiv', 'sweet_q_attribiv'),
+                    ('glGetVertexAttribPointerv', 'sweet_q_attribptr'), ('glGetBooleanv', 'sweet_q_bool'),
+                    ('glGetFramebufferAttachmentParameteriv', 'sweet_q_fbatt')):
+        d = '#define %s %s\n' % (q, args)
+        assert s.count(d) == 1, q
+        s = s.replace(d, '#define %s(...) (ml_q[__LINE__]++, %s(__VA_ARGS__))\n' % (q, args))
+    a = s.index('\n#define glGetIntegerv(')
+    s = s[:a] + """
+extern unsigned ml_q[20000];
+#define glGetUniformiv(...) (ml_q[__LINE__]++, glGetUniformiv(__VA_ARGS__))
+#define glGetUniformfv(...) (ml_q[__LINE__]++, glGetUniformfv(__VA_ARGS__))
+#define glGetProgramiv(...) (ml_q[__LINE__]++, glGetProgramiv(__VA_ARGS__))
+#define glGetTexLevelParameteriv(...) (ml_q[__LINE__]++, glGetTexLevelParameteriv(__VA_ARGS__))
+#define glGetTexParameteriv(...) (ml_q[__LINE__]++, glGetTexParameteriv(__VA_ARGS__))
+""" + s[a:]
+    a = s.index('\nsgl_DrawElements(void *rctx'); b = s.index('\n}\n', a)
+    f = s[a:b]
+    steps = [('if (p0_skip(mode, count)) {', 0), ('cn_before(mode, count);', 1), ('bool fresh = draw_prep(mode, count);', 1), ('sgl_big_draw_check();', 1),
+        ('if (bdz_hold(mode, type, indices, 0, count)) {', 0), ('if (cn_draw(mode, type, indices, 0, count)) {', 0),
+        ('if (mk_draw(mode, type, indices, 0, count)) {', 0), ('pf_draw_note(type, indices, 0, count);', 1),
+        ('bool as_set = sgl_auto_scissor(type, indices, 0, count);', 1), ('sgl_probe(mode, count, type, indices, 0);', 1),
+        ('sgl_cover_note(mode, type, indices, 0, count);', 1), ('bool pf_on = pfx_pre(mode, type, indices, 0, count);', 1),
+        ('bool dp_on = dp_pre(mode, type, indices, 0, count);', 1), ('bool pm_on = pfx_m_bind();', 1),
+        ('int mm_how = mm_pre(mode, type, indices, 0, count);     /* round 160 */', 1), ('unsigned pc_on = pfx_c_bind(type, indices, 0, count);', 1),
+        ('bool sh_on = sc_shrink(as_set, type, indices, 0, count, shs);', 1), ('fm_draw(mode, 0, count, type, indices, true);', 1),
+        ('pfx_c_unbind(pc_on);', 1), ('mm_post(mm_how);', 1), ('pfx_m_unbind(pm_on);', 1), ('pd_note(type, indices, 0, count);', 1),
+        ('dp_post(dp_on);', 1), ('pfx_post(pf_on);', 1), ('mk_done();', 1), ('sgl_auto_scissor_end(as_set);', 1)]
+    names = []
+    f = f.replace('SGL_CUR(rctx);', 'SGL_CUR(rctx);\n\tuint64_t ml_t = ml_ticks(); ml_draws++;', 1)
+    for n, (at, plain) in enumerate(steps):
+        assert f.count(at) == 1, at
+        names.append(re.search(r'(\w+)\(', at.replace('if (', '')).group(1))
+        if plain:
+            f = f.replace(at, at + ' ML_MARK(%d);' % n)
+        else:
+            e = f.index('\n\t}\n', f.index(at)) + 4
+            f = f[:e] + ' ML_MARK(%d);' % n + f[e:]
+    s = s[:a] + f + s[b:]
+    k = s.rindex('void\nsgl_DrawElements(void *rctx')
+    s = s[:k] + """extern uint64_t ml_ticks(void), ml_st[32];
+extern unsigned ml_draws;
+extern const char *ml_names[32];
+#define ML_MARK(i) do { uint64_t t = ml_ticks(); ml_st[i] += t - ml_t < 2600000 ? t - ml_t : 0; ml_t = t; } while (0)
+const char *ml_names[32] = {%s};
+
+""" % ', '.join('"%s"' % n for n in names) + s[k:]
+    # the draw itself inside fm_draw
+    s = s.replace('#define glGetIntegerv(', """extern uint64_t ml_ticks(void), ml_gl; extern unsigned ml_gln;
+static uint64_t ml_gt;
+extern uint64_t ml_mt;
+#define ML_GL(call) (ml_gt = ml_mt = ml_ticks(), call, ml_gt = ml_ticks() - ml_gt, ml_gl += ml_gt < 2600000 ? ml_gt : 0, (void)ml_gln++)
+#define glDrawElements(...) ML_GL(glDrawElements(__VA_ARGS__))
+#define glDrawArrays(...) ML_GL(glDrawArrays(__VA_ARGS__))
+#define glGetIntegerv(""", 1)
+    open(os.path.join(out, 'eagl.c'), 'w').write(s)

@@ -3064,3 +3064,30 @@ looked different. The two matrices (columns r, g, b, a, bias):
   64-surface limit stays.
 - No panic, no ticket timeout, QCHECK 0 wrong.
 
+
+## 2026-12-24 (night): where the worker's time goes (test builds r169a-r169f), round 169 not written yet
+
+Test instrumentation: `memlat.h`, and blocks in `worker.h`, `adapt.py`, `mesa-fixup.py`, active only with `SGL_DEFS=-DSGL_MEMLAT`
+for the library build (`=2` also runs the memory test thread). The normal build has none of it (0 of its log strings).
+
+- Memory (r169a): L1 2 ns, L2 13 ns (up to 192 KB), DRAM 165-190 ns at rest, 240-320 ns while drawing. 1400 MHz. A clock read 1.23 us.
+- A draw (r169d, 18563 draws): ~144 us, of which Mesa's draw 78-90 us and ours ~56 us: pf_draw_note 12.6, pfx_pre 12.1,
+  draw_prep 11.8, dp_pre 3.2, sgl_cover_note 3.1, sgl_auto_scissor 2.2, pfx_post 2.2. 97 questions to Mesa per draw, 26.6 of them
+  in pfx_sig, 14.1 in dp_bbox_calc.
+- Mesa's draw (r169e, last windows, us): validate 27-31, fs textures 14-15, cso+vbuf 11-20, main 9-11, batch 5-6, vs constants 4-5,
+  vertex 4-5, fs rsd 3-4, varying 2, jobs 2-3, index 1-2. Flat: no single stage to fix.
+- The same kind of draw on the PC (Mesa's drm-shim, `perf/drawcost.c` in the workspace): 6300-13600 instructions, ~13200 with
+  texture, matrix and program changes. Reading: the phone mostly waits for memory (guess from instruction count and latency,
+  not measured with counters).
+- GPU memory (r169f): writes are cheap (1024 stores 2-4 us, jumping 4-9, memset of 4 KB 1-3), reads are not (256 loads 37-81 us).
+  The suspicion that descriptor writes cost the time was wrong. Reading GPU memory back must be avoided.
+- CoreAnimation's thread on the worker's four cores or on the other four: 189 against 183 us a draw (7911 and 9919 draws, 64+ draws
+  after a change), 155 against 152 in the last window. No gain worth a kernel: dropped. The first draws after a change of cores cost
+  180-270 us, but there are few of them.
+
+The phone is back on the r168 library (run r168back), kernel r159.
+
+Unfinished, round 169 (library only): work out the facts of a draw once (program, target, viewport, scissor, blend, attributes,
+matrix, screen box) and share them between sgl_auto_scissor, sgl_cover_note, dp_bbox, pfx_sig, pf_draw_note and ring_note; look the
+layer list up once per draw and not per texture unit; take the old debug ring, the feedback queries, pn_draw, pd_note and dp_pre's
+clock reads out of the draw path. Estimate: ours 56 -> ~22 us a draw, 3-4.5 ms a frame. Then check.sh, a short run, the full run.
