@@ -188,8 +188,9 @@ static struct {
 static double spk_last = -1.0;
 static double fr_now;           /* uptime at the last frame's end; round 154: from 261 s (App Library, 45-58 ms) frames over 42 ms too */
 
-static uint64_t fe[32];         /* the last jobs of the newest frames */
-static unsigned fe_head, fe_tail;
+#define FE_N 512
+static uint64_t fe[FE_N];       /* the last jobs of the newest frames (told in bulk, many frames later) */
+static unsigned fe_head, fe_tail, fe_told;
 static void spike_end(void);
 
 /* lock held */
@@ -220,9 +221,10 @@ spike_add(const struct sweet_pass_cur *c, uint32_t us)
 static void
 spike_end(void)
 {
-	/* round 160: spread over the run (one per 0.3 s), or the warm-up uses all of them */
+	/* round 160: spread over the run (one in 8 frames), or the warm-up uses all of them */
 	if (spk.us >= (fr_now > 261.0 ? 42000u : 60000u) && spk.logged < (fr_now > 261.0 ? 400u : 120u) &&
-	    fr_now - spk_last >= 0.3) {
+	    (fe_head != 0 ? fe_tail - fe_told >= 8 : fr_now - spk_last >= 0.3)) {
+		fe_told = fe_tail;
 		spk.logged++;
 		spk_last = fr_now;
 		/* by target size: passes, ms, draws; the biggest 10 */
@@ -322,7 +324,7 @@ pq_harvest(void)
 		}
 		uint32_t us = qpage->job_us[pq[i].seq % QPAGE_JOBS];
 		const struct sweet_pass_cur *c = &pq[i].c;
-		while (fe_tail != fe_head && pq[i].seq > fe[fe_tail % 32]) {
+		while (fe_tail != fe_head && pq[i].seq > fe[fe_tail % FE_N]) {
 			fe_tail++;
 			spike_end();
 		}
@@ -661,10 +663,10 @@ sweet_drm_last_job(void)
 {
 	pthread_mutex_lock(&lock);
 	uint64_t s = last_seq;
-	if (fe_head - fe_tail >= 32) {
+	if (fe_head - fe_tail >= FE_N) {
 		fe_tail++;
 	}
-	fe[fe_head++ % 32] = s;         /* asked once a frame, right after its flush */
+	fe[fe_head++ % FE_N] = s;         /* asked once a frame, right after its flush */
 	pthread_mutex_unlock(&lock);
 	return s;
 }

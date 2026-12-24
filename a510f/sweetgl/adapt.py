@@ -10887,3 +10887,808 @@ for _f in ('DrawArrays', 'DrawElements'):
     assert 'return' not in _b[_k:]
     _s = _s[:_i] + _b + _s[_j:]
     open(_p, 'w', encoding='utf-8', newline='\n').write(_s)
+
+# Round 162 (speed): the App Library boxes' masks, the same picture 8-10 times a frame, are drawn once and kept.
+# SWEETGL_MK=0: off.
+edit('eagl.c', [('static void lz_touch(unsigned tex);', '''static bool mk_clear(unsigned mask, const float cc[4], bool sc_on, const int sc[4]);    /* round 162 */
+static void mk_touch(unsigned tex);
+static void mk_forget(void);
+static int mk_used;
+static void lz_touch(unsigned tex);'''),
+    ('	if (!lz_clear(pend_clear.mask, ', '	if (!mk_clear(pend_clear.mask, pend_clear.cc, pend_clear.sc_on, pend_clear.sc) &&\n	    !lz_clear(pend_clear.mask, '),
+    ('	if (!lz_clear(mask, cc, glIsEnabled(GL_SCISSOR_TEST), sc)) {', '''	if (!mk_clear(mask, cc, glIsEnabled(GL_SCISSOR_TEST), sc) &&
+	    !lz_clear(mask, cc, glIsEnabled(GL_SCISSOR_TEST), sc)) {'''),
+    ('''static void
+lz_touch(GLuint tex)
+{
+''', '''static void
+lz_touch(GLuint tex)
+{
+	mk_touch(tex);                  /* round 162 */
+'''),
+    ('''lz_touch_read_fb(void)
+{
+	if (lz_used == 0 ||''', '''lz_touch_read_fb(void)
+{
+	if ((lz_used == 0 && mk_used == 0) ||'''),
+    ('	if (lz_used > 0) {\n		GLint lt = 0;', '	if (lz_used > 0 || mk_used > 0) {\n		GLint lt = 0;'),
+    ('		lz_used = 0;\n		pfx_recs_off(0);\n', '		lz_used = 0;\n		mk_forget();\n		pfx_recs_off(0);\n'),
+    ('		lz_used = 0;\n		lz_fb = 0;\n', '		lz_used = 0;\n		mk_forget();\n		lz_fb = 0;\n'),
+    ('''/* round 154: on the worker, before the draws of a backdrop capture that nobody shows */''', r'''/*
+ * Round 162 (adapt.py): small masks kept by content. CA draws the rounded
+ * mask of every App Library box anew each frame (a clear and two draws
+ * without textures into a pool texture, ~1.4 ms of GPU each), always the
+ * same picture. Such a clear and its draws are held here instead of going to
+ * Mesa; a draw that samples the texture gets our copy of the picture (K),
+ * drawn once. Whatever else needs the texture makes the held draws first
+ * (mk_flush), in the texture itself, as CA made them.
+ */
+#define MK_DRAWS 4
+#define MK_SNAPS 48
+#define MK_RECS 24
+#define MK_KEPT 4
+#define MK_MINPX 40000
+#define MK_BLOB 6144
+struct mk_snap {                /* one draw, all it depends on */
+	uint64_t s;             /* its fingerprint, 0: free */
+	unsigned stamp;
+	GLint prog;
+	uint32_t ver;
+	GLenum mode;
+	GLsizei count;
+	GLint st[16], sc[4];
+	GLfloat bc[4];
+	GLboolean cm[4];
+	int na, nu;             /* as the program's pfx_pinfo */
+	struct { GLint loc, on, size, type, norm, off; GLfloat cv[4]; } a[PFX_NA];
+	uint32_t blob[MK_BLOB / 4];     /* vertices one array after the other, then the uniforms, 64 bytes an element */
+	int uoff;
+};
+static struct mk_rec {          /* a texture whose clear and draws are held */
+	GLuint tex;             /* 0: free */
+	uint32_t tver;
+	GLint fb;
+	int w, h, n, d[MK_DRAWS];
+	bool sc_on;
+	GLint sc[4];            /* the clear's scissor, and the box it covers (x0 y0 x1 y1) */
+	GLint c[4], u[4];       /* u: box around the draws */
+	GLfloat cc[4];
+	uint64_t key;
+	unsigned stamp;
+} mk_r[MK_RECS];
+static struct mk_kept {
+	uint64_t key;           /* 0: free */
+	GLuint tex, fb;
+	int w, h;
+	uint32_t frame;         /* last used in */
+	GLint par[8];
+} mk_k[MK_KEPT];
+static struct mk_snap *mk_s;
+static int mk_used, mk_on = -1;
+static unsigned mk_stamp;
+static struct { unsigned clears, held, reads, hits, made, again, nofit, noplace, outside, late, touched; double mpx; } mk_ms;
+static struct { int u; GLuint tex; } mk_sw[4];
+static int mk_nsw;
+
+static bool
+mk_enabled(void)
+{
+	if (mk_on < 0) {
+		const char *e = getenv("SWEETGL_MK");
+		mk_on = !(e != NULL && e[0] == '0');
+		if (mk_on > 0 && (mk_s = calloc(MK_SNAPS, sizeof(*mk_s))) == NULL) {
+			mk_on = 0;
+		}
+	}
+	return mk_on > 0 && pfx.on > 0 && pfx.ctx != NULL && pfx.ctx == sgl_current;
+}
+
+static struct mk_rec *
+mk_of(GLuint tex)
+{
+	for (int i = 0; mk_used > 0 && tex != 0 && i < MK_RECS; i++) {
+		if (mk_r[i].tex == tex) {
+			if (mk_r[i].tver == pf_tver[tex]) {
+				return &mk_r[i];
+			}
+			mk_r[i].tex = 0;        /* deleted or given new storage */
+			mk_used--;
+		}
+	}
+	return NULL;
+}
+
+/* the program's uniforms between GL and p (64 bytes an element); false: too many */
+static int
+mk_uniforms(const struct pfx_pinfo *pi, GLint prog, uint32_t *p, int room, bool set)
+{
+	int n = 0;
+	for (int i = 0; i < pi->nu; i++) {
+		for (GLint k = 0; k < pi->u[i].sz; k++, n += 64) {
+			if (n + 64 > room) {
+				return -1;
+			}
+			GLint loc = pi->u[i].loc + k;
+			GLfloat *f = (GLfloat *)(void *)((uint8_t *)p + n);
+			GLint *v = (GLint *)(void *)f;
+			bool ints = false;
+			switch (pi->u[i].ty) {
+			case GL_INT: case GL_INT_VEC2: case GL_INT_VEC3: case GL_INT_VEC4:
+			case GL_BOOL: case GL_BOOL_VEC2: case GL_BOOL_VEC3: case GL_BOOL_VEC4:
+				ints = true;
+			}
+			if (!set) {
+				memset(f, 0, 64);
+				if (ints) {
+					glGetUniformiv((GLuint)prog, loc, v);
+				} else {
+					glGetUniformfv((GLuint)prog, loc, f);
+				}
+				continue;
+			}
+			switch (pi->u[i].ty) {
+			case GL_FLOAT: glUniform1fv(loc, 1, f); break;
+			case GL_FLOAT_VEC2: glUniform2fv(loc, 1, f); break;
+			case GL_FLOAT_VEC3: glUniform3fv(loc, 1, f); break;
+			case GL_FLOAT_VEC4: glUniform4fv(loc, 1, f); break;
+			case GL_FLOAT_MAT2: glUniformMatrix2fv(loc, 1, GL_FALSE, f); break;
+			case GL_FLOAT_MAT3: glUniformMatrix3fv(loc, 1, GL_FALSE, f); break;
+			case GL_FLOAT_MAT4: glUniformMatrix4fv(loc, 1, GL_FALSE, f); break;
+			case GL_INT_VEC2: case GL_BOOL_VEC2: glUniform2iv(loc, 1, v); break;
+			case GL_INT_VEC3: case GL_BOOL_VEC3: glUniform3iv(loc, 1, v); break;
+			case GL_INT_VEC4: case GL_BOOL_VEC4: glUniform4iv(loc, 1, v); break;
+			default: glUniform1iv(loc, 1, v); break;
+			}
+		}
+	}
+	return n;
+}
+
+static void
+mk_fixed(GLint st[16], GLint sc[4], GLfloat bc[4], GLboolean cm[4])
+{
+	st[0] = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st[1]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st[2]);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st[3]);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st[4]);
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &st[5]);
+	glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &st[6]);
+	glGetIntegerv(GL_VIEWPORT, &st[7]);
+	st[11] = glIsEnabled(GL_SCISSOR_TEST);
+	st[12] = glIsEnabled(GL_CULL_FACE);
+	glGetIntegerv(GL_CULL_FACE_MODE, &st[13]);
+	glGetIntegerv(GL_FRONT_FACE, &st[14]);
+	st[15] = glIsEnabled(GL_DITHER);
+	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	glGetFloatv(GL_BLEND_COLOR, bc);
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+}
+
+static void
+mk_cap(GLenum cap, GLint on)
+{
+	if (on) {
+		glEnable(cap);
+	} else {
+		glDisable(cap);
+	}
+}
+
+static void
+mk_set_fixed(const GLint st[16], const GLint sc[4], const GLfloat bc[4], const GLboolean cm[4])
+{
+	mk_cap(GL_BLEND, st[0]);
+	glBlendFuncSeparate((GLenum)st[1], (GLenum)st[2], (GLenum)st[3], (GLenum)st[4]);
+	glBlendEquationSeparate((GLenum)st[5], (GLenum)st[6]);
+	glViewport(st[7], st[8], st[9], st[10]);
+	mk_cap(GL_SCISSOR_TEST, st[11]);
+	mk_cap(GL_CULL_FACE, st[12]);
+	glCullFace((GLenum)st[13]);
+	glFrontFace((GLenum)st[14]);
+	mk_cap(GL_DITHER, st[15]);
+	glScissor(sc[0], sc[1], sc[2], sc[3]);
+	glBlendColor(bc[0], bc[1], bc[2], bc[3]);
+	glColorMask(cm[0], cm[1], cm[2], cm[3]);
+}
+
+/* the draw as the state is now, s: its fingerprint; -1: it does not fit */
+static int
+mk_snap(uint64_t s, GLint prog, GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	int v = -1;
+	for (int i = 0; i < MK_SNAPS; i++) {
+		if (mk_s[i].s == s) {
+			mk_s[i].stamp = ++mk_stamp;
+			return i;
+		}
+	}
+	bool ref[MK_SNAPS] = {false};
+	for (int i = 0; i < MK_RECS; i++) {
+		for (int k = 0; mk_r[i].tex != 0 && k < mk_r[i].n; k++) {
+			ref[mk_r[i].d[k]] = true;
+		}
+	}
+	for (int i = 0; i < MK_SNAPS; i++) {
+		if (!ref[i] && (v < 0 || mk_s[i].s == 0 || (mk_s[v].s != 0 && mk_s[i].stamp < mk_s[v].stamp))) {
+			v = i;
+		}
+	}
+	struct pfx_pinfo *pi = pfx_info(prog);
+	if (v < 0 || pi == NULL) {
+		return -1;
+	}
+	struct mk_snap *d = &mk_s[v];
+	d->s = 0;
+	d->prog = prog;
+	d->ver = pi->ver;
+	d->mode = mode;
+	d->count = count;
+	d->na = pi->na;
+	int off = 0;
+	for (int i = 0; i < pi->na; i++) {
+		GLuint loc = (GLuint)pi->a[i].loc;
+		GLint stride = 0;
+		void *ptr = NULL;
+		d->a[i].loc = (GLint)loc;
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &d->a[i].on);
+		if (!d->a[i].on) {
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, d->a[i].cv);
+			continue;
+		}
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &d->a[i].size);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &d->a[i].type);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &d->a[i].norm);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+		glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+		size_t esz = (d->a[i].type == 0x8D9F || d->a[i].type == 0x8368) ? 4 :
+		    pfx_type_size(d->a[i].type) * (size_t)d->a[i].size;
+		size_t step = (esz + 3) & ~(size_t)3, st = stride ? (size_t)stride : esz;
+		if (ptr == NULL || esz == 0 || (size_t)off + step * (size_t)count > MK_BLOB) {
+			return -1;
+		}
+		d->a[i].off = off;
+		for (GLsizei k = 0; k < count; k++) {
+			size_t idx = itype == 0 ? (size_t)first + (size_t)k : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[k] :
+			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[k] : ((const GLuint *)indices)[k];
+			memcpy((uint8_t *)d->blob + off, (const uint8_t *)ptr + idx * st, esz);
+			off += (int)step;
+		}
+	}
+	d->uoff = off;
+	if (mk_uniforms(pi, prog, d->blob + off / 4, MK_BLOB - off, false) < 0) {
+		return -1;
+	}
+	mk_fixed(d->st, d->sc, d->bc, d->cm);
+	d->s = s;
+	d->stamp = ++mk_stamp;
+	return v;
+}
+
+/*
+ * What r's clear and draws do, into the bound draw framebuffer: 0 as CA's
+ * own (the waiting batches of round 144 see them), 1 into our copy, 2 into
+ * the texture through our framebuffer.
+ */
+static void
+mk_play(const struct mk_rec *r, int how)
+{
+	static uint32_t was[MK_DRAWS][MK_BLOB / 4];
+	GLint prog = 0, abuf = 0, st[16], sc[4];
+	GLfloat bc[4], cc[4];
+	GLboolean cm[4];
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+	mk_fixed(st, sc, bc, cm);
+	int dp_st = dp_mm.st;
+	dp_mm.st = 0;
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glClearColor(r->cc[0], r->cc[1], r->cc[2], r->cc[3]);
+	if (how == 1) {
+		glDisable(GL_SCISSOR_TEST);     /* what lies outside a cut clear is never read from the copy */
+		glClear(GL_COLOR_BUFFER_BIT);
+	} else {
+		mk_cap(GL_SCISSOR_TEST, r->sc_on);
+		glScissor(r->sc[0], r->sc[1], r->sc[2], r->sc[3]);
+		if (how == 2 || !lz_clear(GL_COLOR_BUFFER_BIT, r->cc, r->sc_on, r->sc)) {
+			glClear(GL_COLOR_BUFFER_BIT);
+		}
+	}
+	glClearColor(cc[0], cc[1], cc[2], cc[3]);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	for (int k = 0; k < r->n; k++) {
+		const struct mk_snap *d = &mk_s[r->d[k]];
+		struct pfx_pinfo *pi = pfx_info(d->prog);
+		if (pi == NULL || pi->ver != d->ver || pi->bad) {
+			continue;               /* linked anew since: CA cannot do that between a mask and its use */
+		}
+		struct { GLint on, size, type, norm, stride, buf; void *ptr; GLfloat cv[4]; } o[PFX_NA];
+		memset(o, 0, sizeof(o));
+		glUseProgram((GLuint)d->prog);
+		bool had = mk_uniforms(pi, d->prog, was[k], MK_BLOB, false) >= 0;
+		(void)mk_uniforms(pi, d->prog, (uint32_t *)d->blob + d->uoff / 4, MK_BLOB - d->uoff, true);
+		for (int i = 0; i < d->na; i++) {
+			GLuint loc = (GLuint)d->a[i].loc;
+			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &o[i].on);
+			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &o[i].size);
+			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &o[i].type);
+			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &o[i].norm);
+			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &o[i].stride);
+			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &o[i].buf);
+			glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &o[i].ptr);
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, o[i].cv);
+			if (d->a[i].on) {
+				glEnableVertexAttribArray(loc);
+				glVertexAttribPointer(loc, d->a[i].size, (GLenum)d->a[i].type, (GLboolean)d->a[i].norm, 0,
+				    (const uint8_t *)d->blob + d->a[i].off);
+			} else {
+				glDisableVertexAttribArray(loc);
+				glVertexAttrib4fv(loc, d->a[i].cv);
+			}
+		}
+		mk_set_fixed(d->st, d->sc, d->bc, d->cm);
+		sweet_cover.valid = 0;
+		if (how != 0) {
+			glDrawArrays(d->mode, 0, d->count);
+		} else {
+			pf_draw_note(0, NULL, 0, d->count);
+			fm_draw(d->mode, 0, d->count, 0, NULL, false);
+		}
+		for (int i = 0; i < d->na; i++) {
+			GLuint loc = (GLuint)d->a[i].loc;
+			glBindBuffer(GL_ARRAY_BUFFER, (GLuint)o[i].buf);
+			glVertexAttribPointer(loc, o[i].size, (GLenum)o[i].type, (GLboolean)o[i].norm, o[i].stride, o[i].ptr);
+			glBindBuffer(GL_ARRAY_BUFFER, 0);
+			glVertexAttrib4fv(loc, o[i].cv);
+			if (o[i].on) {
+				glEnableVertexAttribArray(loc);
+			} else {
+				glDisableVertexAttribArray(loc);
+			}
+		}
+		if (had) {
+			(void)mk_uniforms(pi, d->prog, was[k], MK_BLOB, true);
+		}
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
+	glUseProgram((GLuint)prog);
+	mk_set_fixed(st, sc, bc, cm);
+	dp_mm.st = dp_st;
+}
+
+/* somebody needs the texture itself: its clear and draws are made now */
+static void
+mk_flush(struct mk_rec *r0)
+{
+	static GLuint own;
+	static void *own_ctx;
+	struct mk_rec r = *r0;
+	r0->tex = 0;
+	mk_used--;
+	GLint dfb = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+	GLuint *s = pf_fb_slot(r.fb);
+	if (s != NULL && *s == r.tex) {
+		if (dfb != r.fb) {
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)r.fb);
+		}
+		mk_play(&r, 0);
+	} else {
+		/* its framebuffer is gone or has another texture now */
+		mk_ms.late++;
+		lz_touch(r.tex);
+		if (own == 0 || own_ctx != sgl_current) {
+			glGenFramebuffers(1, &own);
+			own_ctx = sgl_current;
+		}
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, own);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.tex, 0);
+		mk_play(&r, 2);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+		pf_rver[r.tex]++;
+		pf_rfr[r.tex] = pf_frame;
+		dfb = dfb == (GLint)own ? 0 : dfb;
+	}
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
+}
+
+/* texture tex (0: any) is about to be read or changed by something that is not a draw */
+static void
+mk_touch(GLuint tex)
+{
+	if (mk_used == 0 || sgl_current != pfx.ctx) {
+		return;
+	}
+	for (int i = 0; i < MK_RECS; i++) {
+		if (mk_r[i].tex != 0 && (tex == 0 || mk_r[i].tex == tex) && mk_of(mk_r[i].tex) == &mk_r[i]) {
+			mk_ms.touched++;
+			mk_flush(&mk_r[i]);
+		}
+	}
+}
+
+/* the context the held draws belong to is gone */
+static void
+mk_forget(void)
+{
+	memset(mk_r, 0, sizeof(mk_r));
+	memset(mk_k, 0, sizeof(mk_k));
+	mk_used = mk_nsw = 0;
+	for (int i = 0; mk_s != NULL && i < MK_SNAPS; i++) {
+		mk_s[i].s = 0;
+	}
+}
+
+/* the bound draw framebuffer gets a clear: true when it is held here */
+static bool
+mk_clear(GLbitfield mask, const GLfloat cc[4], bool sc_on, const GLint sc[4])
+{
+	if (!mk_enabled() || (mk_used == 0 && !(mask & GL_COLOR_BUFFER_BIT))) {
+		return false;
+	}
+	GLint fb = 0;
+	GLboolean cm[4] = {0};
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	GLuint t = pf_fb_tex(fb);
+	if (t == 0 || t >= 8192 || t >= TEXSZ_MAX) {
+		if (fb != 0) {
+			mk_touch(0);
+		}
+		return false;
+	}
+	int w = tex_w[t], h = tex_h[t];
+	struct mk_rec *r = mk_of(t);
+	GLint c[4] = {0, 0, w, h};
+	if (sc_on) {
+		c[0] = sc[0] > 0 ? sc[0] : 0;
+		c[1] = sc[1] > 0 ? sc[1] : 0;
+		c[2] = sc[0] + sc[2] < w ? sc[0] + sc[2] : w;
+		c[3] = sc[1] + sc[3] < h ? sc[1] + sc[3] : h;
+	}
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	bool all = cm[0] && cm[1] && cm[2] && cm[3] && (mask & GL_COLOR_BUFFER_BIT);
+	if (r != NULL) {
+		if (all && c[0] <= r->c[0] && c[1] <= r->c[1] && c[2] >= r->c[2] && c[3] >= r->c[3]) {
+			mk_ms.again++;          /* nobody needed what it held */
+			r->tex = 0;
+			mk_used--;
+		} else {
+			mk_flush(r);
+		}
+	}
+	if (!all || mask != GL_COLOR_BUFFER_BIT || tex_src[t].kind != 't' || nat_tex[t] || is_blur_s[t] || tex_argb[t] ||
+	    (long)(c[2] - c[0]) * (c[3] - c[1]) < MK_MINPX || c[2] <= c[0] || c[3] <= c[1] || pf_fb_slot(fb) == NULL) {
+		return false;
+	}
+	struct mk_rec *old = NULL;
+	r = NULL;
+	for (int i = 0; i < MK_RECS && r == NULL; i++) {
+		if (mk_r[i].tex == 0) {
+			r = &mk_r[i];
+		} else if (old == NULL || mk_r[i].stamp < old->stamp) {
+			old = &mk_r[i];
+		}
+	}
+	if (r == NULL) {
+		if (mk_of(old->tex) == old) {
+			mk_flush(old);
+		}
+		r = old;
+	}
+	*r = (struct mk_rec){.tex = t, .tver = pf_tver[t], .fb = fb, .w = w, .h = h, .sc_on = sc_on, .stamp = ++mk_stamp};
+	mk_used++;
+	memcpy(r->sc, sc, sizeof(r->sc));
+	memcpy(r->c, c, sizeof(r->c));
+	memcpy(r->cc, cc, sizeof(r->cc));
+	r->key = 1469598103934665603ull;
+	PFX_H(r->key, w);
+	PFX_H(r->key, h);
+	r->key = pfx_hash(r->key, c, sizeof(c));
+	r->key = pfx_hash(r->key, cc, sizeof(GLfloat) * 4);
+	mk_ms.clears++;
+	return true;
+}
+
+/* our copy of what r holds, NULL: no place for it */
+static struct mk_kept *
+mk_copy(const struct mk_rec *r)
+{
+	struct mk_kept *k = NULL;
+	for (int i = 0; i < MK_KEPT; i++) {
+		if (mk_k[i].key == r->key) {
+			mk_ms.hits++;
+			mk_k[i].frame = pf_frame;
+			return &mk_k[i];
+		}
+	}
+	for (int i = 0; i < MK_KEPT; i++) {
+		struct mk_kept *c = &mk_k[i];
+		if (c->key != 0 && pf_frame - c->frame < 3) {
+			continue;               /* a waiting pass may still read it */
+		}
+		bool fit = c->tex != 0 && c->w == r->w && c->h == r->h, kfit = k != NULL && k->tex != 0 && k->w == r->w && k->h == r->h;
+		if (k == NULL || (fit && !kfit) || (fit == kfit && c->key != 0 && k->key != 0 && c->frame < k->frame)) {
+			k = c;
+		}
+	}
+	if (k == NULL) {
+		mk_ms.noplace++;
+		return NULL;
+	}
+	GLint dfb = 0, active = GL_TEXTURE0, bound = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+	k->key = 0;
+	if (k->tex == 0 || k->w != r->w || k->h != r->h) {
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+		glActiveTexture(GL_TEXTURE0);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		if (k->tex == 0) {
+			glGenTextures(1, &k->tex);
+			glGenFramebuffers(1, &k->fb);
+		}
+		(void)glGetError();
+		glBindTexture(GL_TEXTURE_2D, k->tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r->w, r->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		memset(k->par, 0, sizeof(k->par));
+		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+		glActiveTexture((GLenum)active);
+		k->w = r->w;
+		k->h = r->h;
+		if (glGetError() != GL_NO_ERROR || k->tex >= 8192 || k->tex >= TEXSZ_MAX) {
+			sweet_drm_log("sweetgl: MK off: no copy of %dx%d", r->w, r->h);
+			k->w = 0;
+			mk_on = 0;
+			return NULL;
+		}
+		tex_src[k->tex].kind = 't';
+		tex_src[k->tex].surf = 0;
+		tex_src[k->tex].w = tex_w[k->tex] = (uint16_t)r->w;
+		tex_src[k->tex].h = tex_h[k->tex] = (uint16_t)r->h;
+		nat_tex[k->tex] = 0;
+		pf_rt[k->tex] = pf_tbad[k->tex] = 0;
+	}
+	pf_tver[k->tex]++;
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, k->fb);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k->tex, 0);
+	mk_play(r, 1);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
+	k->key = r->key;
+	k->frame = pf_frame;
+	mk_ms.made++;
+	static unsigned told;
+	if (told++ < 24) {
+		GLint prog = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		sweet_drm_log("sweetgl: MK copy %d of tex %u %dx%d: clear %d,%d-%d,%d, %d draws in %d,%d-%d,%d (prog %d...), read by prog "
+		    "%d, key %08x", (int)(k - mk_k), r->tex, r->w, r->h, r->c[0], r->c[1], r->c[2], r->c[3], r->n, r->u[0], r->u[1],
+		    r->u[2], r->u[3], mk_s[r->d[0]].prog, prog, (unsigned)r->key);
+	}
+	return k;
+}
+
+/* the bound draw framebuffer's texture t has four channels of 8 bits, as our copies */
+static bool
+mk_format(GLuint t)
+{
+	static struct { GLuint t; uint32_t tver; bool ok; } f[64];
+	unsigned i = t % 64;
+	if (f[i].t != t || f[i].tver != pf_tver[t]) {
+		static const GLenum q[6] = {GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+		    GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE,
+		    GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING};
+		static const GLint want[6] = {8, 8, 8, 8, GL_UNSIGNED_NORMALIZED, GL_LINEAR};
+		f[i].t = t;
+		f[i].tver = pf_tver[t];
+		f[i].ok = true;
+		for (int k = 0; k < 6; k++) {
+			GLint v = 0;
+			glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, q[k], &v);
+			f[i].ok &= v == want[k];
+		}
+	}
+	return f[i].ok;
+}
+
+/* this draw samples r's texture through unit u: our copy instead (false: not possible) */
+static bool
+mk_swap(struct mk_rec *r, int u, GLint prog, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	mk_ms.reads++;
+	if (r->n == 0 || (long)(r->u[2] - r->u[0]) * (r->u[3] - r->u[1]) < MK_MINPX || mk_nsw >= 4) {
+		return false;
+	}
+	if (r->c[0] > 0 || r->c[1] > 0 || r->c[2] < r->w || r->c[3] < r->h) {
+		/* only the cleared part is known: the draw must not read more */
+		int b[4];
+		ct_dw.itype = itype;
+		ct_dw.indices = indices;
+		ct_dw.first = first;
+		ct_dw.count = count;
+		ct_dw.prog = prog;
+		if (!ct_box(r->tex, u, b) || b[0] < r->c[0] || b[1] < r->c[1] || b[2] > r->c[2] || b[3] > r->c[3]) {
+			mk_ms.outside++;
+			return false;
+		}
+	}
+	GLint active = GL_TEXTURE0, bound = 0, par[8] = {0};
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	bool ok = (GLuint)bound == r->tex;
+	for (int i = 0; ok && i < 8; i++) {
+		glGetTexParameteriv(GL_TEXTURE_2D, pfx_pn[i], &par[i]);
+	}
+	ok = ok && (par[0] == GL_NEAREST || par[0] == GL_LINEAR);
+	struct mk_kept *k = ok ? mk_copy(r) : NULL;
+	if (k != NULL) {
+		glBindTexture(GL_TEXTURE_2D, k->tex);
+		if (memcmp(k->par, par, sizeof(par)) != 0) {
+			for (int i = 0; i < 8; i++) {
+				glTexParameteri(GL_TEXTURE_2D, pfx_pn[i], par[i]);
+			}
+			memcpy(k->par, par, sizeof(par));
+		}
+		mk_sw[mk_nsw].u = u;
+		mk_sw[mk_nsw++].tex = r->tex;
+		unit_held[u] = k->tex;
+		mk_ms.mpx += (double)(r->u[2] - r->u[0]) * (r->u[3] - r->u[1]) * 1e-6;
+	}
+	glActiveTexture((GLenum)active);
+	return k != NULL;
+}
+
+static double mk_next;
+
+static void
+mk_log(void)
+{
+	double t = pfx_now();
+	if (t < mk_next) {
+		return;
+	}
+	mk_next = t + 10.0;
+	if (mk_ms.clears + mk_ms.reads != 0) {
+		sweet_drm_log("sweetgl: MK 10 s: %u clears held, %u draws held (%u did not fit), %u reads: %u from a copy, %u copies made, "
+		    "%u no place, %u outside; %u overwritten unread, %u touched, %u late; %.1f Mpx saved", mk_ms.clears, mk_ms.held,
+		    mk_ms.nofit, mk_ms.reads, mk_ms.hits, mk_ms.made, mk_ms.noplace, mk_ms.outside, mk_ms.again, mk_ms.touched,
+		    mk_ms.late, mk_ms.mpx);
+	}
+	memset(&mk_ms, 0, sizeof(mk_ms));
+}
+
+/* before a draw: true when it is held here (nothing goes to Mesa) */
+static bool
+mk_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	mk_nsw = 0;
+	if (mk_used == 0 || !mk_enabled()) {
+		return false;
+	}
+	mk_log();
+	GLint fb = 0, prog = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	GLuint t = pf_fb_tex(fb);
+	if (t == 0 && fb != 0) {
+		mk_touch(0);            /* a target that cannot be named */
+		return false;
+	}
+	struct mk_rec *r = t < 8192 ? mk_of(t) : NULL;
+	struct pfx_pinfo *pi = pfx_info(prog);
+	if (r != NULL) {
+		GLint b[4] = {0}, sc[4] = {0};
+		bool fit = r->n < MK_DRAWS && pi != NULL && !pi->bad && r->fb == fb && count <= 96 && prog_texfn_kind(prog) == 0;
+		for (int i = 0; fit && i < pi->nu; i++) {
+			fit = pi->u[i].ty != GL_SAMPLER_2D;
+		}
+		fit = fit && dp_bbox(itype, indices, first, count, b);
+		int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+		fit = fit && dp_f[0] > -1e6f && dp_f[1] > -1e6f && dp_f[2] < 1e6f && dp_f[3] < 1e6f;
+		if (fit) {
+			/* the pixels whose centres it can cover */
+			x0 = (int)__builtin_ceilf(dp_f[0] - 0.51f);
+			y0 = (int)__builtin_ceilf(dp_f[1] - 0.51f);
+			x1 = (int)__builtin_ceilf(dp_f[2] - 0.49f);
+			y1 = (int)__builtin_ceilf(dp_f[3] - 0.49f);
+		}
+		if (fit && glIsEnabled(GL_SCISSOR_TEST)) {
+			glGetIntegerv(GL_SCISSOR_BOX, sc);
+			x0 = sc[0] > x0 ? sc[0] : x0;
+			y0 = sc[1] > y0 ? sc[1] : y0;
+			x1 = sc[0] + sc[2] < x1 ? sc[0] + sc[2] : x1;
+			y1 = sc[1] + sc[3] < y1 ? sc[1] + sc[3] : y1;
+		}
+		x0 = x0 < 0 ? 0 : x0;
+		y0 = y0 < 0 ? 0 : y0;
+		x1 = x1 > r->w ? r->w : x1;
+		y1 = y1 > r->h ? r->h : y1;
+		fit = fit && (r->n > 0 || (long)(x1 - x0) * (y1 - y0) >= MK_MINPX) && x0 >= r->c[0] && y0 >= r->c[1] && x1 <= r->c[2] &&
+		    y1 <= r->c[3] && mk_format(t);
+		sweet_cover.valid = 0;
+		uint64_t s = fit ? pfx_sig(mode, itype, indices, first, count, prog) : 0;
+		int d = s != 0 ? mk_snap(s, prog, mode, itype, indices, first, count) : -1;
+		if (d >= 0) {
+			if (r->n == 0) {
+				GLint u[4] = {x0, y0, x1, y1};
+				memcpy(r->u, u, sizeof(u));
+			}
+			r->u[0] = x0 < r->u[0] ? x0 : r->u[0];
+			r->u[1] = y0 < r->u[1] ? y0 : r->u[1];
+			r->u[2] = x1 > r->u[2] ? x1 : r->u[2];
+			r->u[3] = y1 > r->u[3] ? y1 : r->u[3];
+			r->d[r->n++] = d;
+			PFX_H(r->key, s);
+			(void)pf_drawn(fb);
+			if (pfx.active && pfx.track && fb != pfx.fbo) {
+				(void)pfx_rec_draw(fb, mode, itype, indices, first, count);     /* a run goes on following it */
+			}
+			mk_ms.held++;
+			return true;
+		}
+		mk_ms.nofit += r->n > 0;
+		mk_flush(r);
+	}
+	for (int u = 0; u < UNITS && mk_used > 0; u++) {
+		r = unit_held[u] != 0 && unit_held[u] != t && unit_held[u] < 8192 ? mk_of(unit_held[u]) : NULL;
+		if (r == NULL) {
+			continue;
+		}
+		bool sampled = pi == NULL || pi->bad, sure = false;
+		for (int i = 0; pi != NULL && i < pi->nu; i++) {
+			for (GLint j = 0; pi->u[i].ty == GL_SAMPLER_2D && j < pi->u[i].sz; j++) {
+				GLint un = -1;
+				glGetUniformiv((GLuint)prog, pi->u[i].loc + j, &un);
+				sure |= un == u;
+			}
+		}
+		if (sure ? !mk_swap(r, u, prog, itype, indices, first, count) : sampled) {
+			mk_flush(r);
+		}
+	}
+	return false;
+}
+
+/* after the draw: CA's textures are bound again */
+static void
+mk_done(void)
+{
+	if (mk_nsw == 0) {
+		return;
+	}
+	GLint active = GL_TEXTURE0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	for (int i = 0; i < mk_nsw; i++) {
+		glActiveTexture(GL_TEXTURE0 + (GLenum)mk_sw[i].u);
+		glBindTexture(GL_TEXTURE_2D, mk_sw[i].tex);
+		unit_held[mk_sw[i].u] = mk_sw[i].tex;
+	}
+	glActiveTexture((GLenum)active);
+	mk_nsw = 0;
+}
+
+/* round 154: on the worker, before the draws of a backdrop capture that nobody shows */'''),
+    ('''	dp_mm.st = 1;           /* round 161 */
+	pf_draw_note(0, NULL, first, count);
+''', '''	dp_mm.st = 1;           /* round 161 */
+	if (mk_draw(mode, 0, NULL, first, count)) {
+		dp_mm.st = 0;
+		SGL_POST(65);
+		return;
+	}
+	pf_draw_note(0, NULL, first, count);
+'''),
+    ('''	dp_mm.st = 1;           /* round 161 */
+	pf_draw_note(type, indices, 0, count);
+''', '''	dp_mm.st = 1;           /* round 161 */
+	if (mk_draw(mode, type, indices, 0, count)) {
+		dp_mm.st = 0;
+		SGL_POST(67);
+		return;
+	}
+	pf_draw_note(type, indices, 0, count);
+''')], regex=[
+    (r'(\nsgl_DrawArrays\(void \*rctx.*?\tpfx_post\(pf_on\);\n)', r'\1\tmk_done();\n'),
+    (r'(\nsgl_DrawElements\(void \*rctx.*?\tpfx_post\(pf_on\);\n)', r'\1\tmk_done();\n'),
+])
