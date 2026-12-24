@@ -2923,3 +2923,18 @@ Commits 617b6d6, 4112b35 (round 159), 3c870a5 (Linux build, ticket check), 358be
 - App Library frames over 42 ms of GPU time also keep the worker busy for ~50 ms (r159: 258 frames, GPU 42-58 ms, worker 50.4): the GPU and the worker's CPU both have to come down.
 - App switcher: black background in all runs from r148 to r159b, only r159lib showed the wallpaper. Old and intermittent (see round 99-105), still open.
 - PC tests: check.sh passes. New part `mm` for round 160 (14 cases). It showed that the page cache missed a copy into the screen and draws through a second framebuffer; both fixed in round 160, neither seen on the phone.
+
+## 2026-12-24 (night): round 160 and the processor-tuned build
+Commits c6a527c, 2218b42 (round 160), f56975e (round 161). Library only, built on the PC; BOOT stays the r159 kernel. Script `round160.txt`. All numbers below from the corrected hosttest/cmp.py: frames that began 80 ms or more after the last one with 8 ms of GPU or less are the clock's 10 Hz tick at rest, not swipe frames (r160 had 23 of them before its first swipe).
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r158 | 32.4 | 5 % | 23.6 | 51 % | 20 % | 39.5 / - |
+| r159 | 42.3 | 1 % | 28.4 | 32 % | 12 % | 33.1 / 32.1 |
+| **r160** | **42.5** | 1 % | **31.9** | 26 % | 6 % | 27.1 / 29.5 |
+| r160a (same code, `A53=1`) | 41.9 | 2 % | 31.8 | 25 % | 6 % | 26.8 / 29.2 |
+
+- Round 160: the page's shrunk picture for the App Library's blur is kept (`SWEETGL_MM=0` off), CA's draws without a program are left out (`SWEETGL_PROG0=1` keeps them). Screenshots equal to r159's apart from clock, battery and suggestions; no panic.
+- `A53=1` is no faster (within the +-0.5 fps between two runs of one build): not used.
+- The slow frames sit in the App Library's slide in and out: GPU ~41 ms and worker 47-57 ms at once. The settled App Library runs at GPU 15-18 / worker ~20 ms.
+- Round 161 (being tested): state questions of eagl.c (~70 per draw in the test frames) answered from Mesa's context (every 1021st compared with Mesa's own answer, log "QCHECK"), fingerprint hash 8 bytes at a time, a draw's box worked out once per draw, SPIKE frame ends taken from the worker's flushes (they were missing since tickets). PC tests all pass.
