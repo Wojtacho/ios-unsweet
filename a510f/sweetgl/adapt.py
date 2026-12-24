@@ -11092,6 +11092,61 @@ mk_set_fixed(const GLint st[16], const GLint sc[4], const GLfloat bc[4], const G
 	glColorMask(cm[0], cm[1], cm[2], cm[3]);
 }
 
+/* the draw as the state is now, into d: false: it does not fit */
+static bool
+mk_take(struct mk_snap *d, GLint prog, GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	struct pfx_pinfo *pi = pfx_info(prog);
+	GLint ebuf = 0;
+	glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	if (pi == NULL || (indices != NULL && ebuf != 0)) {
+		return false;
+	}
+	d->s = 0;
+	d->prog = prog;
+	d->ver = pi->ver;
+	d->mode = mode;
+	d->count = count;
+	d->na = pi->na;
+	int off = 0;
+	for (int i = 0; i < pi->na; i++) {
+		GLuint loc = (GLuint)pi->a[i].loc;
+		GLint stride = 0, buf = 0;
+		void *ptr = NULL;
+		d->a[i].loc = (GLint)loc;
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &d->a[i].on);
+		if (!d->a[i].on) {
+			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, d->a[i].cv);
+			continue;
+		}
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &d->a[i].size);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &d->a[i].type);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &d->a[i].norm);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+		glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+		size_t esz = (d->a[i].type == 0x8D9F || d->a[i].type == 0x8368) ? 4 :
+		    pfx_type_size(d->a[i].type) * (size_t)d->a[i].size;
+		size_t step = (esz + 3) & ~(size_t)3, st = stride ? (size_t)stride : esz;
+		if (ptr == NULL || buf != 0 || esz == 0 || (size_t)off + step * (size_t)count > MK_BLOB) {
+			return false;
+		}
+		d->a[i].off = off;
+		for (GLsizei k = 0; k < count; k++) {
+			size_t idx = itype == 0 ? (size_t)first + (size_t)k : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[k] :
+			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[k] : ((const GLuint *)indices)[k];
+			memcpy((uint8_t *)d->blob + off, (const uint8_t *)ptr + idx * st, esz);
+			off += (int)step;
+		}
+	}
+	d->uoff = off;
+	if (mk_uniforms(pi, prog, d->blob + off / 4, MK_BLOB - off, false) < 0) {
+		return false;
+	}
+	mk_fixed(d->st, d->sc, d->bc, d->cm);
+	return true;
+}
+
 /* the draw as the state is now, s: its fingerprint; -1: it does not fit */
 static int
 mk_snap(uint64_t s, GLint prog, GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
@@ -11114,55 +11169,87 @@ mk_snap(uint64_t s, GLint prog, GLenum mode, GLenum itype, const void *indices, 
 			v = i;
 		}
 	}
-	struct pfx_pinfo *pi = pfx_info(prog);
-	if (v < 0 || pi == NULL) {
+	if (v < 0) {
 		return -1;
 	}
 	struct mk_snap *d = &mk_s[v];
-	d->s = 0;
-	d->prog = prog;
-	d->ver = pi->ver;
-	d->mode = mode;
-	d->count = count;
-	d->na = pi->na;
-	int off = 0;
-	for (int i = 0; i < pi->na; i++) {
-		GLuint loc = (GLuint)pi->a[i].loc;
-		GLint stride = 0;
-		void *ptr = NULL;
-		d->a[i].loc = (GLint)loc;
-		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &d->a[i].on);
-		if (!d->a[i].on) {
-			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, d->a[i].cv);
-			continue;
-		}
-		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &d->a[i].size);
-		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &d->a[i].type);
-		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &d->a[i].norm);
-		glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
-		glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
-		size_t esz = (d->a[i].type == 0x8D9F || d->a[i].type == 0x8368) ? 4 :
-		    pfx_type_size(d->a[i].type) * (size_t)d->a[i].size;
-		size_t step = (esz + 3) & ~(size_t)3, st = stride ? (size_t)stride : esz;
-		if (ptr == NULL || esz == 0 || (size_t)off + step * (size_t)count > MK_BLOB) {
-			return -1;
-		}
-		d->a[i].off = off;
-		for (GLsizei k = 0; k < count; k++) {
-			size_t idx = itype == 0 ? (size_t)first + (size_t)k : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[k] :
-			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[k] : ((const GLuint *)indices)[k];
-			memcpy((uint8_t *)d->blob + off, (const uint8_t *)ptr + idx * st, esz);
-			off += (int)step;
-		}
-	}
-	d->uoff = off;
-	if (mk_uniforms(pi, prog, d->blob + off / 4, MK_BLOB - off, false) < 0) {
+	if (!mk_take(d, prog, mode, itype, indices, first, count)) {
 		return -1;
 	}
-	mk_fixed(d->st, d->sc, d->bc, d->cm);
 	d->s = s;
 	d->stamp = ++mk_stamp;
 	return v;
+}
+
+struct mk_attr { GLint on, size, type, norm, stride, buf; void *ptr; GLfloat cv[4]; };
+
+static void
+mk_attr_get(GLuint loc, struct mk_attr *o)
+{
+	memset(o, 0, sizeof(*o));
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &o->on);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &o->size);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &o->type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &o->norm);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &o->stride);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &o->buf);
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &o->ptr);
+	glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, o->cv);
+}
+
+/* leaves GL_ARRAY_BUFFER at 0 */
+static void
+mk_attr_put(GLuint loc, const struct mk_attr *o)
+{
+	glBindBuffer(GL_ARRAY_BUFFER, (GLuint)o->buf);
+	glVertexAttribPointer(loc, o->size, (GLenum)o->type, (GLboolean)o->norm, o->stride, o->ptr);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glVertexAttrib4fv(loc, o->cv);
+	if (o->on) {
+		glEnableVertexAttribArray(loc);
+	} else {
+		glDisableVertexAttribArray(loc);
+	}
+}
+
+/* one draw as it was, into the bound draw framebuffer (GL_ARRAY_BUFFER is 0); its program, blending etc. stay */
+static void
+mk_put(const struct mk_snap *d, int how, uint32_t *was)
+{
+	struct pfx_pinfo *pi = pfx_info(d->prog);
+	if (pi == NULL || pi->ver != d->ver || pi->bad) {
+		return;                 /* linked anew since: CA cannot do that between a mask and its use */
+	}
+	struct mk_attr o[PFX_NA];
+	glUseProgram((GLuint)d->prog);
+	bool had = mk_uniforms(pi, d->prog, was, MK_BLOB, false) >= 0;
+	(void)mk_uniforms(pi, d->prog, (uint32_t *)d->blob + d->uoff / 4, MK_BLOB - d->uoff, true);
+	for (int i = 0; i < d->na; i++) {
+		GLuint loc = (GLuint)d->a[i].loc;
+		mk_attr_get(loc, &o[i]);
+		if (d->a[i].on) {
+			glEnableVertexAttribArray(loc);
+			glVertexAttribPointer(loc, d->a[i].size, (GLenum)d->a[i].type, (GLboolean)d->a[i].norm, 0,
+			    (const uint8_t *)d->blob + d->a[i].off);
+		} else {
+			glDisableVertexAttribArray(loc);
+			glVertexAttrib4fv(loc, d->a[i].cv);
+		}
+	}
+	mk_set_fixed(d->st, d->sc, d->bc, d->cm);
+	sweet_cover.valid = 0;
+	if (how != 0) {
+		glDrawArrays(d->mode, 0, d->count);
+	} else {
+		pf_draw_note(0, NULL, 0, d->count);
+		fm_draw(d->mode, 0, d->count, 0, NULL, false);
+	}
+	for (int i = 0; i < d->na; i++) {
+		mk_attr_put((GLuint)d->a[i].loc, &o[i]);
+	}
+	if (had) {
+		(void)mk_uniforms(pi, d->prog, was, MK_BLOB, true);
+	}
 }
 
 /*
@@ -11198,58 +11285,7 @@ mk_play(const struct mk_rec *r, int how)
 	glClearColor(cc[0], cc[1], cc[2], cc[3]);
 	glBindBuffer(GL_ARRAY_BUFFER, 0);
 	for (int k = 0; k < r->n; k++) {
-		const struct mk_snap *d = &mk_s[r->d[k]];
-		struct pfx_pinfo *pi = pfx_info(d->prog);
-		if (pi == NULL || pi->ver != d->ver || pi->bad) {
-			continue;               /* linked anew since: CA cannot do that between a mask and its use */
-		}
-		struct { GLint on, size, type, norm, stride, buf; void *ptr; GLfloat cv[4]; } o[PFX_NA];
-		memset(o, 0, sizeof(o));
-		glUseProgram((GLuint)d->prog);
-		bool had = mk_uniforms(pi, d->prog, was[k], MK_BLOB, false) >= 0;
-		(void)mk_uniforms(pi, d->prog, (uint32_t *)d->blob + d->uoff / 4, MK_BLOB - d->uoff, true);
-		for (int i = 0; i < d->na; i++) {
-			GLuint loc = (GLuint)d->a[i].loc;
-			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &o[i].on);
-			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &o[i].size);
-			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &o[i].type);
-			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &o[i].norm);
-			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &o[i].stride);
-			glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &o[i].buf);
-			glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &o[i].ptr);
-			glGetVertexAttribfv(loc, GL_CURRENT_VERTEX_ATTRIB, o[i].cv);
-			if (d->a[i].on) {
-				glEnableVertexAttribArray(loc);
-				glVertexAttribPointer(loc, d->a[i].size, (GLenum)d->a[i].type, (GLboolean)d->a[i].norm, 0,
-				    (const uint8_t *)d->blob + d->a[i].off);
-			} else {
-				glDisableVertexAttribArray(loc);
-				glVertexAttrib4fv(loc, d->a[i].cv);
-			}
-		}
-		mk_set_fixed(d->st, d->sc, d->bc, d->cm);
-		sweet_cover.valid = 0;
-		if (how != 0) {
-			glDrawArrays(d->mode, 0, d->count);
-		} else {
-			pf_draw_note(0, NULL, 0, d->count);
-			fm_draw(d->mode, 0, d->count, 0, NULL, false);
-		}
-		for (int i = 0; i < d->na; i++) {
-			GLuint loc = (GLuint)d->a[i].loc;
-			glBindBuffer(GL_ARRAY_BUFFER, (GLuint)o[i].buf);
-			glVertexAttribPointer(loc, o[i].size, (GLenum)o[i].type, (GLboolean)o[i].norm, o[i].stride, o[i].ptr);
-			glBindBuffer(GL_ARRAY_BUFFER, 0);
-			glVertexAttrib4fv(loc, o[i].cv);
-			if (o[i].on) {
-				glEnableVertexAttribArray(loc);
-			} else {
-				glDisableVertexAttribArray(loc);
-			}
-		}
-		if (had) {
-			(void)mk_uniforms(pi, d->prog, was[k], MK_BLOB, true);
-		}
+		mk_put(&mk_s[r->d[k]], how, was[k]);
 	}
 	glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
 	glUseProgram((GLuint)prog);
@@ -11806,4 +11842,756 @@ texfn_rewrite(char *src)
 	unsigned logged = fm_st.logged;
 	memset(&fm_st, 0, sizeof(fm_st));
 """),
+])
+
+# Round 164 (speed): the App Library's four-icon tiles in one draw instead of a copy of the screen, the tile and the
+# corners put back. SWEETGL_CN=0: off.
+edit('eagl.c', [('static void mk_forget(void);\nstatic int mk_used;', """static void mk_forget(void);
+static int mk_used;
+static void cn_flush(void);                                                            /* round 164 */
+static bool cn_uses(unsigned tex);
+static int cn_st;               /* 1: a corner copy was seen, 2: it is held, 3: and the tile after it */"""),
+    ('	struct sgl_context *c = rctx;\n	sweetgl_make_current(', '	struct sgl_context *c = rctx;\n	cn_flush();\n	sweetgl_make_current('),
+    ("""/* round 154: on the worker, before the draws of a backdrop capture that nobody shows */""", r"""/*
+ * Round 164 (adapt.py): rounded corners without reading the screen back. CA
+ * draws the App Library's four-icon tiles in three draws: A copies the
+ * screen under the four corners into a pool texture, B draws the tile, C
+ * puts the corners back through the mask: mix(saved, screen, mask). As B is
+ * premultiplied "over", that is B with its picture multiplied by the mask,
+ * so A and B are held until C is seen and one draw does it all. Every tile
+ * ended the screen's pass twice for this (A reads it, the next A writes what
+ * C still reads). Anything else than A, B, C in a row, or shapes that do not
+ * fit, and A and B are drawn as CA made them (cn_flush).
+ */
+#define CN_LEARN 8              /* so many of them unread afterwards before the first one is left out */
+struct cn_q { float p[4], t[2][4]; };           /* x0 y0 x1 y1 in window pixels; texture k's u, v at (x0, y0) and (x1, y1) */
+static struct {
+	int live, clean, na, nb;
+	void *ctx;
+	GLint fa, fs;                           /* the framebuffers of A, and of B and C */
+	GLuint cap, scr, tile;                  /* what A writes and reads, what B reads */
+	GLint ub;
+	struct cn_q a[4], b;
+	GLint bsc[4], vp[4];
+	struct mk_snap da, db;
+	GLuint prog;
+	void *prog_ctx;
+	struct { GLuint t; uint32_t tver, rver; } lost[8];
+	int nlost;
+	double next;
+} cn = {.live = -1};
+static struct { unsigned seen, merged, back, why[16], lost; } cn_ms;
+
+static bool
+cn_enabled(void)
+{
+	if (cn.live < 0) {
+		const char *e = getenv("SWEETGL_CN");
+		cn.live = !(e != NULL && e[0] == '0') && sgl_native_fbfetch();
+		sweet_drm_log("sweetgl: CN rounded tiles in one draw: %s", cn.live ? "on" : "off");
+	}
+	return cn.live > 0;
+}
+
+/* 1: the texture as it is, 2: mix(texture 1, screen, texture 0's alpha), 0: neither */
+static int
+cn_kind(GLint prog)
+{
+	static struct { uint32_t ver; int8_t k; } c[4096];
+	if (prog <= 0 || prog >= 4096) {
+		return 0;
+	}
+	if (c[prog].k == 0 || c[prog].ver != pf_pver[prog]) {
+		static const char *const want[2] = {
+		    "voidmain(void){lowpvec4s0=texture2D(texture0,texcoord0_0);gl_FragData[0]=s0;}",
+		    "voidmain(void){lowpvec4d0=gl_LastFragData[0];lowpvec4s0=texture2D(texture0,texcoord0_0);"
+		    "lowpvec4s1=texture2D(texture1,texcoord1_0);gl_FragData[0]=mix(s1,d0,s0.a);}"};
+		char *s = lz_source(prog, GL_FRAGMENT_SHADER), *m = s != NULL ? strstr(s, "void main") : NULL, *o = m;
+		struct lz_prog *pi = lz_info(prog);
+		c[prog].ver = pf_pver[prog];
+		c[prog].k = 3;
+		for (char *p = m; p != NULL && *p != 0; p++) {
+			if (*p != ' ' && *p != '\n' && *p != '\t' && *p != '\r') {
+				*o++ = *p;
+			}
+		}
+		if (m != NULL && pi != NULL && pi->ok[0]) {
+			*o = 0;
+			c[prog].k = strcmp(m, want[0]) == 0 ? 1 : strcmp(m, want[1]) == 0 && pi->ok[1] ? 2 : 3;
+		}
+		free(s);
+	}
+	return c[prog].k == 3 ? 0 : c[prog].k;
+}
+
+static bool
+cn_array(GLint l, GLint *size, size_t *st, const uint8_t **ptr)
+{
+	GLint on = 0, buf = 0, type = 0, stride = 0;
+	void *p = NULL;
+	if (l < 0) {
+		return false;
+	}
+	GLuint loc = (GLuint)l;
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, size);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &p);
+	*ptr = p;
+	*st = (size_t)(stride ? stride : *size * 4);
+	return on && buf == 0 && type == GL_FLOAT && *size >= 2 && *size <= 4 && p != NULL;
+}
+
+/* the draw's upright rectangles, 6 vertices each: how many, 0: not such a draw */
+static int
+cn_quads(GLint prog, int nt, GLenum itype, const void *indices, GLint first, GLsizei count, struct cn_q *q, int max)
+{
+	struct lz_prog *pi = lz_info(prog);
+	GLint box[4], vp[4] = {0}, ebuf = 0, sz[3] = {0};
+	size_t st[3] = {0};
+	const uint8_t *p[3] = {NULL};
+	GLfloat m[16], tm[2][4];
+	if (pi == NULL || count <= 0 || count % 6 != 0 || count / 6 > max || !dp_bbox(itype, indices, first, count, box) ||
+	    as_posloc[prog] <= 0 || !cn_array(as_posloc[prog] - 1, &sz[0], &st[0], &p[0])) {
+		return 0;
+	}
+	if (indices != NULL) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	for (int k = 0; k < nt; k++) {
+		if (ebuf != 0 || !pi->ok[k] || pi->noff > 0 || !cn_array(pi->attr[k], &sz[k + 1], &st[k + 1], &p[k + 1])) {
+			return 0;
+		}
+		glGetUniformfv((GLuint)prog, pi->mat[k], tm[k]);
+	}
+	glGetUniformfv((GLuint)prog, as_matloc[prog] - 1, m);
+	glGetIntegerv(GL_VIEWPORT, vp);
+	int n = 0;
+	for (GLsizei i = 0; i < count; i += 6) {
+		float xy[6][2], uv[2][6][2];
+		struct cn_q *d = &q[n];
+		for (int v = 0; v < 6; v++) {
+			size_t x = indices == NULL ? (size_t)(first + i + v) : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[i + v] :
+			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[i + v] : ((const GLuint *)indices)[i + v];
+			const float *e = (const float *)(const void *)(p[0] + x * st[0]);
+			float z = sz[0] > 2 ? e[2] : 0.0f, w = sz[0] > 3 ? e[3] : 1.0f;
+			float cw = m[3] * e[0] + m[7] * e[1] + m[11] * z + m[15] * w;
+			if (!(cw > 0.0f)) {
+				return 0;
+			}
+			xy[v][0] = (float)vp[0] + ((m[0] * e[0] + m[4] * e[1] + m[8] * z + m[12] * w) / cw + 1.0f) * 0.5f * (float)vp[2];
+			xy[v][1] = (float)vp[1] + ((m[1] * e[0] + m[5] * e[1] + m[9] * z + m[13] * w) / cw + 1.0f) * 0.5f * (float)vp[3];
+			for (int k = 0; k < nt; k++) {
+				const float *t = (const float *)(const void *)(p[k + 1] + x * st[k + 1]);
+				uv[k][v][0] = t[0] * tm[k][0] + tm[k][2];
+				uv[k][v][1] = t[1] * tm[k][1] + tm[k][3];
+			}
+			for (int c = 0; c < 2; c++) {
+				d->p[c] = v == 0 || xy[v][c] < d->p[c] ? xy[v][c] : d->p[c];
+				d->p[c + 2] = v == 0 || xy[v][c] > d->p[c + 2] ? xy[v][c] : d->p[c + 2];
+			}
+		}
+		if (!(d->p[0] > -1e5f && d->p[1] > -1e5f && d->p[2] < 1e5f && d->p[3] < 1e5f)) {
+			return 0;
+		}
+		if (d->p[2] - d->p[0] < 0.002f || d->p[3] - d->p[1] < 0.002f) {
+			continue;               /* no pixels */
+		}
+		int have = 0;
+		int at[6];
+		for (int v = 0; v < 6; v++) {
+			bool r[2];
+			for (int c = 0; c < 2; c++) {
+				r[c] = xy[v][c] - d->p[c] > d->p[c + 2] - xy[v][c];
+				float e = r[c] ? d->p[c + 2] - xy[v][c] : xy[v][c] - d->p[c];
+				if (e > 0.002f) {
+					return 0;       /* not upright */
+				}
+			}
+			at[v] = r[0] + 2 * r[1];
+			have |= 1 << at[v];
+			for (int k = 0; k < nt; k++) {
+				for (int c = 0; c < 2; c++) {
+					bool seen = false;
+					for (int w = 0; w < v; w++) {
+						if (((at[w] >> c) & 1) == r[c]) {
+							seen = true;
+							float e = uv[k][w][c] - uv[k][v][c];
+							if (e > 1e-5f || e < -1e-5f) {
+								return 0;       /* turned or sheared */
+							}
+							break;
+						}
+					}
+					if (!seen) {
+						d->t[k][c + 2 * r[c]] = uv[k][v][c];
+					}
+				}
+			}
+		}
+		/* two triangles that make the whole rectangle: each has three different corners, the ones they lack lie across */
+		int l0 = 6 - at[0] - at[1] - at[2], l1 = 6 - at[3] - at[4] - at[5];
+		if (have != 15 || at[0] == at[1] || at[1] == at[2] || at[0] == at[2] || at[3] == at[4] || at[4] == at[5] || at[3] == at[5] ||
+		    l0 + l1 != 3) {
+			return 0;
+		}
+		n++;
+	}
+	return n;
+}
+
+static float
+cn_at(const struct cn_q *q, int k, int c, float x)
+{
+	return q->t[k][c] + (q->t[k][c + 2] - q->t[k][c]) * (x - q->p[c]) / (q->p[c + 2] - q->p[c]);
+}
+
+/* q cut to s (x0 y0 x1 y1), false: nothing is left */
+static bool
+cn_cut(struct cn_q *q, const float s[4])
+{
+	struct cn_q o = *q;
+	for (int c = 0; c < 2; c++) {
+		q->p[c] = o.p[c] < s[c] ? s[c] : o.p[c];
+		q->p[c + 2] = o.p[c + 2] > s[c + 2] ? s[c + 2] : o.p[c + 2];
+		if (q->p[c + 2] <= q->p[c]) {
+			return false;
+		}
+		for (int k = 0; k < 2; k++) {
+			q->t[k][c] = cn_at(&o, k, c, q->p[c]);
+			q->t[k][c + 2] = cn_at(&o, k, c, q->p[c + 2]);
+		}
+	}
+	return true;
+}
+
+static void
+cn_size(GLuint t, float *w, float *h)
+{
+	*w = (float)(nat_tex[t] ? NAT_W : tex_w[t]);
+	*h = (float)(nat_tex[t] ? NAT_H : tex_h[t]);
+}
+
+/* the held draws as CA made them */
+static void
+cn_flush(void)
+{
+	int st = cn_st;
+	cn_st = 0;
+	if (st < 2) {
+		return;                 /* 1: only watched, nothing is held */
+	}
+	cn_ms.back++;
+	if (sgl_current != cn.ctx) {
+		sweet_drm_log("sweetgl: CN held draws of another context: dropped, off");
+		cn.live = 0;
+		return;
+	}
+	static uint32_t was[MK_BLOB / 4];
+	GLint dfb = 0, active = GL_TEXTURE0, prog = 0, abuf = 0, fst[16], fsc[4];
+	GLfloat fbc[4];
+	GLboolean fcm[4];
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+	mk_fixed(fst, fsc, fbc, fcm);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	int dp_st = dp_mm.st;
+	dp_mm.st = 0;
+	for (int i = 0; i < st - 1; i++) {
+		const struct mk_snap *d = i == 0 ? &cn.da : &cn.db;
+		GLint fb = i == 0 ? cn.fa : cn.fs, u = i == 0 ? cn.ub >> 8 : cn.ub & 255;
+		GLuint t = i == 0 ? cn.scr : cn.tile, had = u < UNITS ? unit_held[u] : 0;
+		GLuint *s = pf_fb_slot(fb);
+		if (s == NULL || *s != (i == 0 ? cn.cap : cn.scr)) {
+			sweet_drm_log("sweetgl: CN off: framebuffer %d of a held draw is gone", fb);
+			cn.live = 0;
+			continue;
+		}
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb);
+		if (i == 0) {
+			pfx_recs_off(cn.cap);
+		}
+		glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+		glBindTexture(GL_TEXTURE_2D, t);
+		unit_held[u] = t;
+		mk_put(d, 0, was);
+		glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+		glBindTexture(GL_TEXTURE_2D, had);
+		unit_held[u] = had;
+	}
+	glActiveTexture((GLenum)active);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
+	glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
+	glUseProgram((GLuint)prog);
+	mk_set_fixed(fst, fsc, fbc, fcm);
+	dp_mm.st = dp_st;
+}
+
+/* a held draw samples it */
+static bool
+cn_uses(GLuint t)
+{
+	return t == cn.scr || (cn_st > 2 && t == cn.tile);
+}
+
+static GLuint
+cn_program(void)
+{
+	if (cn.prog != 0 && cn.prog_ctx == sgl_current) {
+		return cn.prog;
+	}
+	static const char vs[] = "uniform highp mat4 vertex_matrix;\nuniform highp vec4 texmat0, texmat1;\n"
+	    "attribute highp vec4 vertex_position;\nattribute highp vec2 vertex_texcoord0, vertex_texcoord1;\n"
+	    "attribute highp float vertex_weight;\n"
+	    "varying highp vec2 texcoord0_0, texcoord1_0;\nvarying mediump float weight;\nvoid main(void) {\n"
+	    "  texcoord0_0 = vertex_texcoord0 * texmat0.xy + texmat0.zw;\n"
+	    "  texcoord1_0 = vertex_texcoord1 * texmat1.xy + texmat1.zw;\n"
+	    "  weight = vertex_weight;\n  gl_Position = vertex_matrix * vertex_position;\n}\n";
+	static const char fs[] = "uniform lowp sampler2D texture0;\nuniform lowp sampler2D texture1;\n"
+	    "varying highp vec2 texcoord0_0, texcoord1_0;\nvarying mediump float weight;\nvoid main(void) {\n"
+	    "  lowp vec4 s0 = texture2D(texture0, texcoord0_0);\n  mediump float m = texture2D(texture1, texcoord1_0).a;\n"
+	    "  gl_FragData[0] = s0 * mix(1., m, weight);\n}\n";
+	GLuint v = pfx_shader(GL_VERTEX_SHADER, vs), f = pfx_shader(GL_FRAGMENT_SHADER, fs), p = glCreateProgram();
+	GLint ok = 0, was = 0;
+	glAttachShader(p, v);
+	glAttachShader(p, f);
+	glBindAttribLocation(p, 0, "vertex_position");
+	glBindAttribLocation(p, 1, "vertex_texcoord0");
+	glBindAttribLocation(p, 2, "vertex_texcoord1");
+	glBindAttribLocation(p, 3, "vertex_weight");
+	glLinkProgram(p);
+	glGetProgramiv(p, GL_LINK_STATUS, &ok);
+	if (!ok || v == 0 || f == 0) {
+		sweet_drm_log("sweetgl: CN off: its program does not link");
+		glDeleteProgram(p);
+		cn.live = 0;
+		return 0;
+	}
+	if (p < 4096) {
+		pf_pver[p]++;
+	}
+	if (p < PROG_MAX) {
+		as_posloc[p] = 0;
+	}
+	static const GLfloat one[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, id[4] = {1, 1, 0, 0};
+	glGetIntegerv(GL_CURRENT_PROGRAM, &was);
+	glUseProgram(p);
+	glUniformMatrix4fv(glGetUniformLocation(p, "vertex_matrix"), 1, GL_FALSE, one);
+	glUniform4fv(glGetUniformLocation(p, "texmat0"), 1, id);
+	glUniform4fv(glGetUniformLocation(p, "texmat1"), 1, id);
+	glUniform1i(glGetUniformLocation(p, "texture0"), 0);
+	glUniform1i(glGetUniformLocation(p, "texture1"), 1);
+	glUseProgram((GLuint)was);
+	cn.prog = p;
+	cn.prog_ctx = sgl_current;
+	return p;
+}
+
+#define CN_CUTS 12
+static int
+cn_line(float *l, int n, float v, float lo, float hi)
+{
+	if (v <= lo || v >= hi) {
+		return n;
+	}
+	int i = n;
+	for (int k = 0; k < n; k++) {
+		if (l[k] == v) {
+			return n;
+		}
+	}
+	for (; i > 0 && l[i - 1] > v; i--) {
+		l[i] = l[i - 1];
+	}
+	l[i] = v;
+	return n + 1;
+}
+
+/* B with C's mask, in the framebuffer that is bound (C's); c: C's corners, their texture 0 is the mask */
+static bool
+cn_merge(const struct cn_q *c, int nc, GLuint mask)
+{
+	static GLfloat v[CN_CUTS * CN_CUTS * 6][7];
+	GLuint p = cn_program();
+	struct cn_q b = cn.b;
+	float s[4] = {(float)cn.bsc[0], (float)cn.bsc[1], (float)(cn.bsc[0] + cn.bsc[2]), (float)(cn.bsc[1] + cn.bsc[3])};
+	if (p == 0) {
+		return false;
+	}
+	if (cn.b.p[2] <= s[0] || !cn_cut(&b, s)) {
+		return true;            /* nothing of it is visible */
+	}
+	float l[2][CN_CUTS];
+	int nl[2];
+	for (int k = 0; k < 2; k++) {
+		l[k][0] = b.p[k];
+		l[k][1] = b.p[k + 2];
+		nl[k] = 2;
+		for (int i = 0; i < nc; i++) {
+			nl[k] = cn_line(l[k], nl[k], c[i].p[k], b.p[k], b.p[k + 2]);
+			nl[k] = cn_line(l[k], nl[k], c[i].p[k + 2], b.p[k], b.p[k + 2]);
+		}
+	}
+	int n = 0;
+	for (int y = 0; y + 1 < nl[1]; y++) {
+		for (int x = 0; x + 1 < nl[0]; x++) {
+			float r[4] = {l[0][x], l[1][y], l[0][x + 1], l[1][y + 1]};
+			float mx = (r[0] + r[2]) * 0.5f, my = (r[1] + r[3]) * 0.5f;
+			const struct cn_q *m = NULL;
+			for (int i = 0; i < nc; i++) {
+				if (mx > c[i].p[0] && mx < c[i].p[2] && my > c[i].p[1] && my < c[i].p[3]) {
+					m = &c[i];
+				}
+			}
+			static const uint8_t cx[6] = {0, 2, 0, 0, 2, 2}, cy[6] = {1, 1, 3, 3, 1, 3};
+			for (int i = 0; i < 6; i++, n++) {
+				float px = r[cx[i]], py = r[cy[i]];
+				v[n][0] = (px - (float)cn.vp[0]) / (float)cn.vp[2] * 2.0f - 1.0f;
+				v[n][1] = (py - (float)cn.vp[1]) / (float)cn.vp[3] * 2.0f - 1.0f;
+				v[n][2] = cn_at(&b, 0, 0, px);
+				v[n][3] = cn_at(&b, 0, 1, py);
+				v[n][4] = m != NULL ? cn_at(m, 0, 0, px) : 0.0f;
+				v[n][5] = m != NULL ? cn_at(m, 0, 1, py) : 0.0f;
+				v[n][6] = m != NULL ? 1.0f : 0.0f;
+			}
+		}
+	}
+	GLint prog = 0, abuf = 0, active = GL_TEXTURE0, st[16], sc[4];
+	GLfloat bc[4];
+	GLboolean cm[4];
+	GLuint had[2] = {unit_held[0], unit_held[1]};
+	struct mk_attr o[4];
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	mk_fixed(st, sc, bc, cm);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	static const uint8_t sz[4] = {2, 2, 2, 1}, off[4] = {0, 2, 4, 6};
+	for (GLuint i = 0; i < 4; i++) {
+		mk_attr_get(i, &o[i]);
+		glEnableVertexAttribArray(i);
+		glVertexAttribPointer(i, sz[i], GL_FLOAT, GL_FALSE, sizeof(v[0]), &v[0][off[i]]);
+	}
+	for (int u = 0; u < 2; u++) {
+		glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+		glBindTexture(GL_TEXTURE_2D, u == 0 ? cn.tile : mask);
+		unit_held[u] = u == 0 ? cn.tile : mask;
+	}
+	glUseProgram(p);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	glBlendEquation(GL_FUNC_ADD);
+	glDisable(GL_CULL_FACE);
+	GLint x0 = (GLint)__builtin_floorf(b.p[0]), y0 = (GLint)__builtin_floorf(b.p[1]);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(x0, y0, (GLint)__builtin_ceilf(b.p[2]) - x0, (GLint)__builtin_ceilf(b.p[3]) - y0);
+	int dp_st = dp_mm.st;
+	dp_mm.st = 0;
+	sweet_cover.valid = 0;
+	pf_draw_note(0, NULL, 0, n);
+	fm_draw(GL_TRIANGLES, 0, n, 0, NULL, false);
+	dp_mm.st = dp_st;
+	mk_set_fixed(st, sc, bc, cm);
+	glUseProgram((GLuint)prog);
+	for (GLuint i = 0; i < 4; i++) {
+		mk_attr_put(i, &o[i]);
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
+	for (int u = 0; u < 2; u++) {
+		glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+		glBindTexture(GL_TEXTURE_2D, had[u]);
+		unit_held[u] = had[u];
+	}
+	glActiveTexture((GLenum)active);
+	return true;
+}
+
+/* before anything else of a draw: held draws go first unless it can be the next of the three */
+static void
+cn_before(GLenum mode, GLsizei count)
+{
+	if (cn_st == 0) {
+		return;
+	}
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	bool b = cn_st == 1 ? cn.nb == 0 : cn_st == 2;
+	if (mode != GL_TRIANGLES || count != (b ? 6 : 24) || cn_kind(prog) != (b ? 1 : 2) || glIsEnabled(GL_BLEND) != b ||
+	    sgl_skip_draw || bdz.arm > 0) {
+		cn_ms.why[1]++;
+		cn_flush();
+	}
+}
+
+/* a texture whose copy of the screen was never made is read after all */
+static void
+cn_reads(GLint prog)
+{
+	for (int i = 0; i < cn.nlost; i++) {
+		GLuint t = cn.lost[i].t;
+		if (cn.lost[i].tver != pf_tver[t] || cn.lost[i].rver != pf_rver[t]) {
+			cn.lost[i--] = cn.lost[--cn.nlost];     /* drawn anew since */
+			cn.clean++;
+			continue;
+		}
+		for (int u = 0; u < UNITS; u++) {
+			if (unit_held[u] == t && prog > 0 && prog < PROG_MAX && (prog_units[prog] & 0x8000) && (prog_units[prog] >> u & 1)) {
+				cn_ms.lost++;
+				sweet_drm_log("sweetgl: CN off: prog %d reads tex %u after its tile (%s)", prog, t,
+				    cn.clean >= CN_LEARN ? "one frame wrong" : "nothing lost");
+				cn.live = 0;
+				cn.nlost = 0;
+				return;
+			}
+		}
+	}
+}
+
+static void
+cn_log(void)
+{
+	double t = pfx_now();
+	if (t < cn.next) {
+		return;
+	}
+	cn.next = t + 10.0;
+	if (cn_ms.seen == 0) {
+		return;
+	}
+	char w[200];
+	int k = 0;
+	for (int i = 0; i < 16; i++) {
+		if (cn_ms.why[i] != 0 && k < (int)sizeof(w) - 24) {
+			k += snprintf(w + k, sizeof(w) - (size_t)k, " %d:%u", i, cn_ms.why[i]);
+		}
+	}
+	w[k] = 0;
+	sweet_drm_log("sweetgl: CN 10 s: %u corner copies, %u tiles in one draw, %u drawn as before; checks that failed%s", cn_ms.seen,
+	    cn_ms.merged, cn_ms.back, k ? w : " none");
+	memset(&cn_ms, 0, sizeof(cn_ms));
+}
+
+/* the draw is held, or done with the two before it (true: nothing more to do) */
+static bool
+cn_draw(GLenum mode, GLenum itype, const void *indices, GLint first, GLsizei count)
+{
+	if (!cn_enabled()) {
+		return false;
+	}
+	GLint prog = 0, fb = 0, vp[4], sc[4] = {-32768, -32768, 65536, 65536}, u[2] = {0, 0};
+	GLboolean cm[4];
+	if (cn.nlost > 0) {
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		cn_reads(prog);
+	}
+	if (cn_st == 0 && (count != 24 || mode != GL_TRIANGLES || glIsEnabled(GL_BLEND))) {
+		return false;
+	}
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	int kind = cn_kind(prog);
+	struct lz_prog *pi = lz_info(prog);
+	if (kind == 0 || pi == NULL || (cn_st == 0 && kind != 1)) {
+		cn_flush();
+		return false;
+	}
+	bool hold = cn_st >= 2, live = cn.clean >= CN_LEARN;
+	int why = 0, step = cn_st == 0 ? 0 : kind == 1 ? 1 : 2;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+	glGetIntegerv(GL_VIEWPORT, vp);
+	glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+	for (int k = 0; k < kind; k++) {
+		glGetUniformiv((GLuint)prog, pi->samp[k], &u[k]);
+	}
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+	}
+	/* no pixel outside the viewport either */
+	GLint x1 = sc[0] + sc[2] < vp[0] + vp[2] ? sc[0] + sc[2] : vp[0] + vp[2];
+	GLint y1 = sc[1] + sc[3] < vp[1] + vp[3] ? sc[1] + sc[3] : vp[1] + vp[3];
+	sc[0] = sc[0] > vp[0] ? sc[0] : vp[0];
+	sc[1] = sc[1] > vp[1] ? sc[1] : vp[1];
+	sc[2] = x1 - sc[0];
+	sc[3] = y1 - sc[1];
+	GLuint to = pf_fb_tex(fb), t0 = u[0] >= 0 && u[0] < UNITS ? unit_held[u[0]] : 0;
+	if (to == 0 || to >= TEXSZ_MAX || t0 == 0 || t0 >= TEXSZ_MAX || to >= 8192 || t0 == to || !cm[0] || !cm[1] || !cm[2] || !cm[3] ||
+	    sc[2] <= 0 || sc[3] <= 0 || sgl_current == NULL) {
+		why = 2;
+	} else if (step == 0) {
+		cn_log();
+		if (!nat_tex[t0] || nat_tex[to] || mk_used > 0 || bdz.arm > 0) {
+			return false;           /* not a copy of the screen */
+		}
+		cn.ctx = sgl_current;
+		cn.fa = fb;
+		cn.cap = to;
+		cn.scr = t0;
+		cn.nb = 0;
+		cn.ub = u[0] << 8;
+		cn.na = cn_quads(prog, 1, itype, indices, first, count, cn.a, 4);
+		cn_ms.seen++;
+		for (int i = 0; i < cn.na; i++) {
+			const float *p = cn.a[i].p;
+			if (p[0] < (float)sc[0] - 0.01f || p[1] < (float)sc[1] - 0.01f || p[2] > (float)(sc[0] + sc[2]) + 0.01f ||
+			    p[3] > (float)(sc[1] + sc[3]) + 0.01f) {
+				why = 3;        /* cut by the scissor */
+			}
+		}
+		why = cn.na == 0 ? 4 : why;
+		for (int i = 0; i < cn.nlost; i++) {
+			if (cn.lost[i].t == to) {
+				cn.lost[i] = cn.lost[--cn.nlost];       /* overwritten now, unread */
+				cn.clean++;
+				break;
+			}
+		}
+		if (why == 0 && live && !mk_take(&cn.da, prog, mode, itype, indices, first, count)) {
+			why = 5;
+		}
+		if (why != 0) {
+			cn_ms.why[why]++;
+			return false;
+		}
+		cn_st = live ? 2 : 1;
+		if (live && pfx.active && pfx.track) {
+			pfx_fb_change(pfx.fbo, 1);      /* the draw that comes is none of CA's: the cached start cannot follow it */
+		}
+		return live;
+	} else if (to != cn.scr || sgl_current != cn.ctx) {
+		why = 6;
+	} else if (step == 1) {
+		GLint bl[6];
+		glGetIntegerv(GL_BLEND_SRC_RGB, &bl[0]);
+		glGetIntegerv(GL_BLEND_DST_RGB, &bl[1]);
+		glGetIntegerv(GL_BLEND_SRC_ALPHA, &bl[2]);
+		glGetIntegerv(GL_BLEND_DST_ALPHA, &bl[3]);
+		glGetIntegerv(GL_BLEND_EQUATION_RGB, &bl[4]);
+		glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &bl[5]);
+		cn.fs = fb;
+		cn.tile = t0;
+		cn.ub = (cn.ub & 0xff00) | u[0];
+		memcpy(cn.bsc, sc, sizeof(sc));
+		memcpy(cn.vp, vp, sizeof(vp));
+		if (bl[0] != GL_ONE || bl[1] != GL_ONE_MINUS_SRC_ALPHA || bl[2] != GL_ONE || bl[3] != GL_ONE_MINUS_SRC_ALPHA ||
+		    bl[4] != GL_FUNC_ADD || bl[5] != GL_FUNC_ADD) {
+			why = 7;
+		} else if (t0 == cn.cap || t0 == cn.scr || cn_quads(prog, 1, itype, indices, first, count, &cn.b, 1) != 1) {
+			why = 8;
+		} else if (hold && !mk_take(&cn.db, prog, mode, itype, indices, first, count)) {
+			why = 5;
+		} else {
+			cn.nb = 1;
+			cn_st = hold ? 3 : 1;
+			return hold;
+		}
+	} else {
+		struct cn_q c[4];
+		float cw, ch, sw, sh, clip[4] = {(float)sc[0], (float)sc[1], (float)(sc[0] + sc[2]), (float)(sc[1] + sc[3])};
+		int n = cn_quads(prog, 2, itype, indices, first, count, c, 4);
+		if (n == 0 || cn.nb != 1) {
+			why = 9;
+		} else if (u[1] < 0 || u[1] >= UNITS || unit_held[u[1]] != cn.cap || t0 == cn.cap || t0 == cn.tile) {
+			why = 10;
+		} else if (fb != cn.fs || memcmp(vp, cn.vp, sizeof(vp)) != 0) {
+			why = 11;
+		}
+		cn_size(cn.cap, &cw, &ch);
+		cn_size(cn.scr, &sw, &sh);
+		int m = 0;
+		for (int i = 0; i < n && why == 0; i++) {
+			/* what C reads there is what A had copied from the same place */
+			float q[4] = {c[i].t[1][0] * cw, c[i].t[1][1] * ch, c[i].t[1][2] * cw, c[i].t[1][3] * ch};
+			int k = 0;
+			for (; k < cn.na; k++) {
+				const float *p = cn.a[k].p;
+				if (q[0] > p[0] - 0.05f && q[1] > p[1] - 0.05f && q[2] < p[2] + 0.05f && q[3] < p[3] + 0.05f && q[2] > q[0] &&
+				    q[3] > q[1]) {
+					break;
+				}
+			}
+			if (k == cn.na) {
+				why = 12;
+				break;
+			}
+			for (int e = 0; e < 4; e++) {
+				float at = cn_at(&cn.a[k], 0, e & 1, q[e]) * ((e & 1) ? sh : sw) - c[i].p[e];
+				if (!(at > -0.05f && at < 0.05f)) {
+					why = 13;
+				}
+			}
+			for (int j = 0; j < i && why == 0; j++) {
+				if (c[j].p[0] < c[i].p[2] && c[i].p[0] < c[j].p[2] && c[j].p[1] < c[i].p[3] && c[i].p[1] < c[j].p[3] &&
+				    (c[j].p[2] - c[i].p[0] > 0.01f && c[i].p[2] - c[j].p[0] > 0.01f && c[j].p[3] - c[i].p[1] > 0.01f &&
+				    c[i].p[3] - c[j].p[1] > 0.01f)) {
+					why = 14;       /* corners over one another */
+				}
+			}
+		}
+		for (int i = 0; i < n && why == 0; i++) {
+			if (cn_cut(&c[i], clip)) {
+				c[m++] = c[i];
+			}
+		}
+		if (why == 0) {
+			bool done = hold && cn_merge(c, m, t0);
+			if (hold && !done) {
+				why = 15;
+			} else {
+				cn_ms.merged += done;
+				cn_st = 0;
+				if (done) {
+					(void)pf_drawn(cn.fa);          /* the copy was not made: its texture is another one's from here on */
+					pfx_recs_off(cn.cap);
+				}
+				if (cn.nlost < 8) {
+					cn.lost[cn.nlost].t = cn.cap;
+					cn.lost[cn.nlost].tver = pf_tver[cn.cap];
+					cn.lost[cn.nlost++].rver = pf_rver[cn.cap];
+				} else {
+					cn.live = 0;
+				}
+				return done;
+			}
+		}
+	}
+	cn_ms.why[why]++;
+	cn_flush();
+	return false;
+}
+
+/* round 154: on the worker, before the draws of a backdrop capture that nobody shows */"""),
+    ('	(void)a;\n	bdz.arm = 8;', '	(void)a;\n	cn_flush();\n	bdz.arm = 8;'),
+    ('	target = SGL_TGT(target);\n	if (pname >= 0x8E42', """	target = SGL_TGT(target);
+	if (cn_st > 1) {
+		GLuint t = unit_held[active_unit()];
+		if (t != 0 && cn_uses(t)) {
+			cn_flush();
+		}
+	}
+	if (pname >= 0x8E42"""),
+    ("""	dp_mm.st = 1;           /* round 161 */
+	if (mk_draw(mode, 0, NULL, first, count)) {""", """	dp_mm.st = 1;           /* round 161 */
+	if (cn_draw(mode, 0, NULL, first, count)) {
+		dp_mm.st = 0;
+		SGL_POST(65);
+		return;
+	}
+	if (mk_draw(mode, 0, NULL, first, count)) {"""),
+    ("""	dp_mm.st = 1;           /* round 161 */
+	if (mk_draw(mode, type, indices, 0, count)) {""", """	dp_mm.st = 1;           /* round 161 */
+	if (cn_draw(mode, type, indices, 0, count)) {
+		dp_mm.st = 0;
+		SGL_POST(67);
+		return;
+	}
+	if (mk_draw(mode, type, indices, 0, count)) {"""),
+    ('	bool fresh = draw_prep(mode, count);\n	if (fresh) {\n		GLint prog = 0, ebuf = 0;', '	cn_before(mode, count);\n	bool fresh = draw_prep(mode, count);\n	if (fresh) {\n		GLint prog = 0, ebuf = 0;'),
+    ('	bool fresh = draw_prep(mode, count);\n	if (fresh) {\n		GLint prog = 0;\n', '	cn_before(mode, count);\n	bool fresh = draw_prep(mode, count);\n	if (fresh) {\n		GLint prog = 0;\n'),
+], regex=[
+    (r'(\nsgl_%s\(void \*rctx[^{]*\{\n(?:[^}]*?\n)??	SGL_CUR\(rctx\);\n)' % f, r'\1	cn_flush();\n') for f in ('Clear', 'Flush', 'Finish',
+        'FinishObjectAPPLE', 'CopyTexSubImage2D', 'ReadPixels', 'BlitFramebufferEXT', 'TexSubImage2D', 'TexImage2D', 'DeleteTextures',
+        'FramebufferTexture2DEXT', 'DiscardFramebufferEXT', 'LinkProgramARB')
 ])

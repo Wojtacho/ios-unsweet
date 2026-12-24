@@ -2967,3 +2967,18 @@ Commits e1cf94c (round 162), and round 163 (same commit as this section). Librar
 - Cause of most of those flushes (DRAWPROF session 10): each glass box (sgl_vcm, 8 per frame) reads the screen by a flush and a texture read; "fbfetch flushes" up to 212 per 2 s.
 - **Round 163** (being tested): sgl_vcm is a native framebuffer-fetch shader again, drawn by round 134's fm_draw: from memory where the open batch did not touch the box, the label's strip from the tile buffer, and one flush if more than a quarter was touched or the batch is not known in full. Draw boxes in fm_draw are now the draw's own, not only the scissor. `SWEETGL_BX=0`: off; log "BX". Round 158's native shader was slow because the cover sits in the same batch, so all of it came from the tile buffer.
 - PC test hosttest/bx.sh (part of check.sh): "memory" is a copy taken at flushes only, so a wrong rule shows stale pixels; 480 frames on two renderers equal, a deliberately broken rule fails. App Library layout: 1 of 8 boxes ends the pass (was 8 of 8).
+
+## 2026-12-24 (night): round 163 on the phone, round 164
+Commit 5526874 (round 163), and round 164 (same commit as this section). Library only, BOOT stays the r159 kernel. Round 163: script `round163.txt`, boot 209.
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r162 | 43.9 | 1 % | 32.9 | 24 % | 6 % | 26.6 / 28.5 |
+| **r163** | **44.0** | 1 % | **35.6** | 18 % | 2 % | 25.0 / 25.7 |
+
+- On the panel: home 41.8 / 41.3 fps, App Library 33.1 / 32.8 / 33.5 / 32.8. QCHECK 0 wrong, no panic, no ticket timeout; screenshots equal apart from the old, intermittent black background of the app switcher.
+- "BX": 13-15 % of the glass boxes end the pass. fbfetch flushes per 2 s 212 -> 39 at most; screen passes that end by "Gallium flush" 2803 -> 1574.
+- What is left in the slow frames: 36-40 ms of GPU time in the slide. The page behind 6.6-9 ms, its shrunk copy 4.3 ms, the cover 6.3 ms, four screen passes for the boxes ~15 ms. The passes are split by the small four-icon tiles: "read by another target 161x282" 116 passes / 539 ms, "a resource it uses is written by 161x282" 308 passes / 1112 ms (phases 3-6).
+- **Round 164** (being tested): CA draws each of those tiles as three draws: the screen's four corners copied into a pool texture, the tile, the corners put back through a mask (`mix(saved, screen, mask)`). As the tile is premultiplied "over", that equals the tile times the mask, drawn once. The first two draws are held until the third is seen; anything else in between and they are drawn as CA made them. It goes live after 8 copies that nobody else read, and turns itself off (one log line) if one is read later. `SWEETGL_CN=0`: off; log "CN 10 s".
+- PC tests: new part `cn` in hosttest/t.c, 19 cases, on both renderers.
+- hosttest/check.sh started all test programs at once and filled the PC's 16 GB; systemd-oomd then killed the terminal. It now runs in a memory-limited scope (7 GB) with 5 test programs at a time.
