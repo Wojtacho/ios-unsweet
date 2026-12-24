@@ -10889,7 +10889,7 @@ for _f in ('DrawArrays', 'DrawElements'):
     open(_p, 'w', encoding='utf-8', newline='\n').write(_s)
 
 # Round 162 (speed): the App Library boxes' masks, the same picture 8-10 times a frame, are drawn once and kept.
-# SWEETGL_MK=0: off.
+# Off since round 163 (the masks differ from box to box during the slide: no gain). SWEETGL_MK=1: on.
 edit('eagl.c', [('static void lz_touch(unsigned tex);', '''static bool mk_clear(unsigned mask, const float cc[4], bool sc_on, const int sc[4]);    /* round 162 */
 static void mk_touch(unsigned tex);
 static void mk_forget(void);
@@ -10975,7 +10975,7 @@ mk_enabled(void)
 {
 	if (mk_on < 0) {
 		const char *e = getenv("SWEETGL_MK");
-		mk_on = !(e != NULL && e[0] == '0');
+		mk_on = e != NULL && e[0] == '1';       /* round 163: off, 26 of 404 reads found their picture on the phone (r162) */
 		if (mk_on > 0 && (mk_s = calloc(MK_SNAPS, sizeof(*mk_s))) == NULL) {
 			mk_on = 0;
 		}
@@ -11691,4 +11691,119 @@ mk_done(void)
 ''')], regex=[
     (r'(\nsgl_DrawArrays\(void \*rctx.*?\tpfx_post\(pf_on\);\n)', r'\1\tmk_done();\n'),
     (r'(\nsgl_DrawElements\(void \*rctx.*?\tpfx_post\(pf_on\);\n)', r'\1\tmk_done();\n'),
+])
+
+# Round 163 (speed): the App Library's glass boxes (sgl_vcm) read what is behind them from memory. Each of them
+# ended the screen's pass for that (8 a frame, ~2 ms each with loading and storing the tiles again); only the
+# first one after the cover has to. The others stand on pixels the open batch did not touch, apart from the strip
+# a label shares with its box: that strip is read from the tile buffer (round 134's split). More than a quarter
+# touched, or a batch that is not known in full: one flush, as before. SWEETGL_BX=0: off.
+edit('eagl.c', [
+    ("""static char *
+texfn_rewrite(char *src)
+{
+""", """static bool
+bx_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("SWEETGL_BX"), *m = getenv("SWEETGL_FBMEM");
+		on = !(e != NULL && e[0] == '0') && !(m != NULL && m[0] == '0');
+		sweet_drm_log("sweetgl: BX glass boxes read memory without ending the pass each time: %s", on ? "on" : "off");
+	}
+	return on;
+}
+
+static char *
+texfn_rewrite(char *src)
+{
+"""),
+    ("		vcm = e != NULL && e[0] == '1';\n", "		vcm = e != NULL ? e[0] == '1' : bx_on();\n"),
+    ("""	GLint fb_loc, scale_loc;
+	int nuni;
+""", """	GLint fb_loc, scale_loc;
+	bool vcm;               /* round 163 */
+	int nuni;
+"""),
+    ("""	f->nuni = 0;
+	const char *why = ok ? NULL : "link";
+""", """	f->nuni = 0;
+	f->vcm = strstr(fsrc, "sgl_vcm(") != NULL;
+	const char *why = ok ? NULL : "link";
+"""),
+    ("""	unsigned whole, split, tile, why[12], logged;
+""", """	unsigned whole, split, tile, why[12], logged, bx, bxf, bxw[12];
+"""),
+    ("""/* the pixels the current draw can touch: the viewport within the scissor (the hardware scissor) */
+""", """static struct { bool on; GLenum itype; const void *indices; GLint first; GLsizei count; } fm_cur;       /* round 163 */
+
+/* the pixels the current draw can touch: the viewport within the scissor (the hardware scissor) */
+"""),
+    ("""		b[3] = sc[1] + sc[3] < b[3] ? sc[1] + sc[3] : b[3];
+	}
+	b[2] = b[2] < b[0] ? b[0] : b[2];
+""", """		b[3] = sc[1] + sc[3] < b[3] ? sc[1] + sc[3] : b[3];
+	}
+	GLint t[4];
+	if (fm_cur.on && dp_bbox(fm_cur.itype, fm_cur.indices, fm_cur.first, fm_cur.count, t) && dp_f[0] > -1e6f &&
+	    dp_f[1] > -1e6f && dp_f[2] < 1e6f && dp_f[3] < 1e6f) {
+		/* round 163: and the draw's own box */
+		t[0] = (GLint)__builtin_floorf(dp_f[0]) - 1;
+		t[1] = (GLint)__builtin_floorf(dp_f[1]) - 1;
+		t[2] = (GLint)__builtin_ceilf(dp_f[2]) + 1;
+		t[3] = (GLint)__builtin_ceilf(dp_f[3]) + 1;
+		b[0] = t[0] > b[0] ? t[0] : b[0];
+		b[1] = t[1] > b[1] ? t[1] : b[1];
+		b[2] = t[2] < b[2] ? t[2] : b[2];
+		b[3] = t[3] < b[3] ? t[3] : b[3];
+	}
+	b[2] = b[2] < b[0] ? b[0] : b[2];
+"""),
+    ("""	uint32_t seq0 = sweet_draw_seq;
+	GLint prog = 0;
+	struct fm_prog *f = NULL;
+""", """	uint32_t seq0 = sweet_draw_seq;
+	GLint prog = 0;
+	struct fm_prog *f = NULL;
+	fm_cur.on = bx_on() && (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN);
+	fm_cur.itype = elems ? itype : 0;
+	fm_cur.indices = elems ? indices : NULL;
+	fm_cur.first = elems ? 0 : first;
+	fm_cur.count = count;
+"""),
+    ("""		if (np == 0 || mem * 4 < area) {
+			why = 9;
+		}
+	}
+""", """		if (np == 0 || mem * 4 < area) {
+			why = 9;
+		}
+	}
+	if (f->vcm && bx_on() && why != 1 && why != 2 && why != 10) {
+		fm_st.bx++;
+		if (why != 0 || (any && mem * 4 < area * 3)) {
+			/* round 163: end the pass once; what follows in this frame finds its pixels in memory */
+			fm_st.bxf++;
+			fm_st.bxw[why]++;
+			if (why == 3) {
+				fm_rec_new(rt);
+				r = fm_rec_of(rt);
+			}
+			sgl_texture_barrier();
+			why = np = 0;
+			any = false;
+			mem = area;
+		}
+	}
+"""),
+    ("""	unsigned logged = fm_st.logged;
+	memset(&fm_st, 0, sizeof(fm_st));
+""", """	if (fm_st.bx != 0) {
+		sweet_drm_log("sweetgl: BX %u boxes, %u ended the pass (too much touched %u, first %u, untracked %u, other batch %u, "
+		    "unseen draws %u, cleared %u, many %u)", fm_st.bx, fm_st.bxf, fm_st.bxw[0] + fm_st.bxw[9], fm_st.bxw[3],
+		    fm_st.bxw[4], fm_st.bxw[5], fm_st.bxw[6], fm_st.bxw[7], fm_st.bxw[8]);
+	}
+	unsigned logged = fm_st.logged;
+	memset(&fm_st, 0, sizeof(fm_st));
+"""),
 ])

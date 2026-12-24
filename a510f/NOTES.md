@@ -2952,3 +2952,18 @@ Commits f56975e (round 161), e1cf94c (round 162). Library only, BOOT stays the r
 - SPIKE lines are back but unusable in r161: the list of frame ends held 32, job times arrive in bulk later, so several frames were told as one (e.g. "651 ms in 305 passes"). Fixed in round 162 (512 ends).
 - PASSGPU, phases 3-6: 1194x1164 targets 1.2 ms, 313x554 0.8 ms, the screen 9.0 ms, each per FRAMES entry (1526 entries, idle ones included). Averaged like this the boxes' masks are small; whether they sit in the slow frames is not known yet (DRAWPROF of one settled frame had suggested ~11 ms).
 - **Round 162** (being tested): a small target's clear plus up to 4 draws without textures is held back, its picture kept by content (4 places), readers get the kept copy (`SWEETGL_MK=0`: off; log "MK 10 s"). Anything else that touches such a target plays the held draws first. PC tests: new part `mk`, 15 cases, pixel-equal on both renderers; check.sh passes as a whole.
+
+## 2026-12-24 (night): round 162 brought nothing, round 163
+Commits e1cf94c (round 162), and round 163 (same commit as this section). Library only, BOOT stays the r159 kernel. Round 162: script `round162.txt`, boot 208.
+
+| run | home fps | >= 42 ms | App Library fps | >= 42 ms | >= 58 ms | App Library GPU / worker ms |
+|---|---|---|---|---|---|---|
+| r161 | 44.7 | 1 % | 33.0 | 23 % | 3 % | 27.6 / 28.0 |
+| r162 | 43.9 | 1 % | 32.9 | 24 % | 6 % | 26.6 / 28.5 |
+
+- **Kept masks do not help:** "MK 10 s" of the busiest window: 404 reads, 26 from a copy, 277 without a free place. The masks differ from box to box while the App Library slides. Off since round 163 (`SWEETGL_MK=1`: on).
+- **SPIKE lines tell single frames again.** 18 slow App Library frames, mean 59 ms, 29-45 passes each: the screen 42.5 ms in 12-16 passes, 1194x1164 targets 11.3 ms. In 12 of the 18 the page behind is drawn in a first part of 13 draws and ~14.5 ms, then 54 draws and ~6.6 ms.
+- 2803 screen passes of phases 3-6 end by "Gallium flush" (10.6 s of GPU time), 307 because a 161x282 target reads the screen, 191 for 210x471, 144 for 1194x1164.
+- Cause of most of those flushes (DRAWPROF session 10): each glass box (sgl_vcm, 8 per frame) reads the screen by a flush and a texture read; "fbfetch flushes" up to 212 per 2 s.
+- **Round 163** (being tested): sgl_vcm is a native framebuffer-fetch shader again, drawn by round 134's fm_draw: from memory where the open batch did not touch the box, the label's strip from the tile buffer, and one flush if more than a quarter was touched or the batch is not known in full. Draw boxes in fm_draw are now the draw's own, not only the scissor. `SWEETGL_BX=0`: off; log "BX". Round 158's native shader was slow because the cover sits in the same batch, so all of it came from the tile buffer.
+- PC test hosttest/bx.sh (part of check.sh): "memory" is a copy taken at flushes only, so a wrong rule shows stale pixels; 480 frames on two renderers equal, a deliberately broken rule fails. App Library layout: 1 of 8 boxes ends the pass (was 8 of 8).
