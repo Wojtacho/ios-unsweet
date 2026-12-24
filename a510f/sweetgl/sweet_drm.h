@@ -21,10 +21,12 @@ int sweet_drm_surface_native(uint32_t surface_id);
 int sweet_drm_handle_to_fd(uint32_t handle);
 void sweet_drm_close_fd(int fd);
 
-/* printf-style line to the kernel log (SweetMali selector 16). */
-/* round 148: one frame of CA (worker.h, under its lock): the first call, glFlush, its return; frames the GPU has not done */
+/* round 148: one frame of CA (worker.h, under its lock): the first call, glFlush, its return; frames the GPU has not
+ * done. Round 159: those after its flush, its last job and the worker's time in it. */
 unsigned sweet_frame_ahead(void);
-void sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr);
+void sweet_frame_mark(double t0, unsigned ahead0, double tf, double tr, unsigned ahead1, uint64_t to, double busy);
+
+/* printf-style line to the kernel log (SweetMali selector 16). */
 void sweet_drm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #endif
